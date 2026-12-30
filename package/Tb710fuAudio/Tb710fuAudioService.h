@@ -178,7 +178,7 @@ public:
     void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);
     bool mapBuffer();
-    void tickOnce();
+    void tickOnce(IOTimerEventSource *sender);
     bool linkReady();
     uint64_t nowUs();
     int pushPacket(const uint8_t *packet, uint32_t bytes);

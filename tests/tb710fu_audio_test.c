@@ -1087,8 +1087,30 @@ static void testAbi(void)
     printf("ok   abi: layout, gain, DMA clear\n");
 }
 
+static void testIdlePolling(void)
+{
+    Tb710fuAudioGraph g = {0};
+    g.step = Tb710fuGraphMicPrepare;
+    CHECK(!tb710fu_graph_idle(&g, 0), "startup stays responsive");
+    g.step = Tb710fuGraphRunning;
+    g.state = Tb710fuAudioGraphOpen;
+    CHECK(tb710fu_graph_idle(&g, 0), "graph-only mode can idle");
+    g.state = Tb710fuAudioStreaming;
+    CHECK(tb710fu_graph_idle(&g, 0), "empty streaming graph can idle");
+    for (unsigned mask = 1; mask <= 3; ++mask)
+        CHECK(!tb710fu_graph_idle(&g, mask), "active stream needs fast polling");
+    g.waiting = 1;
+    CHECK(!tb710fu_graph_idle(&g, 0), "check command deadlines");
+    g.waiting = 0;
+    g.data_count = 1;
+    CHECK(!tb710fu_graph_idle(&g, 0), "drain PCM completions after stop");
+    g.step = Tb710fuGraphFailed;
+    CHECK(tb710fu_graph_idle(&g, 3), "terminal failure cannot drain stale work");
+}
+
 int main(void)
 {
+    testIdlePolling();
     printf("TB710FU audio host tests\n");
     testAcf();
     testGeni();

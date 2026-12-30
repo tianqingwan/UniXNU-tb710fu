@@ -110,6 +110,14 @@ typedef struct {
     uint32_t write_done, write_started, read_done, read_started;
 } Tb710fuAudioGraph;
 
+/* A failed graph is terminal. Its stale commands can no longer complete.
+ * A stopped stream, however, may still own DMA slots until READ/WRITE_DONE. */
+static inline int tb710fu_graph_idle(const Tb710fuAudioGraph *g, uint32_t streams)
+{
+    if (g->step == Tb710fuGraphFailed) return 1;
+    return g->step == Tb710fuGraphRunning && !streams && !g->waiting && !g->data_count;
+}
+
 /* Starts (or restarts) the sequence at the SPF probe. */
 void tb710fu_graph_init(Tb710fuAudioGraph *graph, const Tb710fuAudioPort *port, const Tb710fuGraphConfig *config);
 

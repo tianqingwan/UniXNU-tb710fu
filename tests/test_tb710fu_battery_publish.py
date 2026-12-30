@@ -90,6 +90,12 @@ struct AppleSmartBatteryBank : Service {};
 struct Power {
     Tb710fuBattmgr bm{};
     Values data, staged, top;
+    std::map<std::string, uint64_t> diagnostics;
+    bool setProperty(const char *key, uint64_t value, unsigned bits) {
+        assert(bits == 32 && value <= UINT32_MAX);
+        diagnostics[key] = value;
+        return true;
+    }
     unsigned percent = 101, maximum = 0, capacityUpdates = 0;
     int native_battery_stats[2] = {};
     void setCurrentCapacity(unsigned value) { percent = value; ++capacityUpdates; }
@@ -125,7 +131,15 @@ int main() {
     };
     read(BmDesign, 8860000); read(BmFull, 8860000); read(BmCycles, 106);
     read(BmCapacity, 7320); read(BmCharge, 6400123);
+    p.bm.usb_session = 7;
+    p.bm.limit_sets = 2;
+    p.bm.limit_tries = 3;
+    p.bm.limit_result = -1;
     p.publish();
+    CHECK(p.diagnostics.at("Tb710fuUsbSession") == 7);
+    CHECK(p.diagnostics.at("Tb710fuUsbLimitSets") == 2);
+    CHECK(p.diagnostics.at("Tb710fuUsbLimitTries") == 3);
+    CHECK(p.diagnostics.at("Tb710fuUsbLimitResult") == UINT32_MAX);
     Values expected = {{"DesignCapacity", 8860}, {"FullChargeCapacity", 8860},
         {"MaxCapacity", 8860}, {"NominalChargeCapacity", 8860}, {"AppleRawMaxCapacity", 8860},
         {"RemainingCapacity", 6400}, {"AppleRawCurrentCapacity", 6400},
@@ -138,7 +152,9 @@ int main() {
     CHECK(p.percent == 73 && p.maximum == 100);
     const unsigned before = p.capacityUpdates;
     p.bm.valid &= ~(1u << BmCapacity);
+    p.bm.limit_result = 0;
     p.publish();
+    CHECK(p.diagnostics.at("Tb710fuUsbLimitResult") == 0);
     CHECK(p.capacityUpdates == before && p.percent == 73 && !p.data.count("StateOfCharge"));
     read(BmCapacity, 7320);
     OSNumber::failOnce = true;

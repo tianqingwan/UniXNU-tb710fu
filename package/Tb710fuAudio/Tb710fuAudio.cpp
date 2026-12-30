@@ -231,14 +231,7 @@ void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
 {
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(owner);
     if (!self) return;
-    self->tickOnce();
-    if (sender) {
-        const bool idle = (self->stage == Tb710fuAudioStreaming &&
-                           self->graph.step == Tb710fuGraphRunning &&
-                           self->streamMask == 0u &&
-                           __atomic_load_n(&self->ringCount, __ATOMIC_RELAXED) == 0u);
-        sender->setTimeoutMS(idle ? (tb710fu_backlight_is_off() ? 500u : 100u) : kTickMs);
-    }
+    self->tickOnce(sender);
 }
 
 /* ------------------------------ bring-up stages ------------------------------ */
@@ -1109,7 +1102,7 @@ void Tb710fuAudioDevice::serviceRing()
     }
 }
 
-void Tb710fuAudioDevice::tickOnce()
+void Tb710fuAudioDevice::tickOnce(IOTimerEventSource *sender)
 {
     const uint64_t now = nowUs();
     uint32_t reachedStage = Tb710fuAudioOff;
@@ -1202,6 +1195,17 @@ void Tb710fuAudioDevice::tickOnce()
     micReport[2] = graph.read_started;
     micReport[3] = sharedHeader ? __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE) : 0;
     micReport[4] = sharedHeader ? __atomic_load_n(&sharedHeader->fetched, __ATOMIC_ACQUIRE) : 0;
+    // Serialize rearming with startStop so a stale idle decision cannot
+    // overwrite the 4 ms deadline requested by a newly started stream.
+    if (sender) {
+        bool idle = tb710fu_graph_idle(&graph, streamMask);
+        if (idle && graph.step != Tb710fuGraphFailed) {
+            IOSimpleLockLock(ringLock);
+            idle = ringCount == 0;
+            IOSimpleLockUnlock(ringLock);
+        }
+        sender->setTimeoutMS(idle ? (tb710fu_backlight_is_off() ? 500u : 100u) : kTickMs);
+    }
     IOLockUnlock(stateLock);
     // Publish the transition outside the audio locks, after the DSP has answered.
     if (reachedStage) setProperty("tb710fu-audio-stage", (unsigned long long)reachedStage, 32);

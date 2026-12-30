@@ -28,7 +28,7 @@ constexpr uint32_t kEvQrtrUp = 2, kEvQrtrRx = 1;
 static void wakeVar(volatile uint32_t *, uint32_t) {}
 static uint64_t clockMs = 100;
 static bool dark, failSend;
-static unsigned sends, hellos, announcements;
+static unsigned sends, hellos, announcements, refuseOnce;
 static uint64_t nowMs() { return clockMs; }
 static bool tb710fu_backlight_is_off() { return dark; }
 static void tb710fu_backlight_auto_lux(uint32_t) {}
@@ -41,7 +41,7 @@ static int tb710fu_power_link_send(Tb710fuPowerLink *, const uint8_t *packet, ui
     ++sends;
     if (packet[4] == QCOM_QRTR_HELLO) ++hellos;
     if (packet[4] == QCOM_QRTR_NEW_SERVER) ++announcements;
-    return failSend ? -1 : 0;
+    return failSend || sends == refuseOnce ? -1 : 0;
 }
 """
 
@@ -227,8 +227,42 @@ int main() {
     dark = false; step(); assert(tbReadQuarterTurn() == -1);
     portrait(); step(); assert(tbReadQuarterTurn() == 1 && tb710fu_orientation_get_deg() == 0);
 
+    // Reject only the accelerometer disable. Keep the original target,
+    // invalidate motion immediately and retry without resending accepted stops.
+    before = sends;
+    refuseOnce = before + 2;
+    dark = true; step();
+    assert(sends == before + 3 && tbReadQuarterTurn() == -1);
+    assert(gSens.pendingStopCount == 1 && ssc_suid_equal(&gSens.pendingStops[0], &gSens.accelSuid));
+    clockMs += 2999; step(); assert(sends == before + 3);
+    ++clockMs; failSend = true; step(); assert(sends == before + 4);
+    failSend = false;
+    clockMs += 2999; step(); assert(sends == before + 4);
+    ++clockMs; step(); assert(sends == before + 5);
+    clockMs += 6000; step(); assert(sends == before + 5);
+    dark = false; step();
+    portrait(); step(); assert(tbReadQuarterTurn() == 1);
+
+    // A wake at the retry deadline must only reconfigure the live streams.
+    failSend = true; dark = true; step(); before = sends;
+    failSend = false; clockMs += 3000; dark = false; step();
+    assert(sends == before + 3);
+    portrait(); step(); assert(tbReadQuarterTurn() == 1);
+    assert(!gSens.pendingStopCount);
+    gSens.gyroSuidFound = gSens.gyroSubSent = true;
+    const SscSuid oldGyro{55, 66};
+    gSens.gyroSuid = oldGyro;
+    failSend = true; dark = true; step();
+    assert(gSens.pendingStopCount == 4);
+    report({77, 88}, 0, 0, 2, 8, "gyro");
+    assert(gSens.gyroSuid.low == 77);
+    clockMs += 3000; step(); failSend = false;
+    assert(gSens.pendingStopCount == 4 && ssc_suid_equal(&gSens.pendingStops[3], &oldGyro));
+    before = sends; clockMs += 3000;
     // Same-address withdrawal and return in a single drain must lose the old subscription.
     control(QCOM_QRTR_DEL_SERVER, 8); control(QCOM_QRTR_NEW_SERVER, 8); step();
+    assert(sends == before && !gSens.pendingStopCount);
+    dark = false; step();
     assert(gSens.snsUp && !gSens.accelSuidFound && !gSens.gravSuidFound);
     assert(!gSens.accelSubSent && !gSens.gravSubSent && tbReadQuarterTurn() == -1);
     discover(); report(accel, 0, nine, 2, 8); assert(tbReadQuarterTurn() == 1);

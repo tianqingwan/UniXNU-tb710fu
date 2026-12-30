@@ -163,6 +163,22 @@ int main() {
     };
     assert(!edge(0, 300) && !edge(3, 249) && !edge(3, 720));
     assert(edge(3, 719) == normal.cpuFloorKHz[3]);
+    // Keep all lit-panel holds and background demand at or above 4%.
+    for (unsigned d = 0; d < 4; ++d) {
+        for (unsigned ticks = 0; ticks <= 16; ++ticks) {
+            const CpuDomainActivity sample = {ticks};
+            for (unsigned mask = 0; mask < 4; ++mask) {
+                const bool off = mask & 1, fast = mask & 2;
+                const bool hold = d && ticks < (fast ? 16u : 6u);
+                assert(sample.holdFloor(d, 39, off, fast) == (hold && !off && d != 1));
+                assert(sample.holdFloor(d, 40, off, fast) == hold);
+                for (int m = Balanced; m <= Performance; ++m) {
+                    const unsigned normalHold = fast ? (m == Performance ? 12u : 7u) : 3u;
+                    assert(cpuDownHold(m, off, fast, d == 1) == (off ? 1u : (d == 1 ? 2u : normalHold)));
+                }
+            }
+        }
+    }
     CpuPeerThermal thermal = {};
     assert(!thermal.ready(10, 128));
     thermal.update(10, true, true, false);

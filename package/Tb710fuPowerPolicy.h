@@ -95,6 +95,14 @@ constexpr unsigned limitGpuVote(int mode, unsigned requested, unsigned current,
 }
 
 constexpr unsigned cpuQuietPm = 250, cpuTopPm = 720, cpuQuietFastTicks = 16;
+constexpr unsigned cpuIdlePm = 40;
+
+constexpr unsigned cpuDownHold(int mode, bool screenOff, bool fastPoll, bool d1Idle) {
+    if (screenOff) return 1u;
+    if (d1Idle) return 2u;
+    if (!fastPoll) return 3u;
+    return mode == Performance ? 12u : 7u;
+}
 
 // GPU DCVS publishes the sample separately from the last known temperature.
 // Invalid readings must revoke the extra vote without clearing existing caps.
@@ -116,6 +124,13 @@ struct CpuPeerThermal {
 // that edge only. A domain below cpuTopPm cannot itself be the >=800 pm peer.
 struct CpuDomainActivity {
     unsigned quietTicks;
+
+    // Six idle samples span 1.5 s with the panel dark. Release the temporary
+    // floor at the same <4% threshold already used for the shared APC1 rail.
+    bool holdFloor(unsigned domain, uint64_t busyPm, bool screenOff, bool fastPoll) const {
+        if (!domain || ((screenOff || domain == 1u) && busyPm < cpuIdlePm)) return false;
+        return quietTicks < (fastPoll ? cpuQuietFastTicks : 6u);
+    }
 
     unsigned update(int mode, unsigned domain, uint64_t busyPm, bool hotDomain,
                     bool screenOn, bool cooling) {

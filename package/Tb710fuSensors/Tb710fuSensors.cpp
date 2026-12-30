@@ -167,6 +167,9 @@ struct SensorsState {
     volatile int32_t gyroMrads[3] = {0, 0, 0};
     volatile uint32_t gyroValid = 0;
     bool     screenPaused = false;
+    SscSuid  pendingStops[4]{}; // ALS, accelerometer, gravity, optional gyro
+    unsigned pendingStopCount = 0;
+    uint64_t lastStopMs = 0;
     // HID bridge sync
     bool     alsHidSeeded = false;
     uint32_t alsHidPushes = 0;
@@ -758,8 +761,23 @@ static void onSscReceive(void *, QcomQrtr *q, uint32_t, uint32_t node, uint32_t 
     }
 }
 
+// Keep only locally refused requests. Discovery can change the default
+// SUID while the display is dark, so retry the original subscription.
+static void sendPendingStops(uint64_t now)
+{
+    unsigned remaining = 0;
+    for (unsigned i = 0; i < gSens.pendingStopCount; ++i) {
+        const SscSuid id = gSens.pendingStops[i];
+        if (!sendSscRequest(&id, SSC_MSG_DISABLE_REQ, nullptr, 0))
+            gSens.pendingStops[remaining++] = id;
+    }
+    gSens.pendingStopCount = remaining;
+    gSens.lastStopMs = now;
+}
+
 static void resetSscProvider()
 {
+    gSens.pendingStopCount = 0;
     gSens.snsUp = false;
     gSens.suidSent = gSens.suidFound = false;
     gSens.subSent = gSens.subAcked = false;
@@ -850,15 +868,22 @@ static void sscWorker(void *, wait_result_t)
             if (screenOffNow && !gSens.screenPaused) {
                 // Pause streaming IMU/ALS subscriptions while the panel is dark so ADSP + QRTR
                 // stop waking APPS at 30-50 Hz throughout standby.
-                if (gSens.suidFound && gSens.subSent) sendSscRequest(&gSens.alsSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
-                if (gSens.accelSuidFound && gSens.accelSubSent) sendSscRequest(&gSens.accelSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
-                if (gSens.gravSuidFound && gSens.gravSubSent) sendSscRequest(&gSens.gravSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
-                if (gSens.gyroSuidFound && gSens.gyroSubSent) sendSscRequest(&gSens.gyroSuid, SSC_MSG_DISABLE_REQ, nullptr, 0);
+                auto *stops = gSens.pendingStops;
+                unsigned count = 0;
+                if (gSens.suidFound && gSens.subSent) stops[count++] = gSens.alsSuid;
+                if (gSens.accelSuidFound && gSens.accelSubSent) stops[count++] = gSens.accelSuid;
+                if (gSens.gravSuidFound && gSens.gravSubSent) stops[count++] = gSens.gravSuid;
+                if (gSens.gyroSuidFound && gSens.gyroSubSent) stops[count++] = gSens.gyroSuid;
+                gSens.pendingStopCount = count;
+                sendPendingStops(now);
                 gSens.subSent = false;
                 resetMotionSubscriptions(false);
                 gSens.gyroSubSent = false;
                 gSens.screenPaused = true;
+            } else if (screenOffNow && gSens.pendingStopCount && motionRetryDue(now, gSens.lastStopMs)) {
+                sendPendingStops(now);
             } else if (!screenOffNow && gSens.screenPaused) {
+                gSens.pendingStopCount = 0;
                 gSens.screenPaused = false;
                 gSens.lastReqMs = 0;
                 gSens.accelLastReqMs = 0;

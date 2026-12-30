@@ -828,6 +828,13 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     if (cpu_id >= kCpus || !oncore) return;
     __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    // Ineligible classes cannot raise a vote. Avoid touching governor cache
+    // lines (including the domain acquire) on those context switches.
+    const perfcontrol_class_t cls = oncore->perfctl_class;
+    const bool ui = cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
+                    cls == PERFCONTROL_CLASS_ABOVEUI;
+    if (!ui && cls != PERFCONTROL_CLASS_USER_INITIATED && cls != PERFCONTROL_CLASS_NONUI) return;
+
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
 
@@ -836,10 +843,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
     const bool active = wiActive ||
                         __atomic_load_n(&gFramingCached, __ATOMIC_RELAXED) != 0u ||
                         __atomic_load_n(&gCurBusyPm[d], __ATOMIC_RELAXED) >= 250u;
-    const perfcontrol_class_t cls = oncore->perfctl_class;
     uint32_t want = 0;
-    if (cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
-        cls == PERFCONTROL_CLASS_ABOVEUI) {
+    if (ui) {
         if (wiActive) {
             want = __atomic_load_n(&gPerfWiLevel[d], __ATOMIC_RELAXED);
         } else if (active) {
@@ -849,11 +854,9 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
         }
     } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
         want = __atomic_load_n(active ? &gPerfInLevel[d] : &gPerfIdleKnee[d], __ATOMIC_RELAXED);
-    } else if (cls == PERFCONTROL_CLASS_NONUI) {
+    } else { // PERFCONTROL_CLASS_NONUI
         if (!active) return;
         want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
-    } else {
-        return;
     }
 
     const uint32_t cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
@@ -1156,7 +1159,6 @@ void governorThread(void *, wait_result_t) {
         const uint32_t *kHotCapKHz = hotGaming ? kHotCapGameKHz : kHotCapCpuKHz;
         const uint32_t thermalTaperPm =
             computeCpuThermalTaperPm(cpuTemp, effWarmTemp, effHotTemp);
-        const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
@@ -1203,7 +1205,7 @@ void governorThread(void *, wait_result_t) {
             // On SM8650Q-AB, d1 (A720-low, cpu3..4) shares the APC1 rail with d2 (Cortex-X4).
             // When d1 is idle (< 4% busy) during 1T-3T workloads, omit interactive floors and
             // drop its EPSS vote promptly so d1 stays power-collapsed and never drags APC1.
-            const bool d1Idle = (d == 1u && busy[d] < 40u);
+            const bool d1Idle = (d == 1u && busy[d] < TbPower::cpuIdlePm);
             if (highFps && !d1Idle) {
                 while (want + 1 < l.count && l.khz[want] < framePolicy.cpuFloorKHz[d]) {
                     ++want;
@@ -1222,7 +1224,7 @@ void governorThread(void *, wait_result_t) {
             const unsigned peerFloor = activity[d].update(
                 mode, d, busy[d], peerReady,
                 !screenOff, thermalTaperPm > 0u || cpuTemp <= 0);
-            if (d > 0 && !d1Idle && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
+            if (activity[d].holdFloor(d, busy[d], screenOff, fastPoll)) {
                 while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
             static constexpr uint32_t kScreenOffCapKHz[kDomains] = {
@@ -1239,13 +1241,15 @@ void governorThread(void *, wait_result_t) {
             unsigned capIdx = l.count - 1;
             while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
             __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
-            while (want > 0 && l.khz[want] > cap) --want;
+            // buildLevels sorts by frequency. Reuse the cap index already
+            // published to the scheduler instead of walking the same rows.
+            if (want > capIdx) want = capIdx;
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
             } else if (want < cur[d]) {
                 const bool overCap = l.khz[cur[d]] > cap;
-                const unsigned effDownHold = d1Idle ? 2u : downHold;
+                const unsigned effDownHold = TbPower::cpuDownHold(mode, screenOff, fastPoll, d1Idle);
                 if (overCap || ++down[d] >= effDownHold) {
                     // During active framing, step down gradually to avoid sawtooth frame jitter.
                     const unsigned next = (!overCap && !d1Idle && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
