@@ -5,12 +5,17 @@ cd "$(dirname "$0")"
 header=../../package/Tb710fuIris/Tb710fuIrisInputs.h
 expected=$(sed -n '/^#define TB710FU_IRIS_SHA256 /,/^}/p' "$header" |
     grep -Eo '0x[[:xdigit:]]{2}' | cut -c3-4 | tr -d '\n')
+expected_stock=$(sed -n '/^#define TB710FU_IRIS_SHA256_STOCK_ARCHIVE /,/^}/p' "$header" |
+    grep -Eo '0x[[:xdigit:]]{2}' | cut -c3-4 | tr -d '\n')
 [[ ${#expected} == 64 ]] || exit 1
 dir=/private/var/firmware/qcom/sm8650/xiaoxin/gt
 dest="$dir/vpu33_4v.mbn"
 grep -Fqx "#define TB710FU_IRIS_VFS_PATH \"$dest\"" "$header"
 verify() {
-    [[ -f "$1" && ! -L "$1" ]] && [[ $(shasum -a 256 < "$1" | awk '{print $1}') == "$expected" ]]
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    local got
+    got=$(shasum -a 256 < "$1" | awk '{print $1}')
+    [[ "$got" == "$expected" ]] || [[ -n "$expected_stock" && "$got" == "$expected_stock" ]]
 }
 if [[ -e "$dest" || -L "$dest" ]]; then
     verify "$dest" || { echo "Unexpected existing firmware. Preserving it." >&2; exit 1; }
