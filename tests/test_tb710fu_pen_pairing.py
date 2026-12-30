@@ -52,12 +52,42 @@ class PenPairing(unittest.TestCase):
         self.assertLess(powered.index("setPenPairing(true)"), powered.index("scanForPeripherals"))
         self.assertIn("setPenPairing(false)", source)
         self.assertIn("endPairingMode()", source.split("func cancel(", 1)[1].split("timeout?.cancel", 1)[0])
-        self.assertIn("endPairingMode()", source.split("func connect(", 1)[1].split("manager.connect(", 1)[0])
-        self.assertIn("NSWorkspace.screensDidSleepNotification", source)
-        self.assertIn(".onDisappear { connection.cancel() }", source)
+        # NT36532 mode 2 must survive selection until didConnect. All error,
+        # timeout and suspension paths release it through cancel().
+        connect = source.split("func connect(", 1)[1].split("didConnect peripheral:", 1)[0]
+        self.assertIn("manager.stopScan()", connect)
+        self.assertNotIn("endPairingMode()", connect)
+        did = source.split("didConnect peripheral:", 1)[1].split("didFailToConnect", 1)[0]
+        self.assertLess(did.index("endPairingMode()"), did.index("discoverServices("))
+        for selector in ("didFailToConnect", "didDisconnectPeripheral"):
+            self.assertIn("cancel(", source.split(selector, 1)[1].split("\n    }", 1)[0])
+        store = (APP / "OPDPopoverView.swift").read_text(encoding="utf-8")
+        self.assertIn("NSWorkspace.screensDidSleepNotification", store)
+        self.assertIn("penConnection.suspend()", store.split("func setDesktopPaused(", 1)[1].split("resetPenNotices()", 1)[0])
+        self.assertIn("penConnection.suspend()", store.split("func stop()", 1)[1].split("penStarted = false", 1)[0])
+        self.assertIn(".onDisappear { connection.panelClosed() }", source)
+        self.assertIn("if active { cancel() }", source.split("func panelClosed()", 1)[1].split("func suspend()", 1)[0])
         self.assertIn("if !on { connection.cancel() }", source)
         self.assertIn('writeSysctlInt("kern.tb710fu_pen_pairing", searching)',
                       (APP / "OPDTelemetryBridge.mm").read_text(encoding="utf-8"))
+
+    def test_discovery_window_and_verification(self):
+        source = (APP / "LenovoPenPairing.swift").read_text(encoding="utf-8")
+        powered = source.split("case .poweredOn:", 1)[1].split("case .unknown:", 1)[0]
+        self.assertIn("retrieveConnectedPeripherals(", powered)
+        self.assertIn("CBCentralManagerScanOptionAllowDuplicatesKey: true", powered)
+        self.assertIn("deadline(30)", powered)
+        scan = source.split("didDiscover peripheral:", 1)[1].split("func connect(", 1)[0]
+        self.assertNotIn("deadline(", scan)
+        self.assertIn("CBAdvertisementDataIsConnectable", scan)
+        self.assertIn("CBAdvertisementDataServiceDataKey", scan)
+        self.assertIn("candidates.firstIndex", scan)
+        self.assertIn("TBPenModel.verified(data, expected: expected)", source)
+        self.assertIn("guard identified != nil, let hid", source)
+        self.assertNotIn("writeValue(", source)
+        finish = source.split("private func finish(", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(finish.index("verified = model"), finish.index("active = false"))
+        self.assertNotIn("cancelPeripheralConnection", finish)
 
     def test_manual_search_worker(self):
         driver = (DRIVER / "Tb710fuInputProbe.cpp").read_text(encoding="utf-8")

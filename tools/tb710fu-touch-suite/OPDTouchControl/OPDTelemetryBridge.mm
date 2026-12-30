@@ -21,6 +21,79 @@
 #include <dlfcn.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include "TB710FUMotion.h"
+#include "TBPenPressure.h"
+#import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hid/IOHIDKeys.h>
+
+@implementation TBPenPressureTest {
+    IOHIDManagerRef _manager;
+    IOHIDDeviceRef _pen;
+    __weak NSWindow *_window;
+    TBPenPressure _sample;
+    double _deadline;
+}
+
+- (BOOL)running {
+    return _manager && _window && NSApp.active && _window.isKeyWindow &&
+        NSProcessInfo.processInfo.systemUptime < _deadline;
+}
+- (int32_t)peak { return _sample.peak; }
+- (int32_t)maximum { return _sample.maximum; }
+- (int32_t)contacts { return _sample.contacts; }
+
+- (void)receive:(IOHIDValueRef)value {
+    if (!self.running) return;
+    IOHIDElementRef e = IOHIDValueGetElement(value);
+    if (!e || IOHIDElementGetDevice(e) != _pen || IOHIDElementGetUsagePage(e) != 13 ||
+        IOHIDElementGetUsage(e) != 0x30 || IOHIDElementGetReportID(e) != 4) return;
+    _sample.accept(13, 0x30, IOHIDElementGetLogicalMin(e), IOHIDElementGetLogicalMax(e),
+                   IOHIDValueGetIntegerValue(value));
+}
+
+static void receivePressure(void *ctx, IOReturn result, void *, IOHIDValueRef value) {
+    if (result == kIOReturnSuccess && value) [(__bridge TBPenPressureTest *)ctx receive:value];
+}
+
+- (BOOL)start {
+    [self stop];
+    if (!NSApp.active || !NSApp.keyWindow) return NO;
+    _sample = {};
+    _window = NSApp.keyWindow;
+    _manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!_manager) return NO;
+    NSDictionary *match = @{@kIOHIDVendorIDKey:@0x17ef, @kIOHIDProductIDKey:@7,
+                             @kIOHIDDeviceUsagePageKey:@13, @kIOHIDDeviceUsageKey:@2,
+                             @kIOHIDTransportKey:@"SPI", @kIOHIDProductKey:@"TB710FU Stylus"};
+    IOHIDManagerSetDeviceMatching(_manager, (__bridge CFDictionaryRef)match);
+    NSDictionary *element = @{@kIOHIDElementUsagePageKey:@13, @kIOHIDElementUsageKey:@0x30};
+    IOHIDManagerSetInputValueMatching(_manager, (__bridge CFDictionaryRef)element);
+    IOHIDManagerRegisterInputValueCallback(_manager, receivePressure, (__bridge void *)self);
+    IOHIDManagerScheduleWithRunLoop(_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    if (IOHIDManagerOpen(_manager, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        [self stop];
+        return NO;
+    }
+    NSSet *devices = CFBridgingRelease(IOHIDManagerCopyDevices(_manager));
+    if (devices.count != 1) { [self stop]; return NO; }
+    _pen = (IOHIDDeviceRef)CFRetain((__bridge CFTypeRef)devices.anyObject);
+    _deadline = NSProcessInfo.processInfo.systemUptime + 30;
+    return YES;
+}
+
+- (void)stop {
+    if (!_manager) return;
+    _deadline = 0;
+    IOHIDManagerUnscheduleFromRunLoop(_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOHIDManagerRegisterInputValueCallback(_manager, nullptr, nullptr);
+    IOHIDManagerClose(_manager, kIOHIDOptionsTypeNone);
+    CFRelease(_manager);
+    _manager = nullptr;
+    if (_pen) CFRelease(_pen);
+    _pen = nullptr;
+    _window = nil;
+}
+- (void)dealloc { [self stop]; }
+@end
 
 @implementation OPDSubsysKv @end
 @implementation OPDSubsysEntry @end
@@ -30,7 +103,7 @@
 #include "TB710FUTelemetry.h"
 
 static NSString *readTbStatus(const char *name) {
-    char response[1025] = {};
+    char response[1537] = {}; // full pen counters plus CPS8601 snapshot
     size_t n = sizeof(response) - 1;
     if (sysctlbyname(name, response, &n, NULL, 0) != 0 || !n || n >= sizeof(response)) return @"";
     return [NSString stringWithUTF8String:response] ?: @"";
@@ -703,6 +776,12 @@ static void *displayServices() {
 - (BOOL)setDoubleTap:(BOOL)on { return writeSysctlInt("kern.tb710fu_double_tap_wake", on); }
 - (BOOL)setPen:(BOOL)on { return writeSysctlInt("kern.tb710fu_pen", on); }
 + (BOOL)setPenPairing:(BOOL)searching { return writeSysctlInt("kern.tb710fu_pen_pairing", searching); }
++ (BOOL)setPenProLink:(BOOL)connected { return writeSysctlInt("kern.tb710fu_pen_pro_link", connected); }
+
+- (BOOL)setPenProfile:(BOOL)manual {
+    return writeSysctlInt("kern.tb710fu_pen_profile", manual) &&
+           readSysctlInt("kern.tb710fu_pen_profile", -1) == (manual ? 1 : 0);
+}
 - (int32_t)readChargeLimit { return readSysctlInt("kern.opd2515.charge_limit", 0); }
 - (BOOL)setChargeLimit:(int32_t)value { return writeSysctlInt("kern.opd2515.charge_limit", value); }
 - (BOOL)readHallEnable {

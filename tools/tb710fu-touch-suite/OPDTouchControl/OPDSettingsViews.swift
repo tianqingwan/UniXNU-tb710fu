@@ -3,7 +3,8 @@
 //   1. OPDTouchSettingsView
 //   2. OPDKeyboardSettingsView
 //   3. OPDDisplaySensorsSettingsView (with integrated HiDPI scale switcher)
-//   4. OPDPowerSystemSettingsView (charge limit, unlock/autologin, menu bar metrics, dual-OS reboot)
+//   4. TBPenSettingsView
+//   5. OPDPowerSystemSettingsView (charge limit, unlock/autologin, menu bar metrics, dual-OS reboot)
 
 import AppKit
 import CoreGraphics
@@ -440,14 +441,17 @@ struct TBPenAccessoryView: View {
         HStack(spacing: 6) {
             Label(compact ? "手写笔" : status.position, systemImage: "pencil.tip")
             if compact {
-                Text(!status.hasHall && !reading && power.level == nil ? telemetry.sample.tbPenText : status.position)
+                Text(!status.hasHall && !reading && power.level == nil ? telemetry.sample.tbPenText :
+                    (power.state == .unknown ? status.position : power.stateText))
+                    .lineLimit(1).minimumScaleFactor(0.85)
             }
             Spacer(minLength: 2)
-            if reading || power.level != nil || !compact {
+            if reading || power.detail != nil || !compact {
                 if power.charging == true {
                     Image(systemName: "bolt.fill").foregroundStyle(.green).accessibilityLabel("正在充电")
                 }
-                Text(power.detail ?? "电量未知").monospacedDigit().layoutPriority(1)
+                Text(compact && !power.historical ? (power.level.map { "\($0)%" } ?? "电量未知") :
+                       (power.detail ?? "电量未知")).monospacedDigit().layoutPriority(1)
             } else if compact && status.hasHall {
                 Text(telemetry.pen ? "已开启" : "已关闭")
             }
@@ -455,21 +459,198 @@ struct TBPenAccessoryView: View {
         }
         .accessibilityElement(children: .combine)
         if !compact {
-            if let strokes = status.strokes {
-                Text(strokes).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            if (status.mask ?? 0) > 0 {
+                Label(power.stateText, systemImage: power.state.fault ? "exclamationmark.triangle" :
+                        (power.state == .charging ? "bolt.fill" : "powerplug"))
+                    .foregroundStyle(power.state.fault ? Color.orange : .secondary)
             }
-            if let route = status.route, status.enabled {
-                TBPenRouteView(route: route)
+            if let profile = status.proProfile {
+                Text(profile).font(.caption).foregroundStyle(.secondary)
             }
-            Toggle("磁吸提示", isOn: $telemetry.penNotices)
-                .toggleStyle(.switch).controlSize(.small)
-            Toggle("读取蓝牙笔电量", isOn: $telemetry.readPenBattery)
-                .toggleStyle(.switch).controlSize(.small)
-            Text(reading ? "蓝牙 · \(battery.stateText)" : "用笔时可通过触控读取电量。开启后优先使用蓝牙，可能需要蓝牙权限。")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
+
+// A regular local NSView receives AppKit's click count. No event tap, no
+// global monitor, no input permission and no reconstruction of missed clicks.
+private struct TBPenTarget: NSViewRepresentable {
+    @Binding var counts: TBPenTestCounts
+    final class Pad: NSView {
+        var counts: Binding<TBPenTestCounts>?
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        private func measure(_ event: NSEvent, standalone: Bool = false) {
+            guard standalone || event.subtype == .tabletPoint else { return }
+            counts?.wrappedValue.point(event.pressure,
+                quartz: event.cgEvent?.getDoubleValueField(.tabletEventPointPressure),
+                standalone: standalone)
+        }
+        override func mouseDown(with event: NSEvent) {
+            counts?.wrappedValue.down(event.clickCount, pressure: nil)
+            measure(event)
+        }
+        override func mouseDragged(with event: NSEvent) { measure(event) }
+        override func tabletPoint(with event: NSEvent) { measure(event, standalone: true) }
+        override func mouseUp(with event: NSEvent) { counts?.wrappedValue.up() }
+    }
+    func makeNSView(context: Context) -> Pad { Pad() }
+    func updateNSView(_ view: Pad, context: Context) { view.counts = $counts }
+}
+
+@available(macOS 26.0, *)
+struct TBPenSettingsView: View {
+    @ObservedObject var telemetry: OPDTelemetryStore
+    @ObservedObject private var battery = TBPenBattery.shared
+    @State private var counts = TBPenTestCounts()
+    @State private var testing = false
+    @State private var pressureResult = ""
+    @State private var profileError = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("手写笔", isOn: Binding(get: { telemetry.pen },
+                    set: { telemetry.setAccessory("pen", $0) }))
+                    .toggleStyle(.switch)
+                if let pen = TBPenHUD.thumbnail {
+                    Image(nsImage: pen).resizable().interpolation(.high).scaledToFit()
+                        .frame(maxWidth: 326, maxHeight: 28)
+                        .shadow(color: .black.opacity(0.22), radius: 3, y: 3)
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                        .accessibilityHidden(true)
+                }
+                TBPenAccessoryView(telemetry: telemetry)
+                Toggle("磁吸提示", isOn: $telemetry.penNotices)
+                    .toggleStyle(.switch)
+            }
+            Section("笔尖与点按") {
+                if telemetry.penStatus.manualProfile != nil {
+                    Toggle("使用 Tab Pen Pro 压感配置", isOn: Binding(
+                        get: { telemetry.penStatus.manualProfile == true },
+                        set: { profileError = !telemetry.bridge.setPenProfile($0) }))
+                        .toggleStyle(.switch).disabled(!telemetry.pen || testing)
+                    Text(profileError ? "未能切换，请确认手写笔已开启。" :
+                         "仅限 Tab Pen Pro。关闭后自动识别，重启或关闭手写笔后重置。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let route = telemetry.penStatus.route, telemetry.pen {
+                    TBPenRouteView(route: route)
+                }
+            }
+            TBPenSessionView(model: telemetry.penAssist, enabled: telemetry.pen)
+            Section("试笔与读数") {
+                testArea
+            }
+            LenovoPenPairingView(enabled: telemetry.pen, status: telemetry.penStatus,
+                                 autoConnect: $telemetry.autoConnectPen, connection: telemetry.penConnection)
+            Section("电量") {
+                Toggle("读取蓝牙笔电量", isOn: $telemetry.readPenBattery)
+                    .toggleStyle(.switch)
+                let power = telemetry.penPower(battery)
+                if let detail = power.detail {
+                    LabeledContent("笔电量", value: detail).monospacedDigit()
+                } else {
+                    Text("暂无实时读数。用笔写几秒，或将笔吸回充电位。").font(.callout)
+                }
+                Text(telemetry.readPenBattery ? "蓝牙 · \(battery.stateText)" :
+                        "书写时可读取笔上报的电量。开启蓝牙读取需要授权。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { telemetry.refreshSwitchesFromKernel() }
+        .onChange(of: telemetry.penStatus.tipDown, initial: true) { _, _ in
+            counts.begin(telemetry.penStatus)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            counts.up()
+            stopTest()
+        }
+        .onDisappear { stopTest() }
+        .task(id: testing) {
+            guard testing else { return }
+            let test = telemetry.penPressureTest
+            while test.running {
+                showPeak()
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            }
+            if !Task.isCancelled { stopTest() }
+        }
+    }
+
+    private func showPeak() {
+        let test = telemetry.penPressureTest
+        pressureResult = test.contacts > 0 ?
+            "原生峰值 \(test.peak) / \(test.maximum) · 有压接触 \(test.contacts) 次" :
+            (test.running ? "等待笔尖压力…" : "未收到有效的笔压读数")
+    }
+
+    private func stopTest() {
+        guard testing else { return }
+        telemetry.penPressureTest.stop()
+        testing = false
+        showPeak()
+    }
+
+    private func clearTest() {
+        counts = TBPenTestCounts()
+        counts.begin(TBPenStatus(telemetry.bridge.readPenStatus()))
+        pressureResult = ""
+    }
+
+    private var testArea: some View {
+        VStack(spacing: 10) {
+            let tint = counts.pressed ? Color.green : Color.accentColor
+            RoundedRectangle(cornerRadius: 12).fill(tint.opacity(0.11))
+                .frame(height: 84)
+                .overlay {
+                    Label(counts.pressed ? "已按下" : "在这里轻点或双击", systemImage: "scope")
+                        .font(.headline).foregroundStyle(tint)
+                }
+                .overlay { TBPenTarget(counts: $counts) }
+            HStack {
+                Text("落笔 / 抬笔  \(counts.contacts(telemetry.penStatus))")
+                Spacer()
+                Text("区内按下  \(counts.clicks)")
+                Spacer()
+                Text("双击  \(counts.doubles)")
+            }
+            .monospacedDigit().font(.callout)
+            HStack {
+                Text("窗口笔压  " + (counts.peak.map { "\($0)%" } ?? "—"))
+                    .monospacedDigit()
+                Spacer()
+                Button(testing ? "结束测试" : "测原生笔压 30 秒") {
+                    if testing { stopTest(); return }
+                    guard telemetry.penPressureTest.start() else {
+                        pressureResult = "无法打开唯一的内置笔，请确认本窗口在前台。"
+                        return
+                    }
+                    clearTest()
+                    testing = true
+                }.disabled(!telemetry.pen)
+                .controlSize(.small)
+                Button("清零") { clearTest() }.disabled(testing).controlSize(.small)
+            }
+            HStack {
+                Text("Quartz 笔压  " + (counts.quartzPeak.map { "\($0)%" } ?? "—"))
+                Spacer()
+                Text("独立笔事件  \(counts.pointEvents)")
+            }.font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            if let path = telemetry.penStatus.pressurePath {
+                Text(path).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if !pressureResult.isEmpty {
+                Text(pressureResult).monospacedDigit().foregroundStyle(Color.accentColor)
+            }
+            Text("落笔和抬笔统计全屏接触，按下和双击只统计上方区域。原生测压在离开本页时停止，系统笔压可继续用于其他应用。")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }.padding(.vertical, 4)
+    }
+
+
 }
 
 @available(macOS 26.0, *)
@@ -484,15 +665,8 @@ struct OPDPowerSystemSettingsView: View {
             Section("设备控制") {
                 Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
                 Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))
-                Toggle("手写笔", isOn: Binding(get: { telemetry.pen }, set: { telemetry.setAccessory("pen", $0) }))
                 Toggle("熄屏保持联网", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
             }
-
-            Section("手写笔") {
-                TBPenAccessoryView(telemetry: telemetry)
-            }
-
-            LenovoPenPairingView(enabled: telemetry.pen)
 
             Section("菜单栏状态指示") {
                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)

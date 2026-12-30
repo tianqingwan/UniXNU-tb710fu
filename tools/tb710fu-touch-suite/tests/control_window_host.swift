@@ -5,11 +5,90 @@ import AppKit
 import Combine
 import SwiftUI
 
+// Fake only the device boundary. Run the shipping lifecycle against lock,
+// wake, temporary device loss, permission and settings changes with no HID IO.
+@MainActor
+private final class PenSessionFixture: TBPenDriver {
+    var changed: (() -> Void)?
+    var running = false, trusted = true, desktopReady = true, restorePending = false, hasCompanion = false
+    var statusText = "笔压与双击已生效", metricText = "落笔 10 次 · 压力峰值 100.0% · 补双击 3 次 · 分开 2 次"
+    var starts = 0, stops = 0, updates = 0, clicks = false, strict = false
+    func requestPermission() { preconditionFailure("unexpected permission prompt") }
+    func begin(clicks: Bool, strict: Bool) -> Bool {
+        precondition(!running && trusted && desktopReady && !hasCompanion && !restorePending)
+        starts += 1
+        running = true
+        configure(clicks: clicks, strict: strict)
+        return true
+    }
+    func configure(clicks: Bool, strict: Bool) {
+        precondition(running && (clicks || !strict))
+        self.clicks = clicks
+        self.strict = strict
+        updates += 1
+        changed?()
+    }
+    func stop() {
+        guard running else { return }
+        stops += 1
+        running = false
+        changed?()
+    }
+    func pause() { stop() }
+    func showPaper() -> Bool { running }
+}
+
 @main
 struct ControlWindowHost {
+    @MainActor private static func checkPen() {
+        let io = PenSessionFixture()
+        let model = TBPenAssistModel(driver: io, defaults: nil)
+        model.refresh()
+        precondition(io.starts == 0)
+        io.trusted = false
+        model.follow(pen: true, paused: false)
+        precondition(!io.running && !model.allowed)
+        io.trusted = true
+        io.hasCompanion = true
+        model.refresh()
+        precondition(!io.running && model.companion)
+        io.hasCompanion = false
+        io.desktopReady = false
+        model.refresh()
+        precondition(!io.running)
+        io.desktopReady = true
+        model.refresh()
+        model.refresh()
+        precondition(io.starts == 1 && io.clicks && io.strict)
+        model.split = false
+        precondition(!io.strict && io.clicks)
+        model.clicks = false
+        model.split = true
+        precondition(!io.clicks && !io.strict && io.starts == 1 && io.stops == 0)
+        model.clicks = true
+        precondition(io.clicks && io.strict)
+        model.follow(pen: true, paused: true)
+        model.refresh()
+        precondition(!io.running && io.stops == 1)
+        model.follow(pen: true, paused: false)
+        precondition(io.running && io.starts == 2)
+        io.stop()
+        model.refresh()
+        precondition(io.running && io.starts == 3)
+        io.trusted = false
+        model.refresh()
+        precondition(!io.running && io.stops == 3)
+        model.follow(pen: false, paused: false)
+        io.trusted = true
+        model.refresh()
+        precondition(!io.running && io.starts == 3)
+        print("PASS OPD pen: signed-in switch, authorization, companion exclusion, pause, recovery and live options")
+    }
+
     @MainActor static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        checkPen()
         let store = TouchControlStore()
         let keyboard = OPDKeyboardController(bridge: store.bridge)
         let telemetry = OPDTelemetryStore()
@@ -24,6 +103,10 @@ struct ControlWindowHost {
         token.cancel()
 
         let sections = OPDControlCenterSection.allCases
+        precondition(sections.contains(.pen) && OPDControlCenterSection(rawValue: "pen")?.title == "手写笔")
+        let assist = telemetry.penAssist
+        precondition(!assist.session.running && !assist.session.restorePending)
+        precondition(!assist.session.showPaper(), "paper must not start a filter on its own")
         let window = controller.prepareWindow(section: .overview)
         let count = sections.count * 16
         var worst = 0.0
@@ -46,6 +129,7 @@ struct ControlWindowHost {
             }
         }
         precondition(!window.isVisible)
+        precondition(!assist.session.running, "browsing settings must not attach to input")
         store.onLockScreen = { preconditionFailure("layout invoked a lock action") }
         let sample = OPDCoreTelemetrySample()
         sample.tbPower = true
@@ -63,6 +147,8 @@ struct ControlWindowHost {
         telemetry.setMainWindowSection(.power)
         telemetry.setMainWindowCovered(false)
         telemetry.setMainWindowVisible(true)
+        precondition(telemetry.bridge.isPolling)
+        telemetry.setMainWindowSection(.pen)
         precondition(telemetry.bridge.isPolling)
         telemetry.setMainWindowCovered(true)
         precondition(telemetry.bridge.isPolling == (telemetry.showMenuBarMetrics || telemetry.torch))

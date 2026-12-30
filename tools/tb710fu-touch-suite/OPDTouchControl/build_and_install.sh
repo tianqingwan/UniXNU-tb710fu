@@ -39,6 +39,12 @@ clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
   -c "$SCRIPT_DIR/OPDTelemetryBridge.mm" \
   -o "$OUT_DIR/OPDTelemetryBridge.o"
 
+for file in OPDPenSession OPDPenPaper; do
+  clang++ -arch "$ARCH" -mmacosx-version-min=26.0 -isysroot "$SDK" \
+    -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
+    -c "$SCRIPT_DIR/Pen/$file.mm" -o "$OUT_DIR/$file.o"
+done
+
 echo "==> [2/5] Compiling Native macOS 26/27 Liquid Glass Control Center + Hardware Monitor app..."
 control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}" -O \
   -import-objc-header "$SCRIPT_DIR/OPDHidBridge.h" \
@@ -51,6 +57,8 @@ control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}
   "$SCRIPT_DIR/TB710FUAudio.swift" \
   "$SCRIPT_DIR/TB710FUAudioView.swift" \
   "$SCRIPT_DIR/TBPenBattery.swift" \
+  "$SCRIPT_DIR/TBPenHUD.swift" \
+  "$SCRIPT_DIR/Pen/TBPenSessionView.swift" \
   "$SCRIPT_DIR/LenovoPenPairing.swift" \
   "$SCRIPT_DIR/LenovoPenRefresh.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
@@ -75,6 +83,7 @@ control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}
   "$SCRIPT_DIR/Keyboard/OPDLockKeyboard.swift" \
   "$OUT_DIR/OPDHidBridge.o" \
   "$OUT_DIR/OPDTelemetryBridge.o" \
+  "$OUT_DIR/OPDPenSession.o" "$OUT_DIR/OPDPenPaper.o" \
   -framework AppKit -framework SwiftUI -framework Combine -framework Charts -framework QuartzCore \
   -framework IOKit -framework CoreFoundation -framework WidgetKit -framework Carbon \
   -framework ApplicationServices -framework AVFoundation -framework CoreAudio -framework CoreBluetooth \
@@ -229,6 +238,7 @@ echo "==> [5/5] Signing appex & app..."
 # binds by Team ID + Bundle ID instead of volatile ad-hoc CDHash across rebuilds.
 # Override explicitly via OPD_CODESIGN_ID="-" for ad-hoc or a specific SHA-1/name.
 cp "$SCRIPT_DIR/../LICENSE.OPPO" "$APP/Contents/Resources/"
+cp "$SCRIPT_DIR/Resources/TabPenPro.png" "$APP/Contents/Resources/TabPenPro.png"
 SIGN_ID="${OPD_CODESIGN_ID:-}"
 SIGN_DESC="explicit"
 if [ -z "$SIGN_ID" ]; then

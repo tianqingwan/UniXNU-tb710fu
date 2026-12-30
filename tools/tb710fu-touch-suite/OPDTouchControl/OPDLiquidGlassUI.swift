@@ -285,8 +285,17 @@ struct OPDHUDContent {
 @available(macOS 26.0, *)
 struct OPDGlassHUDView: View {
     let content: OPDHUDContent
+    var pen: TBPenBanner? = nil
 
     var body: some View {
+        if let pen {
+            TBPenHUD(banner: pen).id(pen.attached)
+        } else {
+            systemNotice
+        }
+    }
+
+    private var systemNotice: some View {
         HStack(spacing: 12) {
             ZStack {
                 Circle()
@@ -324,7 +333,8 @@ final class OPDGlassHUDController {
     private let panel: NSPanel
     private let hosting: NSHostingView<OPDGlassHUDView>
     private var hideTimer: Timer?
-    private var showingPen = false
+    private var showingPen: Bool?
+    private var presentation: UInt64 = 0
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
@@ -380,43 +390,51 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func updatePen(_ content: OPDHUDContent?) {
-        if let content {
-            show(content: content, forPen: true)
-        } else if showingPen {
-            showingPen = false
+    func updatePen(_ pen: TBPenBanner?) {
+        if let pen {
+            show(content: .init(icon: "pencil.tip", title: pen.title, subtitle: pen.subtitle), pen: pen)
+        } else if showingPen != nil {
+            presentation &+= 1
+            showingPen = nil
             hideTimer?.invalidate()
             hideTimer = nil
             panel.orderOut(nil)
         }
     }
 
-    func show(content: OPDHUDContent, forPen: Bool = false) {
-        showingPen = forPen
+    func show(content: OPDHUDContent, pen: TBPenBanner? = nil) {
+        let updating = pen != nil && showingPen == pen?.attached && panel.isVisible
+        showingPen = pen?.attached
+        presentation &+= 1
+        let current = presentation
         hideTimer?.invalidate()
         hideTimer = nil
-        hosting.rootView = OPDGlassHUDView(content: content)
+        hosting.rootView = OPDGlassHUDView(content: content, pen: pen)
         if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
+            let y = pen == nil ? vf.minY + 38 : vf.maxY - panel.frame.height - 6
+            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(y)))
         }
-        panel.alphaValue = 0
+        if !updating { panel.alphaValue = 0 }
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1.0
         }
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 1.45, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: pen == nil ? 1.45 : 2.4, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.presentation == current else { return }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.28
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     self.panel.animator().alphaValue = 0.0
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
-                        if let self, self.panel.alphaValue < 0.05 { self.panel.orderOut(nil) }
+                        if let self, self.presentation == current, self.panel.alphaValue < 0.05 {
+                            self.showingPen = nil
+                            self.panel.orderOut(nil)
+                        }
                     }
                 })
             }
@@ -859,6 +877,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         setupStandardMainMenu()
         telemetry.restoreBoardSettings()
         penRefresh = LenovoPenRefresh()
+        penRefresh?.onDockChange = { [weak self] in self?.telemetry.refreshPenDock() }
         penRefresh?.start()
         store.start()
         lockKeyboard = OPDLockKeyboard(bridge: store.bridge) {

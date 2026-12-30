@@ -86,6 +86,9 @@ final class OPDTelemetryStore: ObservableObject {
     @Published var torch = false
     @Published var doubleTap = false
     @Published var pen = false
+    let penConnection = LenovoPenConnection()
+    let penPressureTest = TBPenPressureTest()
+    let penAssist = TBPenAssistModel()
     @Published private(set) var penStatus = TBPenStatus()
     @Published var penNotices = UserDefaults.standard.object(forKey: "TB.penNotices") as? Bool ?? true {
         didSet {
@@ -93,17 +96,25 @@ final class OPDTelemetryStore: ObservableObject {
             resetPenNotices()
         }
     }
+    @Published var autoConnectPen = UserDefaults.standard.bool(forKey: "TB.penDockConnect") {
+        didSet {
+            UserDefaults.standard.set(autoConnectPen, forKey: "TB.penDockConnect")
+            if !autoConnectPen { penConnection.stopDockSearch() }
+            reconcilePenTimer()
+            if currentMode >= 2 { refreshPenDock() }
+        }
+    }
     @Published var readPenBattery = UserDefaults.standard.bool(forKey: "TB.readPenBattery") {
         didSet {
             UserDefaults.standard.set(readPenBattery, forKey: "TB.readPenBattery")
-            if readPenBattery && penStarted && desktopSuspensions.isEmpty { TBPenBattery.shared.start() }
+            if readPenBattery && penStarted && pen && desktopSuspensions.isEmpty { TBPenBattery.shared.start() }
             else {
                 TBPenBattery.shared.stop()
                 onPenNotice?(nil)
             }
         }
     }
-    var onPenNotice: ((OPDHUDContent?) -> Void)?
+    var onPenNotice: ((TBPenBanner?) -> Void)?
     private var penNotice = TBPenNotice()
     private var penNVT = TBPenNVT()
     private var penTimer: Timer?
@@ -148,7 +159,13 @@ final class OPDTelemetryStore: ObservableObject {
                 guard let self else { return }
                 self.sample = s
                 if !subs.isEmpty || !self.subsystems.isEmpty { self.subsystems = subs }
-                if self.currentMode >= 2 { self.acceptPen(s.tbPenStatus ?? "") }
+                if self.currentMode >= 2 {
+                    // A sample queued before a fast dock edge can trail the
+                    // main-queue notification. Recheck only conflicting edges.
+                    let line = s.tbPenStatus ?? ""
+                    let changed = TBPenStatus(line).mask != self.penStatus.mask
+                    self.acceptPen(changed ? self.bridge.readPenStatus() : line)
+                }
                 self.reloadHistory()
                 if s.kernelAvailable {
                     let changed = self.applyAccessories((s.tbTorchOn, s.tbDoubleTapOn, s.tbPenOn)) ||
@@ -181,8 +198,20 @@ final class OPDTelemetryStore: ObservableObject {
 
     private func applyAccessories(_ values: (Bool, Bool, Bool)) -> Bool {
         guard values != (torch, doubleTap, pen) else { return false }
+        let penChanged = pen != values.2
         let lightChanged = torch != values.0
         (torch, doubleTap, pen) = values
+        if penChanged && penStarted {
+            penAssist.follow(pen: pen, paused: !desktopSuspensions.isEmpty)
+            if readPenBattery && pen && desktopSuspensions.isEmpty { TBPenBattery.shared.start() }
+            else { TBPenBattery.shared.stop() }
+            penNVT = TBPenNVT()
+        }
+        if !pen {
+            penPressureTest.stop()
+            penConnection.stopDockSearch()
+            penConnection.suspend()
+        }
         if lightChanged { reconcilePolling() }
         return true
     }
@@ -208,12 +237,26 @@ final class OPDTelemetryStore: ObservableObject {
     private func startPenMonitoring() {
         guard !penStarted else { return }
         penStarted = true
+        penAssist.follow(pen: pen, paused: !desktopSuspensions.isEmpty)
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.penAssist.refresh() }
+            }.store(in: &penSubscriptions)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .sink { [weak self] note in
+                guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      app.bundleIdentifier == "org.unixnu.tb710fu.TBPenPressure" else { return }
+                Task { @MainActor in self?.penAssist.refresh() }
+            }.store(in: &penSubscriptions)
         // TBPenBattery publishes on the main actor. A change of connection
         // can indicate a different pen. Never resurrect the previous cache.
+        TBPenBattery.shared.$verified.removeDuplicates().sink { [weak self] model in
+            self?.penConnection.systemModelChanged(model)
+        }.store(in: &penSubscriptions)
         TBPenBattery.shared.$connected.dropFirst().sink { [weak self] _ in
             self?.penNVT = TBPenNVT()
         }.store(in: &penSubscriptions)
-        if readPenBattery { TBPenBattery.shared.start() }
+        if readPenBattery && pen && desktopSuspensions.isEmpty { TBPenBattery.shared.start() }
         let workspace = NSWorkspace.shared.notificationCenter
         for (name, key, paused) in [
             (NSWorkspace.screensDidSleepNotification, "display", true),
@@ -232,11 +275,14 @@ final class OPDTelemetryStore: ObservableObject {
         guard desktopSuspensions.contains(key) != paused else { return }
         if paused { desktopSuspensions.insert(key) }
         else { desktopSuspensions.remove(key) }
+        if penStarted { penAssist.follow(pen: pen, paused: !desktopSuspensions.isEmpty) }
         if paused {
+            penPressureTest.stop()
             penNVT = TBPenNVT()
             penStatus = TBPenStatus()
             if readPenBattery { TBPenBattery.shared.stop() }
-        } else if penStarted && readPenBattery && desktopSuspensions.isEmpty {
+            penConnection.suspend()
+        } else if penStarted && pen && readPenBattery && desktopSuspensions.isEmpty {
             TBPenBattery.shared.start()
         }
         resetPenNotices()
@@ -254,7 +300,7 @@ final class OPDTelemetryStore: ObservableObject {
     private func reconcilePenTimer() {
         penTimer?.invalidate()
         penTimer = nil
-        guard penStarted, penNotices, desktopSuspensions.isEmpty, currentMode < 2 else { return }
+        guard penStarted, penNotices || autoConnectPen, desktopSuspensions.isEmpty, currentMode < 2 else { return }
         acceptPen(bridge.readPenStatus())
         guard penStatus.hasHall else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -270,7 +316,12 @@ final class OPDTelemetryStore: ObservableObject {
     func penPower(_ battery: TBPenBattery) -> TBPenPower {
         TBPenPower(enabled: readPenBattery, connected: battery.connected,
                    level: battery.level, charging: battery.charging, mask: penStatus.mask,
-                   nvt: penNVT.current(at: ContinuousClock.now))
+                   nvt: penNVT.forDisplay(at: ContinuousClock.now), dock: penStatus.dock)
+    }
+
+    func refreshPenDock() {
+        guard penStarted, desktopSuspensions.isEmpty, penNotices || readPenBattery || autoConnectPen || currentMode >= 2 else { return }
+        acceptPen(bridge.readPenStatus())
     }
 
     private func acceptPen(_ line: String) {
@@ -281,20 +332,26 @@ final class OPDTelemetryStore: ObservableObject {
         let leaving = next.mask == 0 && next.enabled && !next.inRange && old.historical &&
             (next.penType == -1 || next.penType == penStatus.penType)
         let lastDetail = leaving ? old.detail : nil
+        if next.mask.map({ $0 > 0 }) != penStatus.mask.map({ $0 > 0 }) {
+            TBPenBattery.shared.dockChanged(attached: (next.mask ?? 0) > 0)
+        }
         penNVT.observe(next, at: now)
         if penStatus != next { penStatus = next }
+        penConnection.observeDock(next, allowed: autoConnectPen && pen, reader: bridge)
         guard penNotices, next.hasHall else {
             penNotice = TBPenNotice()
+            onPenNotice?(nil)
             return
         }
+        // One Hall channel takes 200 ms to settle. Do not replace the last
+        // confirmed position with a missing sample during that interval.
+        if next.dock.settling { return }
+        if next.mask == nil { onPenNotice?(nil) }
         let power = penPower(TBPenBattery.shared)
-        let level = power.detail ?? lastDetail
+        let live = power.level != nil && !power.historical
         guard let title = penNotice.update(mask: next.mask, charging: power.charging,
-                                           hasLevel: level != nil, now: now) else { return }
-        let detail = level ??
-            (power.charging == true ? "已连接电源" : (next.mask == 0 ? "可以开始书写" : "等待笔电量信息"))
-        onPenNotice?(OPDHUDContent(icon: power.charging == true ? "bolt.fill" : "pencil.tip",
-                                  title: title, subtitle: detail))
+                                           hasLevel: live, state: power.state, now: now) else { return }
+        onPenNotice?(TBPenBanner(title, attached: (next.mask ?? 0) > 0, power: power, previous: lastDetail))
     }
 
     func setAccessory(_ action: String, _ on: Bool) {
@@ -405,10 +462,11 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func reconcilePolling() {
+        if !windowNeedsSamples || mainWindowSection != .pen { penPressureTest.stop() }
         let desired: Int
         // Only Overview draws subsystem graphs. Editing text, touch settings
         // and audio needs no 1 Hz system-wide scan or active frame counters.
-        let needsSensors = windowNeedsSamples && (mainWindowSection == .display || mainWindowSection == .power)
+        let needsSensors = windowNeedsSamples && [.display, .power, .pen].contains(mainWindowSection)
         if !desktopSuspensions.isEmpty { desired = 0 }
         else if needsSubsystems { desired = 3 }
         else if popoverVisible || needsSensors { desired = 2 }
@@ -432,7 +490,10 @@ final class OPDTelemetryStore: ObservableObject {
     }
 
     func stop() {
+        penAssist.follow(pen: false, paused: true)
+        penPressureTest.stop()
         if penStarted && readPenBattery { TBPenBattery.shared.stop() }
+        penConnection.suspend()
         penStarted = false
         penNVT = TBPenNVT()
         penSubscriptions.removeAll()
@@ -666,7 +727,7 @@ struct OPDPopoverView: View {
             }
             Button {
                 onDismiss()
-                onOpenMainWindow(.power)
+                onOpenMainWindow(.pen)
             } label: {
                 TBPenAccessoryView(telemetry: telemetry, compact: true)
                     .contentShape(Rectangle())

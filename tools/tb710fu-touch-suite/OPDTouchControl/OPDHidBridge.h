@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #import "OPDTelemetryBridge.h"
+#import "Pen/OPDPenSession.h"
 
 NS_ASSUME_NONNULL_BEGIN
 

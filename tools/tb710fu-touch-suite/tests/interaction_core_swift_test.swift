@@ -138,6 +138,37 @@ struct InteractionCoreSwiftTest {
         } } }
         let dual = TBPenStatus("hall_age_ms=500 hall_mask=3 tip_down=9 tip_up=8 light_down=2")
         check(dual.mask == 3 && dual.strokes != nil, "dual magnet and stroke counters")
+        var test = TBPenTestCounts()
+        test.begin(legacy)
+        test.begin(dual)
+        let missed = TBPenStatus("tip_down=12 tip_up=12")
+        check(test.contacts(missed) == "3 / 4" && test.clicks == 0 && test.doubles == 0,
+              "driver edges cannot synthesize an AppKit click")
+        test.begin(missed)
+        check(test.contacts(missed) == "3 / 4" && test.contacts(legacy) == "—", "stable baseline")
+        test.down(1, pressure: nil)
+        test.up()
+        test.down(1, pressure: 0.25)
+        test.moved(0.63)
+        test.moved(0.20)
+        test.point(0, quartz: 0.44, standalone: false)
+        test.point(0.40, quartz: 0.32, standalone: true)
+        check(test.peak == 63 && test.quartzPeak == 44 && test.pointEvents == 1, "independent event paths")
+        test.up()
+        test.moved(0.85)
+        check(test.peak == 63 && !test.pressed && test.doubles == 0, "track pressure only during contact")
+        test.down(2, pressure: nil)
+        check(test.quartzPeak == nil && test.pointEvents == 0, "per stroke reset")
+        test.point(0.71, quartz: .nan, standalone: true)
+        check(test.peak == 71 && test.quartzPeak == nil, "standalone tablet point")
+        let spi = TBPenStatus("enabled=1 pro_manual=1 pro_link=0 pro_ack=1 spi_peak=4095 hid_peak=4095")
+        check(spi.manualProfile == true && spi.proProfile != nil && spi.pressurePath != nil, "SPI profile independent of BLE")
+        check(legacy.manualProfile == nil && legacy.pressurePath == nil, "old kernel lacks profile selection")
+        test.up()
+        test.down(3, pressure: .nan)
+        test.up()
+        check(test.clicks == 4 && test.doubles == 1 && test.peak == nil, "macOS double click count exactly two")
+        check(test.contacts(TBPenStatus("tip_down=0 tip_up=0")) == "—", "reject counter reset")
         for line in ["hall_mask=3", "hall_mask=0 hall_age_ms=501", "hall_mask=2 hall_age_ms=-1",
                      "hall_mask=4 hall_age_ms=5", "hall_mask=-1 hall_age_ms=-1"] {
             check(TBPenStatus(line).mask == nil, "reject invalid Hall reading \(line)")
@@ -174,6 +205,150 @@ struct InteractionCoreSwiftTest {
         let full = TBPenPower(enabled: true, connected: true, level: 100, charging: nil, mask: 3)
         check(full.summary == "100%", "full battery alone cannot imply active charging")
         testPenBatterySources()
+        testPenDock()
+    }
+
+    private static func testPenDock() {
+        let valid = "enabled=1 hall_mask=1 hall_age_ms=40 dock=2 dock_phase=on dock_reason=none " +
+                    "charging=yes cps_level=46 cps_age_ms=29999"
+        func status(_ overrides: String = "") -> TBPenStatus { TBPenStatus(valid + " " + overrides) }
+        func power(_ s: TBPenStatus, ble: Bool = false, charge: Bool? = nil) -> TBPenPower {
+            TBPenPower(enabled: ble, connected: ble, level: 79, charging: charge, mask: s.mask, dock: s.dock)
+        }
+        func radio(_ mode: Int, count: Int = 5, seen: Int = 1, errors: Int = 0) -> TBPenScanProgress? {
+            TBPenScanProgress("requested=1 mode=\(mode) reports=32 extended=\(count) pen=\(seen) " +
+                              "starts=3 errors=\(errors) last=0x0")
+        }
+        var trigger = TBPenDockTrigger()
+        let attached = status("dock_peer=1")
+        let dockCutoff = status("dock_peer=1 dock=3 dock_phase=stopped dock_reason=limit cps_level=-1")
+        let removed = status("dock_peer=2 dock=1 hall_mask=0")
+        check(!trigger.begin(attached, allowed: false), "disabled by default")
+        for invalid in ["", "dock_peer=1 cps_age_ms=30000", "dock_peer=1 hall_age_ms=501",
+                        "dock_peer=1 dock_phase=stopped dock_reason=hot",
+                        "dock_peer=1 dock=0 dock_phase=waiting", "dock_peer=2", "dock_peer=1 cps_level=-1"] {
+            check(!trigger.begin(status(invalid), allowed: true), "dock needs address plus status " + invalid)
+        }
+        check(trigger.begin(attached, allowed: true), "first confirmed attachment")
+        for again in [attached, TBPenStatus(), status("dock_peer=1 hall_mask=3"), dockCutoff] {
+            check(!trigger.begin(again, allowed: true), "no repeat or new link on stale Hall")
+        }
+        check(!trigger.begin(removed, allowed: true), "detach rearms")
+        check(trigger.begin(dockCutoff, allowed: true), "100 percent cutoff is a real status packet")
+        check(!trigger.begin(dockCutoff, allowed: false), "explicit opt out")
+        func sample(_ value: Int, matched: Int, other: Int = 0, link: Int = 0,
+                    errors: Int = 0, mode: Int = 3) -> TBPenScanProgress {
+            TBPenScanProgress("mode=\(mode) reports=\(value+8) extended=\(value+7) starts=3 " +
+                              "errors=\(errors) pen=\(value) dock_link=\(link) " +
+                              "dock_match=\(matched) dock_other=\(other)")!
+        }
+        let base = sample(3, matched: 2)
+        let match = sample(5, matched: 4)
+        let real = sample(5, matched: 4, link: 1)
+        check(match.onlyDockReports(since: base), "fresh matching radio reports")
+        check(real.oneDockLink(since: match), "one successful matching central link")
+        for rejected in [base, sample(4, matched: 2), sample(6, matched: 4),
+                         sample(5, matched: 4, other: 1), sample(5, matched: 4, errors: 1),
+                         sample(5, matched: 4, mode: 2), real] {
+            check(!rejected.onlyDockReports(since: base), "stale, mixed or concurrent radio session")
+        }
+        for rejected in [base, match, sample(6, matched: 4, link: 1), sample(5, matched: 4, link: 2),
+                         sample(5, matched: 4, other: 1, link: 1), sample(5, matched: 4, link: 1, mode: 1)] {
+            check(!rejected.oneDockLink(since: match), "no unique address-checked link")
+        }
+        check(!real.oneDockLink(since: nil) && !match.onlyDockReports(since: radio(3)),
+              "missing driver counters cannot authorize a link")
+        let common = "mode=3 starts=1 errors=0 dock_link=0 dock_other=0 tip_link=0 "
+        let tipStart = TBPenScanProgress(common + "reports=8 extended=7 pen=0 dock_match=0 tip_match=0 tip_other=0")
+        let tipOK = TBPenScanProgress(common + "reports=9 extended=8 pen=1 dock_match=0 tip_match=1 tip_other=0")
+        let tipMixed = TBPenScanProgress(common + "reports=10 extended=9 pen=1 dock_match=1 tip_match=0 tip_other=1")
+        check(tipOK?.noCandidates(since: tipStart)?.contains("笔尖地址一致") == true &&
+              tipOK?.onlyDockReports(since: tipStart) == false &&
+              tipMixed?.onlyDockReports(since: tipStart) == false, "tip and dock cannot authorize each other")
+        check(status("tip_peer=1 command=2 pending=0 ack=1 rc=0 dock=1 hall_mask=0")
+            .discovery?.contains("笔尖") == true, "tip address confirmation while searching off the dock")
+        let peer = "mode=3 reports=8 extended=7 starts=1 errors=0 dock_link=0 "
+        let first = TBPenScanProgress(peer + "pen=0 dock_match=0 dock_other=0")
+        let same = TBPenScanProgress(peer + "pen=1 dock_match=1 dock_other=0")
+        let other = TBPenScanProgress(peer + "pen=0 dock_match=0 dock_other=1")
+        check(same?.noCandidates(since: first)?.contains("地址一致") == true &&
+              other?.noCandidates(since: first)?.contains("不符") == true &&
+              same?.noCandidates(since: same) == nil, "dock comparison belongs to this search")
+        check(status("dock_peer=1").dockPeerHint != nil &&
+              status("dock_peer=2").dockPeerHint == nil &&
+              status("dock_peer=2 dock=1 hall_mask=0").dockPeerHint != nil &&
+              status("dock_peer=1 hall_age_ms=501").dockPeerHint == nil &&
+              status("dock_peer=1 enabled=0").dockPeerHint == nil, "respect dock state and freshness")
+        let initial = radio(3)
+        check(radio(1)?.noCandidates(since: initial)?.contains("传统") == true, "legacy scan guidance")
+        check(radio(3, count: 6)?.noCandidates(since: initial)?.contains("扩展广播") == true,
+              "extended traffic without a matching pen")
+        check(radio(3, count: 6, seen: 2)?.noCandidates(since: initial)?.contains("Tab Pen Pro") == true,
+              "current manual search saw a pen only on the radio")
+        check(initial?.noCandidates(since: initial) == nil && initial?.noCandidates(since: nil) == nil &&
+              radio(3, seen: 0)?.noCandidates(since: initial) == nil, "never reuse a previous radio sighting")
+        check(radio(3, errors: 1)?.noCandidates(since: initial)?.contains("错误") == true,
+              "stalled scan with a new error")
+        check(radio(4) == nil && radio(3, count: 0) == nil && TBPenScanProgress("mode=3") == nil,
+              "malformed radio counters")
+        let good = power(status())
+        check(good.level == 46 && good.charging == true && good.detail == "46% · 笔座", "CPS without Bluetooth")
+        check(power(status("dock=3 charging=no cps_level=0"), ble: true, charge: true).summary == "0% · 未在充电",
+              "fresh zero and explicit no from receiver take precedence over Bluetooth")
+        for condition in ["dock=0", "dock=1", "dock=4", "hall_mask=0", "enabled=0", "hall_age_ms=501",
+                          "dock_phase=starting", "dock_phase=off", "charging=full", "charging=bad",
+                          "cps_level=-1", "cps_level=101", "cps_age_ms=30000", "cps_age_ms=-1"] {
+            let p = power(status(condition))
+            check(p.charging == nil && p.level == nil, "reject invalid CPS status \(condition)")
+        }
+        let settling = status("dock=0 dock_phase=waiting")
+        check(settling.mask == nil && settling.dock.settling, "pending single Hall cannot announce contact")
+        check(power(status("dock=1 hall_mask=0"), ble: true, charge: true).charging == nil, "removal wins over BLE")
+        check(power(status("cps_age_ms=30000"), ble: true, charge: true).charging == true, "independent live BAS")
+        check(power(status("charging=unknown")).charging == nil, "percentage cannot imply current")
+        let stopped = "dock_phase=stopped charging=unknown "
+        for (reason, expected) in [("hot", TBPenCharge.hot), ("cold", .cold), ("dock-fault", .misplaced),
+                                   ("limit", .limit), ("ept", .stopped), ("irq-ack", .stopped)] {
+            let p = power(status(stopped + "dock_reason=" + reason), ble: true, charge: true)
+            check(p.charging == false && p.state == expected && p.level == 79, "blocked transmitter \(reason)")
+        }
+        let cutoff = status(stopped + "dock_reason=limit cps_level=-1 cps_age_ms=-1")
+        let past = power(cutoff)
+        check(past.historical && past.level == nil && past.charging == false &&
+              past.detail == "上次 100% · 笔座" && past.summary == "上次 100% · 笔座 · 已停充",
+              "limit preserves the reason without an invented live percentage")
+        let pastBanner = TBPenBanner("手写笔充电已暂停", attached: true, power: past)
+        check(pastBanner.level == nil && pastBanner.subtitle.contains("上次"), "no stale battery gauge")
+        check(power(status(stopped + "dock_reason=limit hall_age_ms=501")).detail == nil,
+              "expired Hall data cannot revive an old cutoff")
+        let verified = power(cutoff, ble: true, charge: true)
+        check(!verified.historical && verified.detail == "79% · 蓝牙" && verified.summary == "79% · 已停充",
+              "real BLE percentage wins over the historical limit")
+        let old = TBPenNVT.Reading(level: 62, type: 5, at: .now, historical: true)
+        let stale = TBPenPower(enabled: false, connected: false, level: nil, charging: nil,
+                               mask: cutoff.mask, nvt: old, dock: cutoff.dock)
+        check(stale.detail == past.detail, "current attachment cutoff supersedes the writing history")
+        let full = power(status(stopped + "dock_reason=full charging=full cps_level=100"))
+        check(full.summary == "100% · 已充满" && full.charging == false, "fresh terminal packet")
+        check(power(status(stopped + "dock_reason=full charging=full cps_age_ms=30000")).level == nil,
+              "terminal packet also expires")
+        var notice = TBPenNotice()
+        check(notice.update(mask: 0, charging: nil) == nil, "initial removal is silent")
+        check(notice.update(mask: 1, charging: nil) == "手写笔已吸附", "one confirmed attach")
+        check(notice.update(mask: 3, charging: true, hasLevel: true, state: .charging) == "手写笔正在充电",
+              "late ACK and percentage update together")
+        check(notice.update(mask: 2, charging: false, hasLevel: true, state: .full) == "手写笔已充满",
+              "charging to full")
+        check(notice.update(mask: 2, charging: false, hasLevel: true, state: .full) == nil, "full once")
+        check(notice.update(mask: 2, charging: false, state: .stopped) == nil, "silent full expiry")
+        check(notice.update(mask: 0, charging: nil) == "已取下手写笔", "single detach")
+        let wrong = power(status(stopped + "dock_reason=dock-fault"))
+        let banner = TBPenBanner("手写笔充电已暂停", attached: true, power: wrong)
+        check(banner.subtitle == "请重新对准笔座" && banner.level == nil, "actionable fault without fake percentage")
+        check(status("command=1 pending=0 ack=1 rc=0").discovery == nil, "support ACK is not pairing")
+        check(status("command=2 pending=1 ack=1 rc=0").discovery?.contains("正在请求") == true, "pending search")
+        check(status("command=2 pending=0 ack=1 rc=0").discovery?.contains("已确认") == true, "search confirmed")
+        check(status("command=2 pending=0 ack=0 rc=-3").discovery?.contains("未确认") == true, "search rejected")
     }
 
     private static func testPenBatterySources() {
@@ -235,6 +410,15 @@ struct InteractionCoreSwiftTest {
         check(switched.current(at: start + .seconds(2))?.source == "触控估计", "unknown type needs new evidence")
         nvt.observe(frame(10, 0, type: -1, visible: 0), at: start + .seconds(1))
         check(nvt.current(at: start + .seconds(1)) == nil, "hide a departed pen while away from the dock")
+        let departed = nvt.forDisplay(at: start + .seconds(1))
+        check(departed?.historical == true && departed?.level == 70 &&
+              nvt.forDisplay(at: start + .seconds(120)) == nil, "departure only preserves bounded display history")
+        var again = nvt
+        again.observe(frame(11, 0, visible: 1), at: start + .seconds(2))
+        check(again.forDisplay(at: start + .seconds(2)) == nil, "do not carry history to a new proximity")
+        again = nvt
+        again.observe(TBPenStatus(), at: start + .seconds(2))
+        check(again.forDisplay(at: start + .seconds(2)) == nil, "missing measurements clear display history")
         nvt.observe(frame(10, 0, type: -1, visible: 0, mask: 1), at: start + .seconds(3))
         let past = TBPenPower(enabled: false, connected: false, level: 5, charging: true, mask: 1,
                               nvt: nvt.current(at: start + .seconds(119)))

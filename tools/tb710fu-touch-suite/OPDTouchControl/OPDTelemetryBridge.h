@@ -6,6 +6,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// Explicit 30-second test on the frontmost settings page. No raw reports.
+@interface TBPenPressureTest : NSObject
+- (BOOL)start;
+- (void)stop;
+@property(nonatomic, readonly) BOOL running;
+@property(nonatomic, readonly) int32_t peak;
+@property(nonatomic, readonly) int32_t maximum;
+@property(nonatomic, readonly) int32_t contacts;
+@end
+
 @interface OPDSubsysKv : NSObject
 @property (nonatomic, copy) NSString *key;
 @property (nonatomic, copy) NSString *val;
@@ -178,6 +188,8 @@ typedef void (^OPDTelemetryReportHandler)(NSString * _Nullable basePath, NSError
 - (BOOL)setDoubleTap:(BOOL)on;
 - (BOOL)setPen:(BOOL)on;
 + (BOOL)setPenPairing:(BOOL)searching NS_SWIFT_NAME(setPenPairing(_:));
++ (BOOL)setPenProLink:(BOOL)connected NS_SWIFT_NAME(setPenProLink(_:));
+- (BOOL)setPenProfile:(BOOL)manual;
 - (BOOL)setAlsEnable:(BOOL)enable;
 - (int32_t)readChargeLimit;
 - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on

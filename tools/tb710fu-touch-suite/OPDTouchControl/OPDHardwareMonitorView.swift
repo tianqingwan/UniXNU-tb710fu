@@ -149,11 +149,7 @@ struct OPDHardwareMonitorView: View {
     }
 
     private var tbInputCard: some View {
-        tbCard("手写笔与传感器", icon: "pencil.tip", detail: "NT36532") {
-            Text(s.tbPenText).font(.callout)
-            TBPenAccessoryView(telemetry: telemetry)
-                .font(.callout)
-            Divider()
+        tbCard("传感器", icon: "gyroscope", detail: "ALS · IMU") {
             Text(s.alsLux >= 0 ? "环境光 \(s.alsLux) lux" : "环境光 —")
             Text(s.imuOrient >= 0 ? "方向 \(Int(s.imuOrient) * 90)°" : "方向 —")
             Text(s.tbAccelValid ? "加速度 \(s.accelX), \(s.accelY), \(s.accelZ) mm/s²" : "加速度 —")

@@ -44,6 +44,8 @@ xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$repo/tests/tb710fu_motion_test.
 "$tests/motion"
 xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$root/tests/tap_contact.cpp" -o "$tests/tap-contact"
 "$tests/tap-contact"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$root/tests/pen_tip.cpp" -o "$tests/pen-tip"
+"$tests/pen-tip"
 xcrun clang++ -std=c++17 -Wall -Wextra -Werror -I"$root/OPDUnlock" \
     "$root/tests/unlock_core_test.cpp" -o "$tests/unlock-core"
 "$tests/unlock-core"
@@ -90,6 +92,11 @@ xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$repo/package/T
     "$root/tests/pen_battery.swift" -o "$tests/pen-battery"
 "$tests/pen-battery"
 
+xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -O2 \
+    "$root/tests/pen_session.mm" -framework ApplicationServices -framework AppKit \
+    -framework CoreGraphics -framework IOKit -framework Foundation -o "$tests/pen-session"
+"$tests/pen-session"
+
 for tool in opd-display-scale opd-display-rotate; do
     xcrun clang -arch arm64 -mmacosx-version-min=26.0 -fobjc-arc -O2 \
         -framework Cocoa -framework CoreGraphics "$root/$tool.m" -o "$out/$tool"
@@ -135,6 +142,11 @@ if [ "$rime" -eq 1 ]; then
 fi
 if [ "$render" -eq 1 ]; then
     mkdir -p "$tests/render"
+    "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI \
+        "$ui/OPDInteractionCore.swift" "$ui/TBPenHUD.swift" "$root/tests/pen_hud.swift" -o "$tests/pen-hud"
+    pen_png="$app/Contents/Resources/TabPenPro.png"
+    cmp "$ui/Resources/TabPenPro.png" "$pen_png"
+    "$tests/pen-hud" "$tests/render" "$pen_png"
     "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI -framework CoreAudio \
         "$ui/TB710FUAudio.swift" "$ui/TB710FUAudioView.swift" "$root/tests/audio_view.swift" -o "$tests/audio-view"
     "$tests/audio-view" "$tests/render"

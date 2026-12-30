@@ -9,6 +9,7 @@ import SwiftUI
 enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     case overview
     case touch
+    case pen
     case keyboard
     case display
     case audio
@@ -19,6 +20,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "硬件总览"
         case .touch:    return "触控与手势"
+        case .pen:      return "手写笔"
         case .keyboard: return "虚拟键盘"
         case .display:  return "显示与传感"
         case .audio:    return "声音输出"
@@ -29,6 +31,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "gauge.with.dots.needle.67percent"
         case .touch:    return "hand.point.up.left.and.text"
+        case .pen:      return "pencil.tip"
         case .keyboard: return "keyboard"
         case .display:  return "display"
         case .audio:    return "hifispeaker.2"
@@ -97,6 +100,7 @@ struct OPDMainWindowView: View {
         switch selection {
         case .overview: OPDHardwareMonitorView(telemetry: telemetry)
         case .touch: OPDTouchSettingsView(store: store, kbd: kbd)
+        case .pen: TBPenSettingsView(telemetry: telemetry)
         case .keyboard: OPDKeyboardSettingsView(store: store, kbd: kbd)
         case .display: OPDDisplaySensorsSettingsView(store: store, telemetry: telemetry)
         case .audio: TBOutputSettingsView()
