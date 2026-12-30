@@ -70,6 +70,7 @@ HEADERS = [
     PACKAGE / 'Tb710fuBluetoothClock.h',
     PACKAGE / 'Tb710fuBluetoothHci.h',
     PACKAGE / 'Tb710fuBluetoothHciShim.h',
+    PACKAGE / 'Tb710fuBluetoothExtended.h',
     PACKAGE / 'qbt_transport.h',
     PACKAGE / 'Tb710fuBluetoothQca.h',
     PACKAGE / 'Tb710fuBluetoothPower.h',

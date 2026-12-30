@@ -60,6 +60,10 @@ extern "C" bool tb710fu_backlight_is_off(void);
 #include "Tb710fuBluetoothQca.h"
 #include "qbt_transport.h"
 
+// The board input archive owns the pen dock. The UART never reads I2C
+// and has no interface to retrieve its current address.
+extern "C" int tb710fu_pen_dock_compare(const uint8_t *, uint64_t);
+
 /* Tb710fuBluetoothWcnPmu.cpp: installs the WCN7850 board-rail provider this file's power stage
  * asks for through tb710fu_bluetooth_rail_provider(). */
 extern void tb710fu_wcn_pmu_install(void);
@@ -1120,6 +1124,26 @@ void btWorker(void *, wait_result_t)
         }
     }
 
+    static Tb710fuBtVscShim gVscShim = {};
+    gVscShim.le.compareDock = [](const uint8_t *address) -> int {
+        return tb710fu_pen_dock_compare(address,nowNs()/1000000ull);
+    };
+    // Establish the real radio capabilities before a legacy host chooses
+    // a command family. These read-only queries never change the scan mode.
+    // A failed probe leaves the existing transport usable. The standard
+    // replies during bluetoothd initialization can also supply the bits.
+    {
+        Tap caps = {};
+        if (!hciTransact(0x2003, nullptr, 0, 350u, &caps) && caps.got &&
+            caps.kind == TB_BT_QCA_REPLY_CC && caps.status == 0 && caps.len == 8)
+            gVscShim.le.feature = (caps.data[1] & 0x10u) != 0;
+        caps = {};
+        if (!hciTransact(0x1002, nullptr, 0, 350u, &caps) && caps.got &&
+            caps.kind == TB_BT_QCA_REPLY_CC && caps.status == 0)
+            gVscShim.le.commands = Tb710fuBtExtended::supports(caps.data,caps.len);
+        gVscShim.le.dirty = true;
+    }
+
     static uint64_t gBtIdleEvent = 0;
     auto btIdleWait = [](uint64_t ticket, uint32_t ms) {
         if (!ms) return;
@@ -1180,7 +1204,6 @@ void btWorker(void *, wait_result_t)
     /* Non-blocking H4 bridge between /dev/cu.BLTH (bluetoothd) and 3 Mbaud GENI UART,
      * with QCA IBS (0xFE sleep / 0xFD wake / 0xFC wake-ack) framing and Broadcom/Apple
      * VSC compatibility shim (0xfc79/0xfc5a/0xfc01/0x0c5a/0x0c5b + LE oat). */
-    static Tb710fuBtVscShim gVscShim = {};
     static uint64_t bridgeSession;
     auto deliverShimRx = [](const uint8_t *p, size_t n) -> size_t {
         return qbt_transport_receive_session(bridgeSession, p, (uint32_t)n);
@@ -1196,21 +1219,18 @@ void btWorker(void *, wait_result_t)
     bool ibsAsleep = false;
     uint32_t ibsWakeTimeouts = 0;
     uint32_t txLogCount = 0;
-    uint32_t rxLogCount = 0;
     uint64_t summaryDueNs = 0;
     uint8_t buf[256];
 
     auto processUartRx = [&](bool deliverToTty) -> bool {
         if (deliverToTty) {
             gVscShim.drainRx(deliverShimRx);
-            if (gVscShim.rxSpace() < sizeof(buf) + sizeof(gVscShim.deferredRx)) return false;
+            if (gVscShim.rxSpace() < Tb710fuBtVscShim::rxReserve) return false;
         }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
+        if (rrc != TB_BT_GENI_OK) native_tb710fu_bt_stats[1] = -rrc;
         if (!rxLen) return false;
-        uint8_t filtered[256];
-        size_t filtLen = 0;
-        bool flushedMidChunk = false;
         for (uint32_t i = 0; i < rxLen; ++i) {
             const uint8_t b = buf[i];
             if (gVscShim.discardPreviousByte(b)) continue;
@@ -1230,29 +1250,16 @@ void btWorker(void *, wait_result_t)
                     continue;
                 }
             }
-            const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
-            if (deliverToTty) {
-                filtered[filtLen++] = value;
-                if (gVscShim.deferredRxLen && gVscShim.rxFramer.pos == 0) {
-                    (void)gVscShim.enqueueRx(filtered, filtLen);
-                    filtLen = 0;
-                    (void)gVscShim.flushDeferredRx();
-                    flushedMidChunk = true;
-                }
+            if (!deliverToTty) {
+                gVscShim.dormantByte(b);
+            } else if (!gVscShim.receiveByte(b)) {
+                // rxReserve is a strict bound even with a previous partial event.
+                ++gVscShim.le.errors;
+                gVscShim.le.lastError = 0xffff01u;
+                gVscShim.le.dirty = true;
             }
         }
-        if (deliverToTty && (filtLen || flushedMidChunk)) {
-            if (filtLen && rxLogCount < 16u) {
-                ++rxLogCount;
-                btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
-                         rxLogCount, (unsigned)filtLen, rrc,
-                         filtLen > 0 ? filtered[0] : 0u, filtLen > 1 ? filtered[1] : 0u,
-                         filtLen > 2 ? filtered[2] : 0u, filtLen > 3 ? filtered[3] : 0u,
-                         filtLen > 4 ? filtered[4] : 0u, filtLen > 5 ? filtered[5] : 0u,
-                         filtLen > 6 ? filtered[6] : 0u);
-            }
-            // A short TTY receive leaves the suffix queued, in wire order.
-            if (filtLen) (void)gVscShim.enqueueRx(filtered, filtLen);
+        if (deliverToTty) {
             (void)gVscShim.flushDeferredRx();
             gVscShim.drainRx(deliverShimRx);
         }
@@ -1293,7 +1300,6 @@ void btWorker(void *, wait_result_t)
             reportedShortWrite = false;
             gVscShim.curTimeNs = nowNs();
             txLogCount = 0;
-            rxLogCount = 0;
             idleTicks = 0;
             btprintf("h4 bridge active=%u ibs_asleep=%u\n", (unsigned)active, (unsigned)ibsAsleep);
             bridgeSession = session;
@@ -1302,6 +1308,8 @@ void btWorker(void *, wait_result_t)
         if (active) {
             gVscShim.curTimeNs = nowNs();
             gVscShim.drainRx(deliverShimRx);
+            if (gVscShim.le.path == Tb710fuBtExtended::Unselected)
+                gVscShim.le.requested = __atomic_load_n(&qbt_le_compat,__ATOMIC_RELAXED) == 1;
             for (unsigned frames = 0; frames < 8u; ++frames) {
                 const int action = gVscShim.pullFrame(takeShimTx);
                 if (action == 2) {
@@ -1332,7 +1340,7 @@ void btWorker(void *, wait_result_t)
                         btprintf("h4 tx incomplete expected=%u result=%d\n", (unsigned)gVscShim.txHave, wrc);
                         reportedShortWrite = true;
                     }
-                    gVscShim.consumeForwarded();
+                    gVscShim.consumeForwarded(written);
                     busy = true;
                     if (!written) break;
                     continue;
@@ -1343,6 +1351,22 @@ void btWorker(void *, wait_result_t)
             if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
+        }
+        if (gVscShim.le.dirty) {
+            auto &l = gVscShim.le;
+            const uint32_t v[] = {l.feature,l.commands,l.path,l.scanStarts,
+                l.rxReports,l.rxExtended,l.penReports,l.rejected,l.createRequests,l.errors,l.lastError,
+                l.dockMatches,l.dockOther,l.dockLinks,
+                l.tipMatches,l.tipOther,l.tipLinks};
+            static_assert(sizeof(v) == sizeof(qbt_le_counts), "LE counter contract");
+            // The UART worker is the sole publisher. The sysctl refuses
+            // an in-progress snapshot instead of mixing search counters.
+            const uint32_t seq = __atomic_load_n(&qbt_le_sequence,__ATOMIC_RELAXED);
+            __atomic_store_n(&qbt_le_sequence,seq + 1,__ATOMIC_RELEASE);
+            for (unsigned i=0; i<QBT_LE_COUNTERS; ++i)
+                __atomic_store_n(&qbt_le_counts[i],v[i],__ATOMIC_RELEASE);
+            __atomic_store_n(&qbt_le_sequence,seq + 2,__ATOMIC_RELEASE);
+            l.dirty = false;
         }
         if (busy) {
             idleTicks = 0;

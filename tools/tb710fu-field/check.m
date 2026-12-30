@@ -258,10 +258,12 @@ static NSDictionary *stylus(NSString *s) {
     if (!s) return nil;
     NSMutableDictionary *d = [numeric(s, @"enabled ack rc pending attempts touch_ready fw hid_ready samples frames in_range tip buttons battery age_ms mode_event mode_frames metadata invalid tails hid_errors touch_errors tip_down tip_up light_down hall_mask hall_age_ms "
         @"raw_64 raw_128 raw_256 raw_512 raw_8191 raw_over first_64 first_128 first_256 first_512 first_8191 first_over peak_64 peak_128 peak_256 peak_512 peak_8191 peak_over zero_active zero_buttons "
-        @"pointer_requested pointer_active pointer_down pointer_up") mutableCopy];
+          @"pointer_requested pointer_active pointer_down pointer_up command dock cps_level cps_age_ms pro_link pro_ack") mutableCopy];
     d[@"battery"] = value(d[@"battery"]);
     d[@"battery_source"] = capture(s, @"\\bbattery_source=(nvt|unknown)\\b");
-    d[@"charging"] = capture(s, @"\\bcharging=(unknown)\\b");
+    d[@"charging"] = capture(s, @"\\bcharging=(unknown|yes|no|full)\\b");
+    d[@"dock_phase"] = capture(s, @"\\bdock_phase=([a-z-]+)\\b");
+    d[@"dock_reason"] = capture(s, @"\\bdock_reason=([a-z0-9-]+)\\b");
     return d;
 }
 
@@ -457,6 +459,10 @@ static void selfTest(void) {
     assert(camera(nil, nil)[@"bothEnumerated"] == NSNull.null);
     assert(stylus(@"battery=unknown battery_source=unknown charging=unknown")[@"battery"] == NSNull.null);
     assert([stylus(@"battery=76 battery_source=nvt charging=unknown")[@"battery"] isEqual:@76]);
+    NSDictionary *dock = stylus(@"battery=unknown battery_source=unknown charging=yes dock=3 dock_phase=on dock_reason=none cps_level=0 cps_age_ms=70");
+    assert([dock[@"charging"] isEqual:@"yes"] && [dock[@"dock_phase"] isEqual:@"on"] &&
+           [dock[@"cps_level"] isEqual:@0] && [dock[@"cps_age_ms"] isEqual:@70]);
+    assert([stylus(@"dock_phase=stopped dock_reason=dock-fault charging=unknown")[@"dock_reason"] isEqual:@"dock-fault"]);
     NSDictionary *hist = stylus(@"first_64=3 raw_64=7 raw_over=9 zero_active=12 zero_buttons=1 raw_x=43 pointer_requested=0 pointer_active=1 pointer_down=8 pointer_up=7");
     assert([hist[@"pointer_requested"] isEqual:@0] && [hist[@"pointer_active"] isEqual:@1]);
     assert([hist[@"pointer_down"] isEqual:@8] && [hist[@"pointer_up"] isEqual:@7]);

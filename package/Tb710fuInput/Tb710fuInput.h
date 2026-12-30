@@ -76,14 +76,33 @@ void tb710fu_no_sleep_set(int enabled);
 int tb710fu_pen_get(void);
 uint32_t tb710fu_pen_activity(void);
 uint32_t tb710fu_pen_dock_state(void);
-/* Cached telemetry only. No extra hardware polling or coordinates. */
-int tb710fu_pen_hall_status(uint64_t now_ms, int *age_ms);
+// Internal HCI matching only. +/-1 is the dock, +/-2 is an off-dock
+// tip page from this search. No identifier is returned to userspace.
+int tb710fu_pen_dock_compare(const uint8_t *address, uint64_t now_ms);
+uint64_t tb710fu_pen_search_tip(void);
+/* One cached snapshot. No hardware reads, device identifiers or coordinates. */
+struct tb710fu_pen_dock_snapshot {
+    int hall, hall_age_ms;
+    unsigned activity;
+    const char *phase, *reason, *charging;
+    int percent, age_ms;
+    unsigned peer_state; /* 0 absent, 1 attached, 2 recently removed */
+};
+struct tb710fu_pen_dock_snapshot tb710fu_pen_dock_read(uint64_t now_ms);
 size_t tb710fu_torch_status(char *dst, size_t capacity);
 size_t tb710fu_pen_status(char *dst, size_t capacity);
 size_t tb710fu_touch_status(char *dst, size_t capacity);
 void tb710fu_pen_set(int enabled);
 int tb710fu_pen_pairing_get(void);
 void tb710fu_pen_pairing_set(int searching);
+int tb710fu_pen_quiet_get(void);
+void tb710fu_pen_quiet_set(int quiet);
+int tb710fu_pen_ink_get(void);
+void tb710fu_pen_ink_set(int ink);
+int tb710fu_pen_profile_get(void);
+void tb710fu_pen_profile_set(int manual);
+int tb710fu_pen_pro_get(void);
+void tb710fu_pen_pro_set(int connected);
 void tb710fu_pen_dock_init(void);
 void tb710fu_pen_dock_poll(uint64_t now_ms);
 void tb710fu_pen_dock_suspend(int sleeping);

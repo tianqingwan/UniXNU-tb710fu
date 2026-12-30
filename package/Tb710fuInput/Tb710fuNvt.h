@@ -309,9 +309,17 @@ struct tb710fu_nvt_pen_cmd {
     int waiting_ack;
     int pending;
     int rc;
+    int haptics;
 };
 
 void tb710fu_nvt_pen_begin(struct tb710fu_nvt_pen_cmd *cmd, int mode);
+/* NT36532 0x7c accepts only off/on. It shares the 0x7b host command and
+ * ACK register but must not be treated as support or discovery. */
+static inline void tb710fu_nvt_pen_haptics_begin(struct tb710fu_nvt_pen_cmd *cmd, int on)
+{
+    tb710fu_nvt_pen_begin(cmd, (on == 0 || on == 1) ? on : -1);
+    if (cmd && cmd->pending) cmd->haptics = 1;
+}
 void tb710fu_nvt_pen_step(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_pen_cmd *cmd,
                           uint64_t now_ns);
 /* Cap a poller's sleep at the earliest command or tip-up deadline, including

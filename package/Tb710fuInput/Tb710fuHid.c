@@ -212,7 +212,7 @@ const uint8_t tb710fu_hid_pointer_descriptor[] = {
 
 const uint8_t tb710fu_hid_pen_descriptor[] = {
     /* Active Stylus Digitizer (0x0D/0x02 Pen -> 0x20 Stylus), Report ID 4, 9-byte payload:
-     * byte 0: Tip(0x42), Barrel(0x44), SecBarrel(0x5A), Invert(0x3C), InRange(0x32), Button 1, 2 pad
+     * byte 0: Tip(0x42), Barrel(0x44), SecBarrel(0x5A), Invert(0x3C), InRange(0x32), Button 1, Z, pad
      * bytes 1-2: X (0..32000, physical 0..2735 in 0.1mm)
      * bytes 3-4: Y (0..20000, physical 0..1710 in 0.1mm)
      * bytes 5-6: Tip Pressure (0x30, 0..8191)
@@ -241,9 +241,13 @@ const uint8_t tb710fu_hid_pen_descriptor[] = {
     HID_USAGE, 0x01u,                            /* Button 1 */
     HID_REPORT_COUNT, 1u,
     HID_INPUT, INPUT_DATA_VAR_ABS,
-    HID_REPORT_SIZE, 2u,
-    HID_INPUT, INPUT_CONST_VAR_ABS,
+    /* One absolute hover bit. The digitizer marks Position on a change
+     * in X, Y or Z. Keep a stationary landing observable without offsetting
+     * X/Y or imposing a minimum pressure. No distance units are assumed. */
     HID_USAGE_PAGE, HID_PAGE_DESKTOP,
+    HID_USAGE, 0x32u,                            /* Z: surface 0, above 1 */
+    HID_INPUT, INPUT_DATA_VAR_ABS,
+    HID_INPUT, INPUT_CONST_VAR_ABS,
     0x55u, 0x0Eu,                                /* Unit Exponent (-2: 0.1 mm) */
     0x65u, 0x11u,                                /* Unit (cm) */
     HID_USAGE, DESKTOP_X,
@@ -392,6 +396,11 @@ unsigned tb710fu_hid_pointer_report(int down, uint16_t x, uint16_t y,
     return TB710FU_HID_POINTER_BYTES;
 }
 
+#define PEN_TIP (1u << 0)
+#define PEN_RANGE (1u << 4)
+#define PEN_PRIMARY (1u << 5)
+#define PEN_ABOVE (1u << 6)
+
 unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
                                 uint16_t x, uint16_t y, uint16_t pressure,
                                 int8_t tilt_x, int8_t tilt_y,
@@ -408,11 +417,10 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     if (tilt_y > 60) tilt_y = 60;
     if (tilt_y < -60) tilt_y = -60;
 
-    if (tip) flags |= (1u << 0);
+    if (tip) flags |= PEN_TIP;
     if (barrel1) flags |= (1u << 1);
     if (barrel2) flags |= (1u << 2);
-    if (in_range) flags |= (1u << 4);
-    if (in_range && tip) flags |= (1u << 5);
+    if (in_range) flags |= PEN_RANGE | (tip ? PEN_PRIMARY : PEN_ABOVE);
 
     report[0] = TB710FU_HID_PEN_REPORT_ID;
     report[1] = flags;
@@ -427,8 +435,145 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     return TB710FU_HID_PEN_BYTES;
 }
 
-#define PEN_TIP (1u << 0)
-#define PEN_PRIMARY (1u << 5)
+/* The desktop cancels a click pair on a short first drag, even when both
+ * downs coincide. Stabilize both contacts, not just the second landing.
+ * Ten units equal one physical pixel. Leave pressure, Z and switches alone. */
+enum {
+    PEN_TAP_DRIFT = 144,      /* 1.23 mm */
+    PEN_TAP_RETURN = 288,     /* 2.46 mm */
+    PEN_HOVER_ESCAPE = 416,   /* 3.56 mm */
+    PEN_DRAG_EXACT = 768,
+    PEN_TAP_NS = 180000000
+};
+static int pen_near(uint16_t x, uint16_t y, uint16_t x0, uint16_t y0, int radius)
+{
+    const int dx = (int)x - x0, dy = (int)y - y0;
+    return dx >= -radius && dx <= radius && dy >= -radius && dy <= radius &&
+           dx * dx + dy * dy <= radius * radius;
+}
+
+/* A second contact may turn into a drag back towards the first. Preserve
+ * its direction and shed the landing offset continuously. The fade spans
+ * more than twice the largest offset, so it cannot reverse axial travel. */
+static uint16_t pen_drag_axis(int raw, int offset, int remaining, int maximum)
+{
+    const int pos = raw + offset * remaining / (PEN_DRAG_EXACT - PEN_TAP_DRIFT);
+    return (uint16_t)(pos < 0 ? 0 : pos > maximum ? maximum : pos);
+}
+
+enum tb710fu_pen_motion_result
+tb710fu_hid_pen_position(struct tb710fu_pen_motion *m, uint8_t *r,
+                          uint64_t now, int interrupted, int ink)
+{
+    uint16_t x = (uint16_t)(r[2] | (unsigned)r[3] << 8);
+    uint16_t y = (uint16_t)(r[4] | (unsigned)r[5] << 8);
+    const int down = (r[1] & PEN_TIP) != 0;
+    const int plain = !interrupted && !(r[1] & 0x0eu);
+    enum tb710fu_pen_motion_result result = TB_PEN_NONE;
+    if (!m->held) m->ink = (uint8_t)!!ink;
+    if (m->pressed_ns) {
+        if (!plain || m->ink || now < m->pressed_ns)
+            result = TB_PEN_INTERRUPTED;
+        else if (m->held && now - m->pressed_ns > PEN_TAP_NS)
+            result = TB_PEN_LONG;
+        else if (!m->held && now - m->pressed_ns > 500000000ull)
+            result = TB_PEN_EXPIRED;
+        if (result != TB_PEN_NONE) m->pressed_ns = 0;
+    }
+    if (m->held && !down) {
+        /* The first hover can already be far from the last contact. */
+        x = m->last_x;
+        y = m->last_y;
+        if (m->repeat) m->pressed_ns = 0;
+        m->repeat = 0;
+    } else if (m->held) {
+        if (m->pressed_ns && !pen_near(x, y, m->start_x, m->start_y, PEN_TAP_DRIFT)) {
+            result = TB_PEN_MOVED;
+            m->pressed_ns = 0;
+        }
+        if (m->pressed_ns) {
+            x = m->last_x;
+            y = m->last_y;
+        } else if (m->repeat && plain && result != TB_PEN_INTERRUPTED) {
+            int dx = (int)x - m->start_x, dy = (int)y - m->start_y;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            int d = dx > dy ? dx : dy;
+            if (d >= PEN_DRAG_EXACT) {
+                m->repeat = 0;
+            } else {
+                if (d < PEN_TAP_DRIFT) d = PEN_TAP_DRIFT;
+                x = pen_drag_axis(x, m->offset_x, PEN_DRAG_EXACT - d, 32000);
+                y = pen_drag_axis(y, m->offset_y, PEN_DRAG_EXACT - d, 20000);
+            }
+        } else {
+            m->repeat = 0;
+        }
+    } else if (r[1] & PEN_RANGE) {
+        const uint16_t ax = m->start_x, ay = m->start_y;
+        if (down) {
+            m->start_x = x;
+            m->start_y = y;
+            if (m->pressed_ns) {
+                if (pen_near(x, y, ax, ay, PEN_TAP_RETURN)) {
+                    m->repeat = 1;
+                    m->offset_x = (int16_t)((int)ax - x);
+                    m->offset_y = (int16_t)((int)ay - y);
+                    result = TB_PEN_ALIGNED;
+                    x = ax;
+                    y = ay;
+                } else {
+                    result = TB_PEN_FAR;
+                }
+            }
+            m->pressed_ns = plain && !m->ink ? now : 0;
+        } else if (m->pressed_ns) {
+            if (pen_near(x, y, ax, ay, PEN_HOVER_ESCAPE)) {
+                x = ax;
+                y = ay;
+            } else {
+                m->pressed_ns = 0;
+                result = TB_PEN_HOVER;
+            }
+        }
+    } else {
+        x = m->last_x;
+        y = m->last_y;
+    }
+    m->held = (uint8_t)down;
+    m->last_x = x;
+    m->last_y = y;
+    r[2] = (uint8_t)x;
+    r[3] = (uint8_t)(x >> 8);
+    r[4] = (uint8_t)y;
+    r[5] = (uint8_t)(y >> 8);
+    return result;
+}
+
+/* A stationary report with changing force/tilt can still produce a
+ * dragged event. During the short desktop click window keep the original
+ * press and all threshold crossings. The next real sample after timeout
+ * or movement is re-evaluated against the last *sent* sample, even when
+ * its raw fields are identical to a previously skipped report. */
+int tb710fu_hid_pen_quiet(const struct tb710fu_pen_motion *m,
+                         const struct tb710fu_pen_delivery *state,
+                         const uint8_t *r, uint64_t now, int published)
+{
+    if (!m || !state || !r || m->ink || !m->held || !m->pressed_ns ||
+        now < m->pressed_ns || now - m->pressed_ns > PEN_TAP_NS ||
+        state->pending_up || published != 5 ||
+        r[0] != TB710FU_HID_PEN_REPORT_ID || state->last[0] != r[0] ||
+        r[1] != (PEN_TIP | PEN_RANGE | PEN_PRIMARY) || state->last[1] != r[1])
+        return 0;
+    const unsigned before = state->last[6] | ((unsigned)state->last[7] << 8);
+    const unsigned after = r[6] | ((unsigned)r[7] << 8);
+    if (before > 8191 || after > 8191 ||
+        before * 100u < 8191u * 5u || after * 100u < 8191u * 5u)
+        return 0;
+    const uint16_t x = (uint16_t)(r[2] | (unsigned)r[3] << 8);
+    const uint16_t y = (uint16_t)(r[4] | (unsigned)r[5] << 8);
+    return pen_near(x, y, m->start_x, m->start_y, PEN_TAP_DRIFT);
+}
 
 int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
                             int synthetic, tb710fu_pen_writer write_pen, void *ctx)
@@ -445,6 +590,7 @@ int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *r
          * follows the tip even when a rejected edge needs recovery. */
         if (!(release[1] & PEN_TIP)) {
             release[1] = (uint8_t)(release[1] & ~PEN_PRIMARY);
+            if (release[1] & PEN_RANGE) release[1] |= PEN_ABOVE;
             release[6] = release[7] = 0u;
         }
         if (!write_pen(ctx, release, 1)) goto rejected;
@@ -471,7 +617,7 @@ int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, in
     /* Retain the accepted position and tilt. A zero-filled tail must not
      * move a drag to the origin. Use the normal rejected-release recovery. */
     memcpy(report, state->last, sizeof(report));
-    report[1] = (uint8_t)(0x10u | (barrel1 ? 2u : 0u) | (barrel2 ? 4u : 0u));
+    report[1] = (uint8_t)(PEN_RANGE | PEN_ABOVE | (barrel1 ? 2u : 0u) | (barrel2 ? 4u : 0u));
     report[6] = report[7] = 0;
     return tb710fu_hid_pen_deliver(state, report, 1, write_pen, ctx);
 }

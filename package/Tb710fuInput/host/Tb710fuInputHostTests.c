@@ -352,7 +352,8 @@ static int nvt_model_xfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len)
         if (address + len - 1u > sizeof(model->memory)) return -1;
         memcpy(&model->memory[address], &tx[1], len - 1u);
         if (address == TB710FU_NVT_EVENT_BUF + TB710FU_NVT_EVENT_HOST_CMD &&
-            len == 3u && tx[1] == TB710FU_NVT_HOST_CMD_PEN) {
+            len == 3u && (tx[1] == TB710FU_NVT_HOST_CMD_PEN ||
+                          tx[1] == TB710FU_NVT_HOST_CMD_HAPTICS)) {
             if (++model->pen_writes == model->pen_accept_at) model->memory[address] = 0;
         }
         return 0;
@@ -558,6 +559,28 @@ static void test_nvt(void)
         }
         tb710fu_nvt_pen_begin(&cmd, 4);
         CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_ERR_PARAM);
+        for (int on = 0; on <= 1; ++on) {
+            tb710fu_nvt_pen_haptics_begin(&cmd, on);
+            CHECK(cmd.haptics && cmd.pending);
+            model.pen_accept_at = model.pen_writes + 2u;
+            tb710fu_nvt_pen_step(&chip, &cmd, 0);
+            CHECK_EQ(model.memory[host_cmd], 0x7cu);
+            CHECK_EQ(model.memory[host_cmd + 1u], on);
+            CHECK_EQ(tb710fu_nvt_read(&chip, 0x1fb104u, data, 1u), TB710FU_NVT_OK);
+            tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+            CHECK(cmd.pending && cmd.attempts == 2u && cmd.waiting_ack);
+            tb710fu_nvt_pen_step(&chip, &cmd, cmd.due_ns);
+            CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_OK);
+            tb710fu_nvt_pen_begin(&cmd, 2);
+            CHECK(!cmd.haptics);
+            tb710fu_nvt_pen_step(&chip, &cmd, 0);
+            CHECK_EQ(model.memory[host_cmd], 0x7bu);
+        }
+        transfers = model.transfers;
+        tb710fu_nvt_pen_haptics_begin(&cmd, 2);
+        tb710fu_nvt_pen_step(&chip, &cmd, 0);
+        CHECK(!cmd.pending && cmd.rc == TB710FU_NVT_ERR_PARAM);
+        CHECK_EQ(model.transfers, transfers);
     }
     model.pen_accept_at = 0;
 
@@ -858,11 +881,12 @@ static void test_nvt_pen(void)
         static const uint8_t switches[] = {
             0x75, 1, 0x95, 5, 0x81, 2,          /* five one-bit digitizer fields */
             0x05, 9, 0x09, 1, 0x95, 1, 0x81, 2, /* Button 1 at bit 5 */
-            0x75, 2, 0x81, 3, 0x05, 1           /* two constant bits, then Desktop */
+            0x05, 1, 0x09, 0x32, 0x81, 2,      /* absolute Z at bit 6 */
+            0x81, 3                            /* bit 7 constant */
         };
         static const uint8_t stroke[][3] = {
             /* range, tip, flags */
-            {1, 0, 0x10}, {1, 1, 0x31}, {1, 1, 0x31}, {1, 0, 0x10}, {0, 0, 0},
+            {1, 0, 0x50}, {1, 1, 0x31}, {1, 1, 0x31}, {1, 0, 0x50}, {0, 0, 0},
             {1, 1, 0x31}, {0, 0, 0}, /* direct exit while dragging */
             {0, 1, 0x01}             /* stale Tip alone must not assert Button 1 */
         };
@@ -922,7 +946,7 @@ static void test_nvt_pen(void)
     CHECK_EQ(pen.tilt_y, -60);
     CHECK_EQ(tb710fu_hid_pen_report(1, 0, 0, 0, pen.x, pen.y, pen.pressure,
                                     pen.tilt_x, pen.tilt_y, hid, sizeof(hid)), sizeof(hid));
-    CHECK_EQ(hid[1], 0x10u);
+    CHECK_EQ(hid[1], 0x50u);
     CHECK_EQ(hid[6] | hid[7], 0);
     CHECK_EQ(hid[8], 60u);
     CHECK_EQ(hid[9], 0xc4u);
@@ -1036,7 +1060,7 @@ static void test_pen_switch_only(void)
             CHECK(tb710fu_hid_pen_switches(&state, pen.btn1, pen.btn2, accept_pen, &sink));
         CHECK_EQ(sink.count, 2);
         CHECK_EQ(sink.synthetic[1], 1);
-        CHECK_EQ(state.last[1], 0x10u | (buttons << 1));
+        CHECK_EQ(state.last[1], 0x50u | (buttons << 1));
         CHECK_EQ(state.last[6] | state.last[7], 0);
         CHECK_EQ(memcmp(state.last + 2, r + 2, 4), 0);
         CHECK_EQ(memcmp(state.last + 8, r + 8, 2), 0);
@@ -1046,12 +1070,194 @@ static void test_pen_switch_only(void)
         CHECK(!tb710fu_hid_pen_switches(&state, pen.btn1, pen.btn2, accept_pen, &sink));
         CHECK(tb710fu_hid_pen_deliver(&state, r, 0, accept_pen, &sink));
         CHECK_EQ(sink.count, 5);
-        CHECK_EQ(sink.accepted[3][1], 0x10u | (buttons << 1));
+        CHECK_EQ(sink.accepted[3][1], 0x50u | (buttons << 1));
         CHECK_EQ(sink.accepted[4][1], 0x37);
         p[0] = 0xff;
         CHECK_EQ(tb710fu_nvt_decode_pen(buf, sizeof(buf), &pen), 0);
         CHECK_EQ(pen.format_id, 0xff);
         CHECK_EQ(pen.btn1 | pen.btn2, 0);
+    }
+}
+
+static unsigned pen_move(struct tb710fu_pen_motion *m, unsigned ms, uint16_t x,
+                         unsigned pressure, int side, int interrupted)
+{
+    uint8_t packet[TB710FU_HID_PEN_BYTES], original[TB710FU_HID_PEN_BYTES];
+    tb710fu_hid_pen_report(1, pressure != 0, side, 0, x, 111, (uint16_t)pressure, -27, 8,
+                           packet, sizeof(packet));
+    memcpy(original, packet, sizeof(original));
+    tb710fu_hid_pen_position(m, packet, (uint64_t)ms * 1000000, interrupted, 0);
+    CHECK(!memcmp(original, packet, 2) && !memcmp(original + 4, packet + 4, 6));
+    CHECK_EQ(packet[6] | packet[7] << 8, (int)pressure);
+    return (unsigned)(packet[2] | packet[3] << 8);
+}
+
+static void test_pen_quiet(void)
+{
+    /* A light start must still reach the OS trigger. A press at 410/8191
+     * is followed by a burst of pressure-only changes and one real drag. */
+    struct tb710fu_pen_delivery state = {0};
+    struct tb710fu_pen_motion m = {0};
+    uint8_t raw[TB710FU_HID_PEN_BYTES];
+    tb710fu_hid_pen_report(1, 1, 0, 0, 1000, 1000, 409, 0, 0, state.last, sizeof(raw));
+    tb710fu_hid_pen_report(1, 1, 0, 0, 1000, 1000, 410, 0, 0, raw, sizeof(raw));
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 1000000, 5));
+    tb710fu_hid_pen_position(&m, state.last, 1000000, 0, 0);
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 2000000, 5));
+    memcpy(state.last, raw, sizeof(raw));
+    for (int ink = 0; ink < 2; ++ink) {
+        m.ink = (uint8_t)ink;
+        for (unsigned f = 1; f <= 8191; ++f) {
+            tb710fu_hid_pen_report(1, 1, 0, 0, 1000, 1000, f, 60, -60, raw, sizeof(raw));
+            CHECK_EQ(tb710fu_hid_pen_quiet(&m, &state, raw, 3000000, 5), !ink && f >= 410);
+        }
+    }
+    m.ink = 0;
+    for (int i = 0; i <= 255; ++i) {
+        raw[1] = (uint8_t)i;
+        CHECK_EQ(tb710fu_hid_pen_quiet(&m, &state, raw, 10000000, 5), i == 0x31);
+    }
+    tb710fu_hid_pen_report(1, 1, 0, 0, 1144, 1000, 8191, 0, 10, raw, sizeof(raw));
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 999999, 5));
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 3000000, -1));
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 3000000, 75));
+    state.pending_up = 1;
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 3000000, 5));
+    state.pending_up = 0;
+    CHECK(tb710fu_hid_pen_quiet(&m, &state, raw, 181000000, 5));
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 181000001, 5));
+    CHECK_EQ(state.last[6] | state.last[7] << 8, 410);
+    raw[4] += 1;
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 3000000, 5));
+    CHECK_EQ(tb710fu_hid_pen_position(&m, raw, 3000000, 0, 0), TB_PEN_MOVED);
+    raw[4] -= 1;
+    CHECK(!tb710fu_hid_pen_quiet(&m, &state, raw, 4000000, 5));
+}
+
+static void test_pen_motion(void)
+{
+    struct tb710fu_pen_motion m = {0};
+    /* A repeated tap at exactly the same location still changes Z on
+     * each landing. There is no X/Y nudge, pressure boost or extra press. */
+    const unsigned still[] = {0, 1312, 1700, 0, 0, 1330, 1650, 0};
+    for (unsigned i = 0; i < sizeof(still) / sizeof(still[0]); ++i) {
+        uint8_t wire[TB710FU_HID_PEN_BYTES];
+        CHECK_EQ(tb710fu_hid_pen_report(1, still[i] != 0, 0, 0, 1120, 3456, (uint16_t)still[i],
+                                       5, -7, wire, sizeof(wire)), 10);
+        tb710fu_hid_pen_position(&m, wire, (1ull + 40ull * i) * 1000000, 0, 0);
+        CHECK_EQ(wire[1], still[i] ? 0x31u : 0x50u);
+        CHECK_EQ(wire[2] | (wire[3] << 8), 1120);
+        CHECK_EQ(wire[4] | (wire[5] << 8), 3456);
+        CHECK_EQ(wire[6] | (wire[7] << 8), still[i]);
+        CHECK_EQ(wire[8], 5);
+        CHECK_EQ(wire[9], 249);
+    }
+    memset(&m, 0, sizeof(m));
+    CHECK_EQ(pen_move(&m, 1, 1220, 0, 0, 0), 1220);
+    CHECK_EQ(pen_move(&m, 2, 1234, 1, 0, 0), 1234);
+    CHECK_EQ(pen_move(&m, 32, 4000, 0, 0, 0), 1234); /* lift, not hover motion */
+    CHECK_EQ(pen_move(&m, 46, 1272, 0, 0, 0), 1234);
+    CHECK_EQ(pen_move(&m, 132, 1300, 20, 0, 0), 1234);
+    CHECK_EQ(pen_move(&m, 155, 1290, 2553, 0, 0), 1234);
+    CHECK_EQ(pen_move(&m, 176, 1632, 0, 0, 0), 1234);
+    CHECK_EQ(pen_move(&m, 177, 1632, 0, 0, 0), 1632);
+    CHECK(!m.held && !m.pressed_ns);
+    for (int reason = 0; reason < 8; ++reason) {
+        memset(&m, 0, sizeof(m));
+        pen_move(&m, 300, 1000, 7, reason == 0, 0);
+        if (reason == 1) pen_move(&m, 330, 1145, 20, 0, 0); /* drag */
+        pen_move(&m, reason == 2 ? 481 : 370, 1130, 0, 0, reason == 3);
+        if (reason == 4) pen_move(&m, 385, 1417, 0, 0, 0);
+        CHECK_EQ(pen_move(&m, reason == 5 ? 299 : reason == 6 ? 801 : 500,
+                          1040, 128, reason == 7, 0), 1040);
+    }
+    memset(&m, 0, sizeof(m));
+    pen_move(&m, 1, 1200, 17, 0, 0);
+    pen_move(&m, 91, 0, 0, 0, 0);
+    CHECK_EQ(pen_move(&m, 150, 1270, 15, 0, 0), 1200);
+    CHECK_EQ(pen_move(&m, 151, 1415, 500, 0, 0), 1346);
+    for (unsigned p = 1; p <= 8191; ++p)
+        CHECK_EQ(pen_move(&m, 151 + p, (uint16_t)p, p, 0, 0), p);
+    CHECK_EQ(pen_move(&m, 8400, 12345, 0, 0, 0), 8191);
+
+    /* The earlier release moved the first tap > 2 pt in most measured
+     * pairs. Both press edges and the intervening hover now stay put. */
+    for (unsigned delta = 288; delta <= 289; ++delta) {
+        memset(&m, 0, sizeof(m));
+        pen_move(&m, 1, 1000, 31, 0, 0);
+        CHECK_EQ(pen_move(&m, 20, 1144, 700, 0, 0), 1000);
+        CHECK_EQ(pen_move(&m, 60, 1065, 0, 0, 0), 1000);
+        CHECK_EQ(pen_move(&m, 72, 1416, 0, 0, 0), 1000);
+        CHECK_EQ(pen_move(&m, 501, 1000 + delta, 100, 0, 0), delta == 288 ? 1000 : 1289);
+        CHECK_EQ(pen_move(&m, 530, 1000 + delta + 145, 300, 0, 0), delta == 288 ? 1146 : 1434);
+        CHECK_EQ(pen_move(&m, 542, 1000 + delta, 200, 0, 0), delta == 288 ? 1000 : 1289);
+    }
+
+    /* Never turn a return drag into a jump away from the target. */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        memset(&m, 0, sizeof(m));
+        pen_move(&m, 1, 1000, 7, 0, 0);
+        pen_move(&m, 40, 1023, 0, 0, 0);
+        const int origin = 1000 + sign * 288;
+        int previous = (int)pen_move(&m, 160, origin, 9, 0, 0);
+        for (int d = 145; d <= 769; ++d) {
+            const int raw = origin - sign * d;
+            int next = (int)pen_move(&m, 161 + d, raw, 555, 0, 0);
+            CHECK((next - previous) * sign <= 0);
+            if (d >= 768) CHECK_EQ(next, raw);
+            previous = next;
+        }
+        CHECK_EQ(pen_move(&m, 932, origin, 123, 0, 0), origin);
+    }
+
+    /* Check the two-dimensional distance and mode latch at the screen edge.
+     * Side switches, tilt and pressure survive every coordinate decision. */
+    for (int ink = 0; ink <= 1; ++ink) {
+        memset(&m, 0, sizeof(m));
+        for (unsigned i = 0; i < 4; ++i) {
+            uint8_t wire[TB710FU_HID_PEN_BYTES];
+            const unsigned rawX = 32000 - i * 10, rawY = 20000 - i * 9;
+            tb710fu_hid_pen_report(1, 1, 0, 0, rawX, rawY, 8191 - i, -60, 60, wire, sizeof(wire));
+            CHECK_EQ(tb710fu_hid_pen_position(&m, wire, (1ull+i)*1000000, 0, i ? !ink : ink), TB_PEN_NONE);
+            CHECK_EQ(wire[2] | wire[3] << 8, ink ? rawX : 32000u);
+            CHECK_EQ(wire[4] | wire[5] << 8, ink ? rawY : 20000u);
+            CHECK_EQ(wire[6] | wire[7] << 8, 8191u-i);
+            CHECK_EQ(wire[1], 0x31u);
+            CHECK_EQ(wire[8], 196);
+            CHECK_EQ(wire[9], 60);
+        }
+        uint8_t wire[TB710FU_HID_PEN_BYTES];
+        tb710fu_hid_pen_report(1, 1, 0, 0, 31898, 19898, 12, 0, 0, wire, sizeof(wire));
+        CHECK_EQ(tb710fu_hid_pen_position(&m, wire, 6000000, 0, ink), ink ? TB_PEN_NONE : TB_PEN_MOVED);
+        CHECK_EQ(wire[2] | wire[3] << 8, 31898);
+        CHECK_EQ(wire[4] | wire[5] << 8, 19898);
+    }
+    memset(&m, 0, sizeof(m));
+    CHECK_EQ(pen_move(&m, 1, 1000, 12, 0, 0), 1000);
+    CHECK_EQ(pen_move(&m, 181, 1032, 8191, 0, 0), 1000);
+    CHECK_EQ(pen_move(&m, 182, 1033, 7999, 0, 0), 1033);
+    CHECK_EQ(pen_move(&m, 183, 1034, 7998, 0, 0), 1034);
+    CHECK_EQ(pen_move(&m, 184, 1001, 0, 0, 0), 1034);
+    CHECK_EQ(pen_move(&m, 200, 1010, 700, 0, 0), 1010);
+
+    /* Synthetic positions and the duration/pressure bounds measured with
+     * the Pro. Two independent releases even with a large hover jump. */
+    const unsigned durations[] = {25, 67, 100, 158};
+    const unsigned peaks[] = {2923, 5111, 2151, 2491};
+    for (unsigned i = 0; i < 4; ++i) {
+        memset(&m, 0, sizeof(m));
+        unsigned t = 1;
+        for (unsigned n = 0; n < 2; ++n) {
+            const uint16_t x = (uint16_t)(1000 + 65 * n);
+            CHECK_EQ(pen_move(&m, t, x, 4, 0, 0), 1000);
+            CHECK_EQ(m.held, 1);
+            CHECK_EQ(pen_move(&m, t + 9, x, peaks[i], 0, 0), 1000);
+            t += durations[i];
+            CHECK_EQ(pen_move(&m, t, x + 220, 0, 0, 0), 1000);
+            CHECK_EQ(m.held, 0);
+            t += (i & 1) ? 175 : 142;
+        }
+        CHECK(!m.pressed_ns);
     }
 }
 
@@ -1103,7 +1309,7 @@ static void test_pen_switches(void)
     CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 0, accept_pen, &sink), 1);
     CHECK_EQ(sink.count, 4);
     CHECK_EQ(sink.synthetic[3], 0);
-    CHECK_EQ(sink.accepted[3][1], 0x10);
+    CHECK_EQ(sink.accepted[3][1], 0x50);
     /* The normal screen-off release and leave sequence takes precedence.
      * Re-entering at the previous location must not replay a stale release. */
     CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
@@ -1115,7 +1321,7 @@ static void test_pen_switches(void)
     CHECK_EQ(tb710fu_hid_pen_deliver(&state, missed, 1, accept_pen, &sink), 1);
     CHECK_EQ(tb710fu_hid_pen_deliver(&state, held, 0, accept_pen, &sink), 1);
     CHECK_EQ(sink.count, 8);
-    CHECK_EQ(sink.accepted[5][1], 0x10);
+    CHECK_EQ(sink.accepted[5][1], 0x50);
     CHECK_EQ(sink.accepted[6][1], 0);
     CHECK_EQ(sink.accepted[7][1], 0x37);
 }
@@ -2721,6 +2927,8 @@ int main(void)
     test_pen_raw_edges();
     test_pen_switch_only();
     test_pen_switches();
+    test_pen_motion();
+    test_pen_quiet();
     test_touch_slots();
     test_hid();
     test_pogo_gestures();

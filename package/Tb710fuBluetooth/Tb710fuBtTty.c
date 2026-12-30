@@ -371,6 +371,41 @@ static void bt_tty_node_thread(void *context __unused,wait_result_t result __unu
     thread_terminate(current_thread());
 }
 
+/* Take effect on the next controller reset, never between scan commands. */
+int qbt_le_compat = 1;
+uint32_t qbt_le_sequence;
+uint32_t qbt_le_counts[QBT_LE_COUNTERS];
+SYSCTL_INT(_kern,OID_AUTO,qbt_le_compat,CTLFLAG_RW|CTLFLAG_LOCKED,&qbt_le_compat,0,
+           "WCN7850 legacy LE translation at next controller reset");
+static int bt_le_status_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    if (req->newptr) return EPERM;
+    uint32_t v[QBT_LE_COUNTERS];
+    /* A matched report and the total must refer to the same UART batch.
+     * Never wait on the transport if its worker was preempted. */
+    for (unsigned attempt=0;; ++attempt) {
+        if (attempt == 3) return EAGAIN;
+        uint32_t seq = __atomic_load_n(&qbt_le_sequence,__ATOMIC_ACQUIRE);
+        if (seq & 1u) continue;
+        for (unsigned i=0; i<QBT_LE_COUNTERS; ++i)
+            v[i] = __atomic_load_n(&qbt_le_counts[i],__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&qbt_le_sequence,__ATOMIC_ACQUIRE) == seq) break;
+    }
+    char line[480];
+    int n = snprintf(line,sizeof(line),
+         "requested=%u feature=%u commands=%u mode=%u starts=%u "
+         "reports=%u extended=%u pen=%u rejected=%u create=%u errors=%u last=0x%x "
+         "dock_match=%u dock_other=%u dock_link=%u "
+         "tip_match=%u tip_other=%u tip_link=%u",
+         (unsigned)(__atomic_load_n(&qbt_le_compat,__ATOMIC_RELAXED)==1),
+         v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],v[12],v[13],v[14],v[15],v[16]);
+    if (n < 0 || (size_t)n >= sizeof(line)) return EOVERFLOW;
+    return SYSCTL_OUT(req,line,(size_t)n+1);
+}
+SYSCTL_PROC(_kern,OID_AUTO,qbt_le_status,CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,
+            bt_le_status_sysctl,"A","WCN7850 LE discovery status");
+
 static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)

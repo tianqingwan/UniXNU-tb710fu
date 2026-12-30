@@ -44,7 +44,10 @@ static void reopenMidFrame() {
     }
 }
 
+#include "tb710fu_bt_extended.inc"
+
 int main() {
+    extendedDiscovery();
     reopenMidFrame();
     assert(Tb710fuBtVscShim::commandWritten(4, 4));
     assert(!Tb710fuBtVscShim::commandWritten(0, 4));

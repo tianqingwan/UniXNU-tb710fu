@@ -918,7 +918,8 @@ void tb710fu_nvt_pen_step(struct tb710fu_nvt_chip *chip, struct tb710fu_nvt_pen_
             return;
         }
     }
-    const uint8_t payload[] = {TB710FU_NVT_HOST_CMD_PEN, (uint8_t)cmd->mode};
+    const uint8_t payload[] = {cmd->haptics ? TB710FU_NVT_HOST_CMD_HAPTICS : TB710FU_NVT_HOST_CMD_PEN,
+                               (uint8_t)cmd->mode};
     ++cmd->attempts;
     cmd->rc = tb710fu_nvt_write(chip, address, payload, sizeof(payload));
     cmd->waiting_ack = cmd->rc == TB710FU_NVT_OK;

@@ -81,7 +81,11 @@ static inline void tbPenReport(TBPenReports *s, unsigned id, const uint8_t *p, s
     if (n == 10) ++p;
     unsigned pressure = p[5] | ((unsigned)p[6] << 8);
     bool tip = (p[0] & 1) != 0, button = (p[0] & 32) != 0, near = (p[0] & 16) != 0;
-    if (!isfinite(time) || pressure > 8191 || (p[0] & 0xc8) || (!near && p[0]) || (!tip && pressure)) {
+    // Legacy reports have two padding bits. New pens use bit 6 for hover
+    // height only, never on contact or on exit.
+    bool above = (p[0] & 0x40) != 0;
+    if (!isfinite(time) || pressure > 8191 || (p[0] & 0x88) || (above && (tip || button)) ||
+        (!near && p[0]) || (!tip && pressure)) {
         ++s->invalid;
         tbPenReportsInterrupt(s);
         return;

@@ -156,6 +156,26 @@ struct tb710fu_pen_delivery {
     uint8_t pending_up;
 };
 typedef int (*tb710fu_pen_writer)(void *ctx, const uint8_t *report, int synthetic);
+/* Commit this state and the returned diagnosis only after a successful write.
+ * No timer injects a click. Ink mode latches at down and passes every point. */
+enum tb710fu_pen_motion_result {
+    TB_PEN_NONE, TB_PEN_ALIGNED, TB_PEN_MOVED, TB_PEN_LONG, TB_PEN_HOVER,
+    TB_PEN_FAR, TB_PEN_EXPIRED, TB_PEN_INTERRUPTED, TB_PEN_RESULT_COUNT
+};
+struct tb710fu_pen_motion {
+    uint64_t pressed_ns;
+    uint16_t start_x, start_y, last_x, last_y;
+    int16_t offset_x, offset_y;
+    uint8_t held, repeat, ink;
+};
+enum tb710fu_pen_motion_result
+tb710fu_hid_pen_position(struct tb710fu_pen_motion *motion, uint8_t *report,
+                          uint64_t now_ns, int interrupted, int ink);
+/* Suppress only redundant desktop reports after the published contact
+ * threshold has been reached. Never consume edges or advance delivery.last. */
+int tb710fu_hid_pen_quiet(const struct tb710fu_pen_motion *motion,
+                         const struct tb710fu_pen_delivery *state,
+                         const uint8_t *raw, uint64_t now_ns, int published);
 int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
                             int synthetic, tb710fu_pen_writer write_pen, void *ctx);
 /* An NT36532 switch-only update cannot enter range or move the pointer. */

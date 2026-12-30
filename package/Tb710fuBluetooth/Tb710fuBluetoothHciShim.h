@@ -3,8 +3,8 @@
 // unmodified macOS bluetoothd + BlueTool over the WCN7850 GENI UART.
 // Provenance: adapted from breezeczz/UniXNU-caihong package/PadBluetoothHciShim.inc.
 //
-// All standard Bluetooth Classic + LE Core HCI commands (OGF != 0x3f), ACL,
-// SCO, and ISO packets pass transparently to the WCN7850 controller.
+// Classic and data frames use the existing transport. When supported, the
+// legacy LE discovery command family is translated before the first scan.
 // Broadcom/Apple vendor-specific commands (OGF == 0x3f, opcodes 0xfc00..0xffff)
 // and 0x0c5a/0x0c5b (Default Erroneous Data Reporting) are answered locally with
 // Command Complete events so stock macOS bluetoothd initializes and operates
@@ -15,6 +15,7 @@
 #include <libkern/libkern.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "Tb710fuBluetoothExtended.h"
 
 struct Tb710fuBtVscShim {
     uint8_t txBuf[2048];
@@ -24,14 +25,19 @@ struct Tb710fuBtVscShim {
     bool txStreamChunk;
     bool txReady;
 
-    uint8_t rxBuf[1024];
+    Tb710fuBtExtended le;
+    uint64_t submittedAt;
+    // 256 new UART bytes, a 257-byte prior prefix, up to 18 deferred
+    // DLE/PHY pairs (23 bytes each) and a previously queued 64-byte tail.
+    static constexpr size_t rxReserve = 256 + 257 + 18*23 + 64;
+    uint8_t rxBuf[2048];
     size_t rxHead;
     size_t rxLen;
     uint8_t deferredRx[64];
     size_t deferredRxLen;
 
     struct RxFramer {
-        uint8_t hdr[7];
+        uint8_t hdr[8];
         size_t pos;
         size_t total;
         bool patchCmdMask;
@@ -78,7 +84,7 @@ struct Tb710fuBtVscShim {
     uint32_t leScanEnableLogs;
     uint32_t leScanOn;          // last LE_Set_Scan_Enable value the host sent (0xff = never)
     uint32_t leAdvReports;      // LE Advertising Report events seen since the bridge went active
-    uint32_t leAdvLogs;         // how many of them were printed with an address
+    uint32_t leAdvLogs;         // how many summaries were printed
     uint32_t classicConnects;   // Connection Complete (0x03) events, any status
     uint32_t classicConnectLogs;
     uint32_t connRequests;      // Connection Request (0x04) events: the device paged us
@@ -88,10 +94,10 @@ struct Tb710fuBtVscShim {
     uint8_t  peerAddrKind;      // 0 = BR/EDR, 1 = LE
 
     // Whole-frame capture for the events that decide a reconnect. filterRxByte only ever sees the
-    // seven header bytes in RxFramer::hdr, and every address a reconnect needs lives past byte 6, so
+    // eight header bytes in RxFramer::hdr, and peer addresses extend beyond the header, so
     // the interesting events are copied out here and decoded once the frame is complete.
-    uint8_t  evCap[64];
-    uint8_t  evCapLen;
+    uint8_t  evCap[258];
+    size_t   evCapLen;
 
     void clearLeConns() {
         for (size_t i = 0; i < kMaxLeConns; ++i) leConns[i] = {};
@@ -128,7 +134,10 @@ struct Tb710fuBtVscShim {
         }
     }
 
-    void reset() {
+    void reset(bool sessionOnly = false) {
+        submittedAt = 0;
+        if (sessionOnly) le.transportChanged();
+        else le = {};
         txHave = 0;
         txNeed = 0;
         txStreamRemain = 0;
@@ -167,16 +176,32 @@ struct Tb710fuBtVscShim {
     // until the old packet ends, even across another immediate reopen.
     void changeTtySession() {
         const RxFramer inFlight = rxFramer;
-        reset();
+        reset(true);
+        hasRandomAddress = le.randomValid;
         if (inFlight.pos) {
             rxFramer = inFlight;
             droppingTail = true;
         }
     }
 
+    // TTY close can race a real command completion or Reset. Finish the
+    // parser in place, update radio state only, deliver nothing to a new peer.
+    void dormantByte(uint8_t b) {
+        const size_t n = rxFramer.pos+1;
+        (void)filterRxByte(rxFramer,b,false);
+        // Only the 7/8-byte command acknowledgements matter to the next
+        // client. Never preserve event payloads in its normal capture.
+        uint8_t *h = rxFramer.hdr;
+        if (!rxFramer.pos && n>=7 && n<=sizeof(rxFramer.hdr) &&
+            h[0]==4 && (h[1]==14 || h[1]==15) && n==size_t(h[2])+3) {
+            (void)le.reply(h,n);
+            hasRandomAddress = le.randomValid;
+        }
+    }
+
     bool discardPreviousByte(uint8_t b) {
         if (!droppingTail) return false;
-        (void)filterRxByte(rxFramer, b, false);
+        dormantByte(b);
         droppingTail = rxFramer.pos != 0;
         return true;
     }
@@ -368,10 +393,8 @@ struct Tb710fuBtVscShim {
                     dropLeConn(handle);
                     (void)findLeConn(handle, true);
                 }
-                printf("TB710FU BT: le conn complete status=0x%02x role=%u oat=%u "
-                       "peer=%02x:%02x:%02x:%02x:%02x:%02x count=%u\n", ev[4], ev[7], ev[8],
-                       peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2], peerAddr[1], peerAddr[0],
-                       leConnects);
+                printf("TB710FU BT: le conn complete status=0x%02x role=%u oat=%u count=%u\n",
+                       ev[4], ev[7], ev[8], leConnects);
             } else if (sub == 0x02u && len >= 14u) {
                 /* LE Advertising Report: num, event_type, addr_type, addr(6), data_len, data, rssi */
                 ++leAdvReports;
@@ -380,10 +403,8 @@ struct Tb710fuBtVscShim {
                     const size_t rssiAt = 14u + dlen;
                     const int rssi = rssiAt < len ? (int)(int8_t)ev[rssiAt] : 0;
                     ++leAdvLogs;
-                    printf("TB710FU BT: le adv report n=%u type=%u oat=%u "
-                           "peer=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d count=%u\n",
-                           ev[4], ev[5], ev[6], ev[12], ev[11], ev[10], ev[9], ev[8], ev[7], rssi,
-                           leAdvReports);
+                    printf("TB710FU BT: le adv report n=%u type=%u oat=%u rssi=%d count=%u\n",
+                           ev[4], ev[5], ev[6], rssi, leAdvReports);
                 }
             } else if (sub == 0x04u && len >= 15u) {
                 /* LE Read Remote Features Complete: status, handle(2), features(8) */
@@ -465,10 +486,8 @@ struct Tb710fuBtVscShim {
                     dropLeConn(handle);
                     (void)findLeConn(handle, true);
                 }
-                printf("TB710FU BT: le enh conn complete sub=0x%02x status=0x%02x role=%u oat=%u "
-                       "peer=%02x:%02x:%02x:%02x:%02x:%02x count=%u\n", sub, ev[4], ev[7], ev[8],
-                       peerAddr[5], peerAddr[4], peerAddr[3], peerAddr[2], peerAddr[1], peerAddr[0],
-                       leConnects);
+                printf("TB710FU BT: le enh conn complete sub=0x%02x status=0x%02x role=%u oat=%u count=%u\n",
+                       sub, ev[4], ev[7], ev[8], leConnects);
             }
         } else if (event == 0x0fu && len >= 7u && ev[5] == 0x32u && ev[6] == 0x20u) {
             if (lastSetPhyPendingStatus) {
@@ -552,10 +571,6 @@ struct Tb710fuBtVscShim {
             }
             return b;
         }
-        // Gated on logPatch as well as on evCapLen: forwardRealRx() runs this same function over a
-        // copy of the framer to learn how much the tty will take, and that speculative pass must not
-        // append into the capture buffer the real pass is still filling.
-        if (logPatch && evCapLen && evCapLen < sizeof(evCap)) evCap[evCapLen++] = b;
         if (f.pos < sizeof(f.hdr)) f.hdr[f.pos] = b;
         if (logPatch && f.hdr[0] == 0x04) {
             const uint8_t event = f.hdr[1];
@@ -589,6 +604,10 @@ struct Tb710fuBtVscShim {
                        orig, b);
             }
         }
+        // Capture the byte that actually goes to the host, including
+        // the pre-existing Read Local Supported Commands fixup.
+        // The speculative forwardRealRx pass must not touch this buffer.
+        if (logPatch && evCapLen && evCapLen < sizeof(evCap)) evCap[evCapLen++] = b;
         ++f.pos;
         if (f.pos >= f.total) {
             if (logPatch && evCapLen >= 3u) noteEvent(evCap, evCapLen);
@@ -601,6 +620,19 @@ struct Tb710fuBtVscShim {
             if (logPatch) evCapLen = 0;
         }
         return b;
+    }
+
+    // Only Event packets need buffering. ACL/SCO/ISO payloads can be much
+    // larger than this queue, so preserve their byte-stream semantics.
+    bool receiveByte(uint8_t b) {
+        const bool evt = rxFramer.pos ? rxFramer.hdr[0] == 4 : b == 4;
+        const uint8_t output = filterRxByte(rxFramer, b, true);
+        if (!evt) return enqueueRx(&output, 1);
+        if (rxFramer.pos) return true;
+        const size_t length = le.event(evCap, size_t(evCap[2])+3u);
+        if (length && !enqueueRx(evCap, length)) return false;
+        if (deferredRxLen && !flushDeferredRx()) return false;
+        return true;
     }
 
     bool tickPhyTimeouts(uint64_t nowNs) {
@@ -773,6 +805,20 @@ struct Tb710fuBtVscShim {
 
     int pullFrame(uint32_t (*take)(uint8_t *, uint32_t)) {
         if (txReady) return 1;
+        // Don't consume a second host frame over an internal setup command.
+        // The host can still reset a stalled controller after the bounded wait.
+        if (((le.pending.wire && !le.retired) || le.waitCredit) &&
+            curTimeNs >= submittedAt && curTimeNs-submittedAt >= 2000000000ull) {
+            ++le.errors;
+            le.lastError = (uint32_t(le.pending.wire)<<8) | 0xfeu;
+            le.transportChanged();
+        }
+        if ((le.pending.before && !le.retired) || le.waitCredit) return 0;
+        if (le.ready) {
+            txNeed = txHave = 4u + le.resume[3];
+            for (size_t i=0; i<txHave; ++i) txBuf[i] = le.resume[i];
+            txStreamChunk = false;
+        }
         // A short TTY read can leave the first chunk partially assembled.
         // Do not overwrite it with continuation bytes.
         if (txStreamRemain > 0 && txHave == 0) {
@@ -838,7 +884,24 @@ struct Tb710fuBtVscShim {
                     }
                     return 0;
                 }
+                if (le.pending.wire && !le.retired && opcode != 0x0c03) return 0;
+                if ((le.retired || Tb710fuBtExtended::legacyCommand(opcode)) &&
+                    (rxSpace() < 8 || rxFramer.pos)) return 0;
                 sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+                const auto action = le.prepare(txBuf,txHave);
+                if (action == Tb710fuBtExtended::Blocked) return 0;
+                le.ready = false;
+                if (action != Tb710fuBtExtended::Forward) {
+                    const bool power = action == Tb710fuBtExtended::CachedPower;
+                    const uint8_t error = power ? 0 : action == Tb710fuBtExtended::Disallowed ? 0x0c : 0x12;
+                    const uint8_t cc[] = {4,14,uint8_t(power ? 5 : 4),1,uint8_t(opcode),uint8_t(opcode>>8),
+                                          error,le.power};
+                    const uint8_t cs[] = {4,15,4,error,1,uint8_t(opcode),uint8_t(opcode>>8)};
+                    if (!enqueueRx(opcode == 0x200d ? cs : cc,power ? 8 : 7)) return 0;
+                    txHave = txNeed = 0;
+                    return 2;
+                }
+                txNeed = txHave;
             } else if (!txStreamChunk && txBuf[0] == 0x02u && txNeed >= 5u) {
                 /* Host-to-controller ACL on an LE-U link allows PB = 0b00 (first) or
                  * 0b01 (continuation), never PB = 0b10. bluetoothd uses 0b10, which the
@@ -865,7 +928,11 @@ struct Tb710fuBtVscShim {
         return result > 0 && size_t(result) == expected;
     }
 
-    void consumeForwarded() {
+    void consumeForwarded(bool written = true) {
+        if (le.staged.wire) {
+            le.submitted(written);
+            submittedAt = curTimeNs;
+        }
         txHave = 0;
         txNeed = 0;
         txStreamChunk = false;

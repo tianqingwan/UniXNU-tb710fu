@@ -309,6 +309,16 @@ int tbPenTraceSelfTest(void) {
     uint8_t pkt[]={4,0x10, 0,0,0,0, 0,0, 0,0};
     tbPenReport(&r,4,pkt,sizeof(pkt),1.0);
     CHECK(r.hover==1 && !r.down && !r.tip);
+    TBPenReports height={0};
+    pkt[1]=0x50;
+    tbPenReport(&height,4,pkt,10,1.0);
+    CHECK(height.hover==1 && !height.invalid && !height.tip);
+    pkt[1]=0x71;
+    tbPenReport(&height,4,pkt,10,1.1);
+    CHECK(height.invalid==1 && !height.tip);
+    pkt[1]=0x40;
+    tbPenReport(&height,4,pkt,10,1.2);
+    CHECK(height.invalid==2 && !height.tip);
     pkt[1]=0x31; pkt[6]=2;
     tbPenReport(&r,4,pkt+1,9,1.1);
     pkt[6]=0;pkt[7]=12;
