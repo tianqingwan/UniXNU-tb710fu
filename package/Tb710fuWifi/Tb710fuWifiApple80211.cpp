@@ -304,7 +304,7 @@ void publish_scan_done(bool updated = false) {
   if (updated && !error && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE) && !radio_parked())
     post_event(kEvScanCacheUpdated, nullptr, 0);
   nw_wifi_status st; nw_wifi_status_get(&st);
-  if (gPower && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
+  if (gPower && !radio_parked() && st.state < NW_STA_AUTH && gDriverAvailableScans < 3) {
     ++gDriverAvailableScans;
     post_driver_available(true);
   }
@@ -726,7 +726,6 @@ int apple80211(bool set, apple80211req &rq) {
       gPowerReads = 0;
       log(6, "wifi-net: power set %u (version %u, radios %u)", in[2], in[0], in[1]);
       if (!gPower) {
-        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH || __atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE)) disconnect_user();
         else { gLinkSuppressed = true; gAssocResult = kAssocFailed; }
@@ -753,11 +752,19 @@ int apple80211(bool set, apple80211req &rq) {
       const size_t bytes = rq.req_len < sizeof(out.raw) ? rq.req_len : sizeof(out.raw);
       if (copy_in(rq, buf, bytes)) return EFAULT;
       uint32_t ssidLength = 0; const uint8_t *ssid = buf + 20;
-      if (type == kScanReq) memcpy(&ssidLength, buf + 16, 4);
       const bool multiple = type == kScanReqMultiple;
+      nw_wifi_scan_names names{};
+      if (multiple) {
+        if (tb710fu_wifi_scan_names(buf, bytes, &names)) return EINVAL;
+      } else {
+        if (bytes < 0x38u) return EINVAL;
+        memcpy(&ssidLength, buf + 16, 4);
+        if (ssidLength > 32) return EINVAL;
+      }
       uint32_t scanType = 0; memcpy(&scanType, buf + (multiple ? 0x200 : 0x34), 4);
-      // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+      // A stale connected peer may survive cache expiry. Fall through to
+      // normal scan admission, including its association and TX guards.
+      if (scanType == kScanTypeCached && nw_wifi_bss_cache_fresh()) {
         nw_wifi_bss_rewind(0); return 0;
       }
       static_assert(sizeof(tb710fu_wifi_channels) / sizeof(uint16_t) <= NW_WIFI_SCAN_FREQUENCIES_MAX,
@@ -775,10 +782,11 @@ int apple80211(bool set, apple80211req &rq) {
       unsigned expected = ScanIdle;
       if (!__atomic_compare_exchange_n(&gScanning, &expected, ScanAdmitting, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         lck_mtx_unlock(gLock);
-        return 0;
+        // A pending wildcard or cache reply cannot answer a named survey.
+        return (names.count || ssidLength) ? EBUSY : 0;
       }
-      int result = nw_wifi_menu_scan_frequencies(ssidLength && ssidLength <= 32 ? ssid : nullptr,
-                                                 ssidLength <= 32 ? ssidLength : 0, mhz, count);
+      int result = names.count ? nw_wifi_menu_scan_names(&names, mhz, count) :
+                   nw_wifi_menu_scan_frequencies(ssidLength ? ssid : nullptr, ssidLength, mhz, count);
       const bool delayed = result == NW_MENU_CACHED && gCachedScan;
       if (result == NW_MENU_CACHED || !result) nw_wifi_bss_rewind(0);
       const ScanNotice early = commit_scan_locked(delayed ? ScanCached : (result ? ScanIdle : ScanRadio));
@@ -793,7 +801,7 @@ int apple80211(bool set, apple80211req &rq) {
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         return 0;
       }
-      if (result) return ENETDOWN;
+      if (result) return result == NW_MENU_BUSY ? EBUSY : ENETDOWN;
       tb710fu_wifi_scan_retry_disarm();
       if (st.state == NW_STA_UP) log(6, "wifi-net: connected scan requested");
       sheng_wifi_wake(); return 0; }
@@ -866,10 +874,14 @@ int apple80211(bool set, apple80211req &rq) {
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
   case kPowerSave: return answer_value(rq, 0);
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
+  case kCardCaps: {   // a bitmap, bit n in byte n / 8
+    // Mixed RSN APs can require TKIP for the group key even with CCMP unicast.
+    // Keep the unicast policy in the supplicant in sync with sheng_set_key.
+    // Report TKIP, AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short GI
     // and 46: the end of a scan is reported by the scan-done event. The framework's scan (IO80211 26C5035r, Apple80211Scan) waits for
     // that event, up to 20 s, only with this bit; without it the results are read the moment the request returns, before the radio scanned.
-    static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 46 };
+    // Bit 22 enables scans for explicit SSIDs through request 86.
+    static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 14, 17, 19, 22, 46 };
     for (uint8_t b : has) out.raw[b / 8] |= static_cast<uint8_t>(1u << (b % 8));
     return answer_bytes(rq, out.raw, 12); }
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
@@ -1321,10 +1333,11 @@ extern "C" void sheng_wifi_system_power(bool awake) {
   if (!awake) nw_wifi_status_get(&before);
   lck_mtx_lock(gLock);
   __atomic_store_n(&gParked, !awake, __ATOMIC_RELEASE);
+  const bool finishCache = !awake && cancel_scan_locked();
   nw_wifi_power(awake && __atomic_load_n(&gPower, __ATOMIC_ACQUIRE));
   lck_mtx_unlock(gLock);
+  if (finishCache) publish_scan_done();
   if (!awake) {
-    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
     if (pending || before.state >= NW_STA_AUTH) {
       gAssocResult = kAssocFailed;
