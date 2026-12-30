@@ -42,3 +42,4 @@
 0047-tb710fu-locationd-state-deadlock.patch
 0052-tb710fu-csr-and-fairplay.patch
 0053-tb710fu-exec-inject.patch
+0052-tb710fu-rtc-utc-provider.patch
