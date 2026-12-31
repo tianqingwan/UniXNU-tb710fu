@@ -29,6 +29,7 @@ size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap) __attribute__((we
 int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8];
 int tb710fu_cpu_sleep_votes_ready(void);
+int tb710fu_lpm_cpu_safe(void);
 }
 
 namespace {
@@ -189,8 +190,6 @@ PmicSrc gPmicClock = {0x061u, 0x00u, -1, 7u, nullptr, nullptr, nullptr, nullptr,
 PmicSrc gPmicAlarm = {0x062u, 0x02u, -1, 7u, nullptr, nullptr, nullptr, nullptr, 1};
 IOMemoryMap *gIntrMap = nullptr;
 volatile uint8_t *gIntrVa = nullptr;
-IOMemoryMap *gChnAllMap = nullptr;
-volatile uint8_t *gChnAll = nullptr;
 IOMemoryMap *gPdcMap = nullptr;
 volatile uint8_t *gPdcVa = nullptr;
 uint32_t gPdcVer = 0u;
@@ -226,7 +225,7 @@ struct LpmExclusive {
     void hand(unsigned next) { owns=false; __atomic_store_n(&gPhase,next,__ATOMIC_RELEASE); }
     ~LpmExclusive() { if (owns) hand(LpmIdle); }
 };
-enum Veto : unsigned { LpmNone, LpmRoute, LpmAlarm, LpmCpuVote, LpmMapping, LpmPark, LpmOsi, LpmTcs, LpmCpuFallback, LpmCancelled, LpmPoison, LpmDuplicate };
+enum Veto : unsigned { LpmNone, LpmRoute, LpmAlarm, LpmCpuVote, LpmMapping, LpmPark, LpmOsi, LpmTcs, LpmCpuFallback, LpmCancelled, LpmPoison, LpmCpuOff };
 enum Rollback : unsigned { LpmVotes=1, LpmCoord=2, LpmLink=4, LpmRtc=8, LpmDeadline=16 };
 struct SubSample {
     uint64_t enter, leave, ticks;
@@ -354,6 +353,12 @@ void spmiArmSrc(PmicSrc &s) {
     if (!s.obs) s.obs = mapPageSlice(kSpmiObs + kSpmiObsStride * static_cast<uint32_t>(s.apid), kSpmiObsStride, true, &s.obsMap);
     if (!s.chn) s.chn = mapPageSlice(kSpmiChn + kSpmiChnStride * static_cast<uint32_t>(s.apid), 0x200u, true, &s.chnMap);
     if (!s.obs || !s.chn) { s.rc = -12; return; }
+    uint8_t ctrl=0,trigger=0,latch=0,en=0;
+    // Never claim a running comparator or reconfigure an active child.
+    if (&s==&gPmicAlarm && (spmiRead8(s.obs,0x46u,&ctrl) || (ctrl&0x80u) ||
+        spmiRead8(s.obs,0x48u,&trigger) || (trigger&1u) ||
+        spmiRead8(s.obs,0x15u,&en) || en || spmiRead8(s.obs,0x18u,&latch) || latch ||
+        rd32(s.chn,kSpmiIrqStatus) || rd32(s.chn,kSpmiAccEnable))) {s.rc=-16;return;}
     uint8_t ty = 0, hi = 0, lo = 0;
     int rc = spmiRead8(s.obs, 0x11u, &ty);
     if (!rc) rc = spmiRead8(s.obs, 0x12u, &hi);
@@ -370,46 +375,109 @@ void spmiArmSrc(PmicSrc &s) {
     }
 }
 
-void spmiAlarmOff() {
-    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn) return;
-    (void)spmiWrite8(gPmicAlarm.chn, 0x46u, 0u);
-    // PMK ALARM_CTRL2 bit 0 clears on zero, unlike the IRQ latch.
-    uint8_t ctrl=0;
-    if (!spmiRead8(gPmicAlarm.obs,0x48u,&ctrl) && (ctrl&1u))
-        (void)spmiWrite8(gPmicAlarm.chn,0x48u,uint8_t(ctrl&~1u));
-    wr32(gPmicAlarm.chn, kSpmiIrqClear, gPmicAlarm.bit);
-    (void)spmiWrite8(gPmicAlarm.chn, 0x14u, gPmicAlarm.bit);
+// One owner for awake tests and PM alarms. A foreign comparator is never
+// stopped, including after a timeout or a partial programming operation.
+enum { FreeAlarm, EditingAlarm, OwnAlarm, LostAlarm };
+unsigned gAlarmState;
+struct Comparator { uint32_t target; uint8_t ctrl, data[4]; } gCmp{};
+bool alarmMatches() {
+    for (unsigned i=0;i<4;++i) {
+        uint8_t v=0;
+        if (spmiRead8(gPmicAlarm.obs,uint8_t(0x40+i),&v) || v!=uint8_t(gCmp.target>>(8*i))) return false;
+    }
+    return true;
 }
-
-int spmiAlarmSet(uint32_t seconds) {
-    if (gPmicAlarm.rc != 0 || !gPmicAlarm.chn || !gPmicClock.obs) return -2;
-    spmiAlarmOff();
-    if (seconds == 0u) return 0;
-    uint32_t now = 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        uint8_t b = 0u;
-        const int rc = spmiRead8(gPmicClock.obs, static_cast<uint8_t>(0x48u + i), &b);
-        if (rc != 0) return rc;
-        now |= static_cast<uint32_t>(b) << (8u * i);
+bool clockRead(uint32_t &now) {
+    for (unsigned n=0;n<3;++n) {
+        now=0;
+        for (unsigned i=0;i<4;++i) {
+            uint8_t v=0;
+            if (spmiRead8(gPmicClock.obs,uint8_t(0x48+i),&v)) return false;
+            now|=uint32_t(v)<<(8*i);
+        }
+        uint8_t low=0;
+        if (!spmiRead8(gPmicClock.obs,0x48u,&low) && low==uint8_t(now)) return true;
     }
-    if (!now || UINT32_MAX-now<seconds) return -5;
-    const uint32_t at = now + seconds;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        const int rc = spmiWrite8(gPmicAlarm.chn, static_cast<uint8_t>(0x40u + i),
-                                  static_cast<uint8_t>((at >> (8u * i)) & 0xffu));
-        if (rc != 0) return rc;
-    }
-    for (uint32_t i=0;i<4;++i) {
+    return false;
+}
+bool releaseAlarm(unsigned changed,bool started) {
+    auto &a=gPmicAlarm;
+    uint8_t v=0;
+    if (spmiRead8(a.obs,0x46u,&v) || (v&0x7fu)!=gCmp.ctrl || (!started && (v&0x80u))) return false;
+    for (unsigned i=0;i<4;++i) {
         uint8_t byte=0;
-        if (spmiRead8(gPmicAlarm.obs,uint8_t(0x40u+i),&byte) || byte!=uint8_t(at>>(8u*i))) return -6;
+        if (spmiRead8(a.obs,uint8_t(0x40+i),&byte)) return false;
+        if (i<changed && byte==uint8_t(gCmp.target>>(8*i))) continue;
+        if ((started || i+1<changed) || byte!=gCmp.data[i]) return false;
     }
-    const int rc=spmiWrite8(gPmicAlarm.chn,0x46u,0x80u);
-    if (rc) spmiAlarmOff();
-    return rc;
+    if (started) {
+        if ((v&0x80u) && spmiWrite8(a.chn,0x46u,gCmp.ctrl)) return false;
+        if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl || spmiRead8(a.obs,0x48u,&v)) return false;
+        if ((v&1u) && spmiWrite8(a.chn,0x48u,uint8_t(v&~1u))) return false;
+        wr32(a.chn,kSpmiIrqClear,a.bit);
+        if (spmiWrite8(a.chn,0x14u,a.bit)) return false;
+    }
+    for (unsigned i=0;i<changed;++i) {
+        if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl ||
+            spmiWrite8(a.chn,uint8_t(0x40+i),gCmp.data[i]) ||
+            spmiRead8(a.obs,uint8_t(0x40+i),&v) || v!=gCmp.data[i]) return false;
+    }
+    return true;
+}
+bool spmiAlarmOff() {
+    unsigned expected=OwnAlarm;
+    if (!__atomic_compare_exchange_n(&gAlarmState,&expected,EditingAlarm,false,
+                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return expected==FreeAlarm;
+    const bool ok=releaseAlarm(4,true);
+    __atomic_store_n(&gAlarmState,ok?FreeAlarm:LostAlarm,__ATOMIC_RELEASE);
+    return ok;
+}
+int spmiAlarmSet(uint32_t seconds) {
+    if (!seconds) return spmiAlarmOff()?0:-1;
+    auto &a=gPmicAlarm;
+    if (a.rc || !a.chn || !a.obs || !gPmicClock.obs) return -2;
+    unsigned expected=FreeAlarm;
+    if (!__atomic_compare_exchange_n(&gAlarmState,&expected,EditingAlarm,false,
+                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return -16;
+    auto fail=[](unsigned changed,bool started=false) {
+        bool safe=!changed || releaseAlarm(changed,started);
+        __atomic_store_n(&gAlarmState,safe?FreeAlarm:LostAlarm,__ATOMIC_RELEASE);
+        return safe?-16:-5;
+    };
+    uint8_t v=0;
+    uint32_t now=0;
+    if (spmiRead8(a.obs,0x46u,&gCmp.ctrl) || (gCmp.ctrl&0x80u) ||
+        spmiRead8(a.obs,0x48u,&v) || (v&1u) || spmiRead8(a.obs,0x18u,&v) || v ||
+        spmiRead8(a.obs,0x15u,&v) || v!=a.bit || rd32(a.chn,kSpmiIrqStatus) ||
+        rd32(a.chn,kSpmiAccEnable)!=1u || spmiRead8(gPmicClock.obs,0x46u,&v) || !(v&0x80u) ||
+        !clockRead(now) || !now || UINT32_MAX-now<seconds) return fail(0);
+    gCmp.target=now+seconds;
+    for (unsigned i=0;i<4;++i)
+        if (spmiRead8(a.obs,uint8_t(0x40+i),gCmp.data+i)) return fail(0);
+    for (unsigned i=0;i<4;++i) {
+        const uint8_t reg=uint8_t(0x40+i);
+        if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl ||
+            spmiRead8(a.obs,reg,&v) || v!=gCmp.data[i]) return fail(i);
+        if (spmiWrite8(a.chn,reg,uint8_t(gCmp.target>>(8*i)))) return fail(i+1);
+    }
+    if (!alarmMatches() || spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl) return fail(4);
+    const uint8_t active=uint8_t(gCmp.ctrl|0x80u);
+    if (spmiWrite8(a.chn,0x46u,active) || spmiRead8(a.obs,0x46u,&v) || v!=active)
+        return fail(4,true);
+    __atomic_store_n(&gAlarmState,OwnAlarm,__ATOMIC_RELEASE);
+    return 0;
+}
+bool alarmFired() {
+    uint32_t now=0;
+    uint8_t latch=0;
+    return __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)==OwnAlarm &&
+        !spmiRead8(gPmicAlarm.obs,0x18u,&latch) && latch!=255 && (latch&gPmicAlarm.bit) &&
+        clockRead(now) && now>=gCmp.target && alarmMatches();
 }
 
-void dropForeign() {
-    if (!gIntrVa || !gChnAll || gSpmiApids == 0u) return;
+bool foreignPending() {
+    // The summary is read-only. Never acknowledge another APID on shared 513.
+    if (!gIntrVa || gSpmiApids==0u) return true;
     const uint32_t words = (gSpmiApids + 31u) / 32u;
     for (uint32_t w = 0u; w < words; ++w) {
         uint32_t pend = rd32(gIntrVa, 4u * w);
@@ -418,20 +486,24 @@ void dropForeign() {
             pend &= pend - 1u;
             const uint32_t apid = w * 32u + bit;
             if (apid >= gSpmiApids) break;
-            if (static_cast<int32_t>(apid) == gPmicKey.apid ||
-                static_cast<int32_t>(apid) == gPmicAlarm.apid) continue;
-            wr32(gChnAll, kSpmiChnStride * apid + kSpmiIrqClear, 0xffu);
+            if (static_cast<int32_t>(apid)==gPmicKey.apid && gPmicKey.rc==0 &&
+                rd32(gPmicKey.chn,kSpmiIrqStatus)==gPmicKey.bit) continue;
+            if (static_cast<int32_t>(apid)==gPmicAlarm.apid && gPmicAlarm.rc==0 &&
+                __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)==OwnAlarm &&
+                rd32(gPmicAlarm.chn,kSpmiIrqStatus)==gPmicAlarm.bit) continue;
             gPmicForeign = gPmicForeign + 1u;
             gPmicForeignLast = apid;
+            return true;
         }
     }
+    return false;
 }
 
 void onPmicIrq(void *) {
     gPmicIrqs = gPmicIrqs + 1u;
     uint32_t k = 0u, a = 0u;
     if (gPmicKey.rc == 0 && gPmicKey.chn) {
-        k = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        k = rd32(gPmicKey.chn, kSpmiIrqStatus) & gPmicKey.bit;
         if (k) {
             wr32(gPmicKey.chn, kSpmiIrqClear, k);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(k));
@@ -439,23 +511,18 @@ void onPmicIrq(void *) {
         }
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
-        a = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
-        if (a) {
-            wr32(gPmicAlarm.chn, kSpmiIrqClear, a);
-            (void)spmiWrite8(gPmicAlarm.chn, 0x14u, static_cast<uint8_t>(a));
-            if (a & gPmicAlarm.bit) {
-                spmiAlarmOff();
-                gPmicAlarmHits = gPmicAlarmHits + 1u;
-            }
+        if ((rd32(gPmicAlarm.chn,kSpmiIrqStatus)&gPmicAlarm.bit) && alarmFired() && spmiAlarmOff()) {
+            a=gPmicAlarm.bit;
+            gPmicAlarmHits=gPmicAlarmHits+1u;
         }
     }
-    if (k == 0u && a == 0u) dropForeign();
+    if (!k && !a) (void)foreignPending();
     if (k != 0u || a != 0u) {
         gPmicIdleRun = 0u;
     } else {
         const uint32_t run = gPmicIdleRun + 1u;
         gPmicIdleRun = run;
-        if (run >= 1000u) {
+        if (run >= 32u) {
             (void)armcpu_spi_mask(kWakeSpiPmic, true);
             gPmicStorm = 1u;
             gPmicArmed = false;
@@ -500,9 +567,6 @@ bool ensurePmicIrqInited() {
                                       kSpmiObsStride, true, &gPmicClock.obsMap);
     }
     gIntrVa = mapPageSlice(kSpmiIntr, 0x1000u, false, &gIntrMap);
-    if (gSpmiApids > 0u) {
-        gChnAll = mapPageSlice(kSpmiChn, static_cast<uint64_t>(kSpmiChnStride) * gSpmiApids, true, &gChnAllMap);
-    }
     gPdcVa = mapPageSlice(kPdcBase, 0x2000u, true, &gPdcMap);
     if (!gIntrVa || !gPdcVa) return false;
 
@@ -516,7 +580,7 @@ bool ensurePmicIrqInited() {
         wr32(gPdcVa, kPdcCfg1, kPdcLevelHigh);
         wr32(gPdcVa, kPdcBank0, rd32(gPdcVa, kPdcBank0) | (1u << 1));
     }
-    dropForeign();
+    if (foreignPending()) return false;
     gPmicAttachRc = armcpu_spi_attach(kWakeSpiPmic, false, onPmicIrq, nullptr, &gPmicSpiRb, &gPmicSpiRouter);
     gPmicArmed = (gPmicAttachRc == kIOReturnSuccess && gPmicKey.rc == 0);
     return gPmicArmed;
@@ -1212,6 +1276,9 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
         // SM8650 C4/D4/E3 stops the local CNTV timer; use PMK8550 always-on RTC alarm for timed wake.
         gAlarmRc = spmiAlarmSet(wakeS);
         c.armed=gAlarmRc==0;
+        if (__atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)==LostAlarm) {
+            c.undo |= LpmRtc; gPoison |= LpmRtc;
+        }
     }
     readSocModes(gBefore);
     gHaveDelta = false;
@@ -1267,7 +1334,7 @@ extern "C" int tb710fu_lpm_fallback(void) {
     return unwindMasked();
 }
 
-// LpmMasked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
+// Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
 extern "C" void tb710fu_lpm_enter_masked(void) {
     LpmExclusive enter(LpmPrepared);
     if (!enter.owns) return;
@@ -1280,7 +1347,11 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     sample(c.first);
     if (!depth) return;
     if (gPoison) { stop(LpmPoison); return; }
-    if (!gPmicArmed || gPmicStorm || !gPmicKey.chn || gPmicKey.rc ||
+    if (!c.seconds && __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)!=FreeAlarm) {
+        stop(LpmAlarm); return;
+    }
+    if (!gPmicArmed || gPmicStorm || !gPmicKey.chn || gPmicKey.rc || foreignPending() ||
+        (gPmicAlarm.chn && rd32(gPmicAlarm.chn,kSpmiIrqStatus)) ||
         armcpu_sleep_force_wake_spi(0,0)!=kWakeSpiPmic || gSleepWakeIrq!=1 ||
         armcpu_sleep_deep[0]!=kSleepStates[depth] ||
         rd32(gPmicKey.chn,kSpmiAccEnable)!=1 || rd32(gPmicKey.chn,kSpmiIrqStatus)) {
@@ -1288,11 +1359,14 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     }
     if (c.seconds) {
         uint8_t ctrl=0;
-        if (!c.armed || !gPmicAlarm.chn || rd32(gPmicAlarm.chn,kSpmiIrqStatus) ||
+        uint32_t now=0;
+        if (!c.armed || __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)!=OwnAlarm ||
+            !clockRead(now) || now>=gCmp.target || !alarmMatches() || !gPmicAlarm.chn || rd32(gPmicAlarm.chn,kSpmiIrqStatus) ||
             spmiRead8(gPmicAlarm.obs,0x46u,&ctrl) || !(ctrl&0x80u)) {
             stop(LpmAlarm); return;
         }
     }
+    if (!tb710fu_lpm_cpu_safe()) { stop(LpmCpuOff); return; }
     if (!tb710fu_cpu_sleep_votes_ready()) { stop(LpmCpuVote); return; }
     if (depth>=3 && !gRpmhReady) { stop(LpmMapping); return; }
     if (ufsMode >= 1) {
@@ -1347,31 +1421,28 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
 extern "C" int tb710fu_lpm_pmic_should_wake(void) {
     if (!gPmicArmed) return 0;
     if (gPmicKey.chn) {
-        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus)&gPmicKey.bit;
         if (st & gPmicKey.bit) {
             wr32(gPmicKey.chn, kSpmiIrqClear, st);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
             gPmicWakeReason = 1u;
             return 1;
         }
-        if (st) {
-            wr32(gPmicKey.chn, kSpmiIrqClear, st);
-            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
-        }
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
         const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
-        if (st & gPmicAlarm.bit) {
-            spmiAlarmOff();
+        if (gCycle.armed && (st & gPmicAlarm.bit) && alarmFired()) {
+            if (!spmiAlarmOff()) gCycle.undo|=LpmRtc;
+            gCycle.armed=false; gAlarmRc=1;
             gPmicWakeReason = 2u;
             return 2;
         }
     }
-    dropForeign();
+    (void)foreignPending();
     return 0;
 }
 
-// LpmMasked boot-core context right after wake (inline or reset-vector sleepDeepFinish).
+// Masked boot-core context right after wake (inline or reset-vector sleepDeepFinish).
 extern "C" void tb710fu_lpm_exit_masked(void) {
     if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return;
     auto &c=gCycle;
@@ -1379,13 +1450,11 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     sample(c.last);
     c.end=qtimerTicks();
     if (c.armed) {
-        spmiAlarmOff();
-        uint8_t ctrl=0;
-        if (spmiRead8(gPmicAlarm.obs,0x46u,&ctrl) || (ctrl&0x80u)) c.undo |= LpmRtc;
+        if (!spmiAlarmOff()) c.undo |= LpmRtc;
         c.armed=false; gAlarmRc=1;
     }
     if (gPmicArmed && gPmicKey.chn) {
-        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus);
+        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus)&gPmicKey.bit;
         if (st) {
             wr32(gPmicKey.chn, kSpmiIrqClear, st);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
@@ -1408,11 +1477,7 @@ static void complete(bool fromPM) {
         end.owns=true;
         stop(LpmCancelled);
         if (gCycle.armed) {
-            spmiAlarmOff();
-            uint8_t ctrl=0;
-            if (spmiRead8(gPmicAlarm.obs,0x46u,&ctrl) || (ctrl&0x80u)) {
-                gCycle.undo |= LpmRtc; gPoison |= LpmRtc;
-            }
+            if (!spmiAlarmOff()) {gCycle.undo |= LpmRtc; gPoison |= LpmRtc;}
             gCycle.armed=false; gAlarmRc=1;
         }
     }

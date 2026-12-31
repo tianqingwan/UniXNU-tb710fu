@@ -4,6 +4,12 @@ Read `STATUS.md` first (hard limit <= 80 lines). Historical context lives read-o
 
 For macOS kernel builds, signed B-slot updates, EDL flashing or post-boot verification, read [the TB710FU build and flash skill](docs/skills/tb710fu-build-flash/SKILL.md). Follow only the stages the user requested.
 
+## Current milestone · first verified boot CPU power-down on TB710FU
+
+This is the owner's highest priority across releases until a physical run confirms reset-vector resume. Work on blockers to safe entry, wake, recovery and credible evidence first. Log and defer unrelated issues, including cover-only behavior and optional peripheral transitions outside the selected path. Revisit those after the first verified result. Stop on an active safety or recovery fault.
+
+Correlate one boot and one PM transaction across the requested state, the reset path, the PSCI power-down delta, wake source and restoration. Inline success, a lit screen, WFI or a host model cannot prove a collapse. Report CXSD, DDR, AOSD and battery impact independently. Preserve fallbacks and authorization boundaries for device work and publishing.
+
 ## 1. Four-Tier Authority Hierarchy (Read-Only References)
 
 1. **UniXNU Upstream & Docs (Highest Authority)**: `UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a`, `UniXNU/XnuPrelink`, `UniXNU/DarwinBoot`, `UniXNU/ShengUfs`, `UniXNU/NativeMetal`. Never reinvent or hard-patch what UniXNU provides via native hooks or boot-args.

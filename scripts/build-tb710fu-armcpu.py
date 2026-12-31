@@ -91,6 +91,10 @@ extern "C" int tb710fu_lpm_fallback(void);''')
     replace('static volatile uint32_t gSleepDeepPending = 0;', '''static volatile uint32_t gSleepDeepPending = 0;
 static TbSleep::WaitMark gTbWaitMark = {};
 static uint32_t gTbCpuOffBase;
+extern "C" int tb710fu_lpm_cpu_safe(void)
+{
+  return armcpu_sleep_stats.cpu_off_failures == gTbCpuOffBase;
+}
 extern "C" void tb710fu_boot_wait_read(TbSleep::BootWait *out)
 {
   // Called only on accepted Prepare and Resume edges under the CPU vote lock.
