@@ -20,6 +20,25 @@ See [boot compatibility](../../docs/TB710FU_BOOT_LAYOUT.md) before pairing a ker
   failure. In the 257-block fixture the second request loses its mapping
   after the first doorbell. The queue must have no outstanding bits, busy
   slots or unreleased buffers on return.
+- 0022 fixes the B-slot success request from 0019. The previous call to
+  `hostWrite4k(4,...)` always failed with marker result 20 before any
+  WRITE(10). The generic store writer remains restricted to its LUN0 windows.
+  The board marker requires administrator privilege, matching LUN4 GPT
+  copies, the 96-entry TB710FU layout and an active, bootable B slot.
+  It accepts no caller-supplied data or LBA. It writes one 4 KiB entry
+  sector and one header per copy using FUA. It verifies the backup first,
+  checks the original primary again, then updates and verifies the primary.
+  A matching 0x7f marker needs no writes. A failed commit requires inspection
+  before any further attempt. Multiple sector writes can be interrupted.
+
+The macOS volume needs [the helper](../../tools/tb710fu-mark-boot-ok.c)
+at `/usr/local/libexec/tb710fu-mark-boot-ok` and [the system launch job](../../tools/org.unixnu.boot-successful.plist)
+in `/Library/LaunchDaemons`. Flashing the kernel pair does not install them.
+Read `Tb710fuBootBMarkResult`, `Tb710fuBootBBefore`, `Tb710fuBootBSubmitted`,
+`Tb710fuBootBVerified`, `Tb710fuBootBAfter` and `Tb710fuBootBSuccessful`
+from the NativeUfs parent after the job exits. A changed flag requires four
+verified sectors. A subsequent read of 0x7f should report zero submissions.
+Confirm the persisted result with the bootloader's `slot-successful:b`.
 
 The builder runs the command fixture twice, with the default 4 KiB flags
 and with the board's 16 KiB flag. These tests reproduce descriptor and

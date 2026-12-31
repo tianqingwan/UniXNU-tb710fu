@@ -309,6 +309,15 @@ diagnostic = false
 description = "Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks."
 
 [[bootarg]]
+name = "tb710fu-rpmh-stats"
+type = "u32"
+default = "0"
+driver = "Tb710fuCpuFreq.cpp"
+layer = "L1.5"
+diagnostic = true
+description = "1 opts into read-only TB710FU RPMh sleep stats. Boot CPU wait diagnostics run independently."
+
+[[bootarg]]
 name = "tb710fu-sleep-depth"
 type = "u32"
 default = "3"
@@ -370,6 +379,24 @@ driver = "Tb710fuPower"
 layer = "L1.5"
 diagnostic = false
 description = "Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine."
+
+[[bootarg]]
+name = "tb710fu-w"
+type = "u32"
+default = "0"
+driver = "Tb710fuInput"
+layer = "L1"
+diagnostic = true
+description = "Passive diagnostic channels, bit 0 PMIC, bit 1 folio. LPM owns IRQ 513."
+
+[[bootarg]]
+name = "tb710fu-wake-trace"
+type = "u32"
+default = "0"
+driver = "Tb710fuInput"
+layer = "L1"
+diagnostic = true
+description = "Read-only wake sources, add 2 for PDC, 4 for SPMI ownership. No separate IRQ handler."
 
 [[bootarg]]
 name = "tb710fu-watchdog"

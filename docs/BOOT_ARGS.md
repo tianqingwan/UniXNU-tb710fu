@@ -170,6 +170,7 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-otg` | `u32` | `1` | L1.5 | no | `Tb710fuOtg` | USB-C OTG host/device role switch mode (1 = UCSI auto). |
 | `tb710fu-otg-usb3` | `u32` | `8` | L1.5 | no | `Tb710fuOtg` | USB 3.0 5 Gbps QMP PHY + xHCI mode (8 = SuperSpeed, 0 = USB2 fallback). |
 | `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
+| `tb710fu-rpmh-stats` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | 1 opts into read-only TB710FU RPMh sleep stats. Boot CPU wait diagnostics run independently. |
 | `tb710fu-sleep-depth` | `u32` | `3` | L1.5 | no | `Tb710fuSleepLpm.cpp` | Default SM8650 Gunyah PSCI standby depth (0=WFI, 1=Core-C4, 2=Cluster-D4, 3=Cluster-E3 LLCC-off). |
 | `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
 | `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |
@@ -177,4 +178,6 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-touch-irq` | `u32` | `1` | L1 | no | `Tb710fuInput` | Enable interrupt-driven NT36532 touch sampling (0 = polling fallback). |
 | `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
 | `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
+| `tb710fu-w` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Passive diagnostic channels, bit 0 PMIC, bit 1 folio. LPM owns IRQ 513. |
+| `tb710fu-wake-trace` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Read-only wake sources, add 2 for PDC, 4 for SPMI ownership. No separate IRQ handler. |
 | `tb710fu-watchdog` | `u32` | `0` | L1.5 | yes | `Tb710fuWatchdog.cpp` | Diagnostic watchdog override flag (disabled in release). |

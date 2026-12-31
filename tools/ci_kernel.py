@@ -11,6 +11,8 @@ import subprocess
 import sys
 import zipfile
 
+from verify_sleep_clock import verify as verify_sleep_clock
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = json.loads((ROOT / 'upstream.lock.json').read_text())
 PROFILE = LOCK['os_profile']
@@ -83,6 +85,7 @@ def import_native_run(run_id, ctx, output):
         digest = hashlib.sha256(data).hexdigest()
         if digest != result['sha256'] or digest != official['native_sha256'] or official['mode'] != 'native-only':
             raise SystemExit('Native artifact hash or official native-only record mismatch')
+        verify_sleep_clock(data)
         from unixnu import patches
         expected = [hashlib.sha256(path.read_bytes()).hexdigest() for path in patches.plan(ctx, ctx.modules)]
         old = json.loads(bundle.read('xnu-inputs.json'))
@@ -247,6 +250,7 @@ def main():
               'source_commit': actual, 'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
               'cpu_subtype': checked['cpu_subtype'], 'mach_o_filetype': checked['mach_o_filetype'],
               'prelink_skipped': native, 'hardware_boot_verified': False}
+    record['rpmh_clock'] = verify_sleep_clock(data)
     record['xnu_page_policy'] = dict(arm_pgshift=shift, kernel_page_bytes=1 << shift,
                                      native_cs_hash_cache=cache)
     if native:

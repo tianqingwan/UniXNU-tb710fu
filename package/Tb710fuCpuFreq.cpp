@@ -31,6 +31,8 @@
 #include <string.h>
 #include "Tb710fuA750/QcomRpmh.h"
 #include "Tb710fuPowerPolicy.h"
+#include "Tb710fuSleepVotes.h"
+#include "Tb710fuSleepResidency.h"
 
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
@@ -47,12 +49,66 @@ namespace {
 int gPowerMode = TbPower::Balanced;
 uint64_t gInteractionStart = 0;
 struct sysctl_oid gPowerModeOid;
-uint32_t gSleeping = 0;
-int gSleepSavedDdr = -1;
-int gSleepSavedL3 = -1;
-int gSleepDdrRc = -1;
-char gSleepCpuReport[160] = "cpu_sleep: init";
+IOLock *gLock = nullptr;
+TbSleep::Votes gSleepVotes = {};
+uint32_t gSleepVotesReady;
+bool gSleepRestoreFailed;  // sticky after an indeterminate restore, protected by gLock
 struct sysctl_oid gSleepCpuOid;
+
+// Allocate once, outside PM callbacks. ArmCpu has little static data space
+// left in this kernel. The mapping lives as long as the CPU governor.
+struct SleepMeter {
+    struct sysctl_oid oid;
+    struct sysctl_oid evidenceOid;
+    IOMemoryMap *mapping;
+    const volatile uint32_t *words;
+    TbSleep::Rpmh::State source;
+    TbSleep::Residency result;
+};
+SleepMeter *gMeter = nullptr;
+
+uint64_t sleepClock() {
+    uint64_t now;
+    // Darwin's ARM64 assembler treats a semicolon as the start of a comment.
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now) :: "memory");
+    return now;
+}
+
+__attribute__((always_inline)) inline void captureResidency(TbSleep::Rpmh::Snapshot &sample, bool first) {
+    // Bound both SRAM reads with the same free-running counter. Neither the
+    // XNU mach timebase nor its wall clock is the AOSS accumulation clock.
+    uint64_t hz;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    sample.clockHz = static_cast<uint32_t>(hz);
+    if (first) sample.clock = sleepClock();
+    sample.read(gMeter->source, [](unsigned offset) {
+        return gMeter->words[offset / sizeof(uint32_t)];
+    });
+    if (!first) sample.clock = sleepClock();
+}
+
+int sleepResidencySysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gLock);
+    const auto snapshot = gMeter->result;
+    IOLockUnlock(gLock);
+    char buf[1024];
+    const int len = snapshot.event == TbSleep::Event::Init
+        ? snprintf(buf, sizeof(buf), "seq=0 status=init rpmh=%s",
+                   gMeter->source == TbSleep::Rpmh::State::Ok ? "mapped" : TbSleep::Rpmh::status(gMeter->source))
+        : snapshot.format(buf, sizeof(buf));
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return EOVERFLOW;
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+int sleepEvidenceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gLock);
+    const auto snapshot = gMeter->result;
+    IOLockUnlock(gLock);
+    char buf[1280];
+    const int len = snapshot.evidence(buf, sizeof(buf));
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return EOVERFLOW;
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
 
 int powerModeControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int mode = tb710fu_power_mode();
@@ -77,8 +133,12 @@ void registerPowerMode() {
 }
 
 int sleepCpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[160];
-    snprintf(buf, sizeof(buf), "%s", gSleepCpuReport);
+    IOLockLock(gLock);
+    const TbSleep::Record snapshot = gSleepVotes.record;
+    IOLockUnlock(gLock);
+    char buf[512];
+    const int len = snapshot.format(buf, sizeof(buf));
+    if (len < 0 || static_cast<size_t>(len) >= sizeof(buf)) return EOVERFLOW;
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
 
@@ -90,9 +150,32 @@ void registerSleepCpuReport() {
     oid.oid_name = "tb710fu_sleep_cpu";
     oid.oid_handler = sleepCpuSysctl;
     oid.oid_fmt = "A";
-    oid.oid_descr = "TB710FU CPU/DDR vote state across system sleep";
+    oid.oid_descr = "TB710FU DDR/L3 requests and ArmCpu counters for the last sleep attempt";
     oid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oid);
+
+    if (!gMeter) return;
+    auto &stats = gMeter->oid;
+    stats.oid_parent = &sysctl__kern_children;
+    stats.oid_number = OID_AUTO;
+    stats.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    stats.oid_name = "tb710fu_sleep_residency";
+    stats.oid_handler = sleepResidencySysctl;
+    stats.oid_fmt = "A";
+    stats.oid_descr = "TB710FU boot CPU wait and RPMh sleep residency (ms and basis points)";
+    stats.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&stats);
+
+    auto &raw = gMeter->evidenceOid;
+    raw.oid_parent = &sysctl__kern_children;
+    raw.oid_number = OID_AUTO;
+    raw.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    raw.oid_name = "tb710fu_sleep_evidence";
+    raw.oid_handler = sleepEvidenceSysctl;
+    raw.oid_fmt = "A";
+    raw.oid_descr = "TB710FU cached sleep bounds, boot wait configuration and RPMh counters";
+    raw.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&raw);
 }
 
 constexpr unsigned kDomains = 4;
@@ -179,6 +262,7 @@ struct CpuDdrVoter {
     unsigned count;
     bool ready;
     unsigned curLevel;
+    bool uncertain;
     uint32_t votesOk;
     uint32_t votesFail;
 };
@@ -225,7 +309,6 @@ uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
 unsigned gFrameMs = 250;
 unsigned gFramePct = 42;
-IOLock *gLock = nullptr;
 unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
 uint64_t gGovWindowNs;
@@ -318,6 +401,30 @@ IOMemoryMap *mapLlccMmio(uint64_t phys, size_t bytes, bool writeable) {
     IOMemoryMap *m = mem->map(opts);
     mem->release();
     return m;
+}
+
+void initSleepMeter() {
+    namespace R = TbSleep::Rpmh;
+    gMeter = static_cast<SleepMeter *>(IOMallocZero(sizeof(SleepMeter)));
+    if (!gMeter) return;
+    // The vendor DT confirms the SRAM window, but a stage-2 bus fault
+    // would not be caught by checking the IOMemoryMap. Opt in per boot.
+    unsigned enabled = 0;
+    PE_parse_boot_argn("tb710fu-rpmh-stats", &enabled, sizeof(enabled));
+    if (enabled != 1) {
+        gMeter->source = R::State::Disabled;
+        return;
+    }
+    gMeter->source = R::State::MapFailed;
+    IOMemoryMap *mapping = mapLlccMmio(R::Base, R::Size, false);
+    if (!mapping) return;
+    if (!mapping->getVirtualAddress() || mapping->getLength() < R::Size) {
+        mapping->release();
+        return;
+    }
+    gMeter->mapping = mapping;
+    gMeter->words = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
+    gMeter->source = R::State::Ok;
 }
 
 void activateLlccCpuss(LlccCpussState &s) {
@@ -659,20 +766,27 @@ bool initCpuDdrVoter() {
     gDdr.rscMap = rscMem ? rscMem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (rscMem) rscMem->release();
     gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
-    gDdr.ready = (gDdr.rscVa != 0);
-    gDdr.curLevel = 0;
-    if (gDdr.ready) {
+    if (gDdr.rscVa) {
         gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
+        // Only the governor initializes this voter. Publish it after mapping and
+        // parsing outside the lock. Sleep hooks never touch an unpublished voter.
+        IOLockLock(gLock);
+        gDdr.ready = true;
+        IOLockUnlock(gLock);
         printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
                gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
     }
     return gDdr.ready;
 }
 
-bool sendCpuDdrVote(unsigned level) {
-    if (!gDdr.ready || !gDdr.rscVa || !gDdr.count || level >= kDdrLevels) return false;
+// Caller holds gLock across selection, TCS completion and cache update.
+// Lock order is CPUFreq -> shared TCS2 -> shared IRQ enable.
+TbSleep::Vote sendCpuDdrVote(unsigned level) {
+    using TbSleep::Vote;
+    if (!gDdr.ready || !gDdr.rscVa || !gDdr.count) return Vote::Unavailable;
+    if (level >= kDdrLevels) return Vote::Invalid;
     IOLock *lock = tb710fu_rpmh_tcs2_lock();
-    if (!lock) { ++gDdr.votesFail; return false; }
+    if (!lock) { ++gDdr.votesFail; return Vote::NoLock; }
     IOLockLock(lock);
 
     const QcomRscLayout &layout = gDdr.layout;
@@ -685,7 +799,7 @@ bool sendCpuDdrVote(unsigned level) {
         rd32(gDdr.rscVa, own + layout.status) != 1u) {
         ++gDdr.votesFail;
         IOLockUnlock(lock);
-        return false;
+        return !n || waitMask == UINT32_MAX ? Vote::Invalid : Vote::Busy;
     }
 
     const uintptr_t irqReg = gDdr.rscVa + kRscTcs;
@@ -693,13 +807,14 @@ bool sendCpuDdrVote(unsigned level) {
     if (irqEn == UINT32_MAX) {
         ++gDdr.votesFail;
         IOLockUnlock(lock);
-        return false;
+        return Vote::Irq;
     }
     for (unsigned i = 0; i + 1u < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     wr32(gDdr.rscVa, kRscTcs + ops[n - 1u].offset, ops[n - 1u].value);
     bool done = false;
     for (unsigned i = 0; i < 3020u; ++i) {
-        if ((rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) &&
+        const uint32_t irq = rd32(gDdr.rscVa, kRscTcs + layout.irq_status);
+        if (irq != UINT32_MAX && (irq & bit) &&
             rd32(gDdr.rscVa, own + layout.status) == 1u) {
             done = true;
             break;
@@ -712,16 +827,16 @@ bool sendCpuDdrVote(unsigned level) {
     wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
     // Always clear our TCS IRQ enable bit after polling finishes so we never
     // leave TCS 2 armed on the shared APPS RSC GIC SPI 5 line.
-    (void)tb710fu_rpmh_irq_update(irqReg, bit, 0u);
+    const bool cleared = tb710fu_rpmh_irq_update(irqReg, bit, 0u) != UINT32_MAX;
+    // A timed-out command may still have latched. Do not suppress the next
+    // ordinary request just because it matches the last completed level.
+    gDdr.uncertain = !done;
+    if (done) gDdr.curLevel = level;
+    if (done && cleared) ++gDdr.votesOk;
+    else ++gDdr.votesFail;
     IOLockUnlock(lock);
-
-    if (done) {
-        gDdr.curLevel = level;
-        ++gDdr.votesOk;
-    } else {
-        ++gDdr.votesFail;
-    }
-    return done;
+    if (!done) return Vote::Timeout;
+    return cleared ? Vote::Complete : Vote::Cleanup;
 }
 
 bool mapWindow(Window &w, uint64_t base) {
@@ -941,13 +1056,15 @@ void registerPerfControl() {
     __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
 }
 
-void setL3Level(unsigned at) {
-    if (!gL3.va || at >= gL3Levels.count) return;
+TbSleep::Vote setL3Level(unsigned at) {
+    if (!gL3.va) return TbSleep::Vote::Unavailable;
+    if (at >= gL3Levels.count) return TbSleep::Vote::Invalid;
     const uint32_t level = gL3Levels.index[at];
-    if (gL3.voted == static_cast<int>(level)) return;
+    if (gL3.voted == static_cast<int>(level)) return TbSleep::Vote::Cached;
     wr32(gL3.va, kRegL3Vote, level);
     gL3.voted = static_cast<int>(level);
     gL3.votedKHz = gL3Levels.khz[at];
+    return TbSleep::Vote::Written;
 }
 
 void initEnabledWindows(bool applyStaticVote) {
@@ -1118,8 +1235,8 @@ void governorThread(void *, wait_result_t) {
                                     ? (deepIdle ? 1000u : 250u)
                                     : (fastPoll ? 6u : policy.idleCpuMs);
         tb710fu_governor_wait(waitMs, lastT);
+        const uint32_t voteEpoch = gSleepVotes.sample();
         const bool screenOff = tb710fu_backlight_is_off();
-        const bool sleeping = __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) != 0u;
         __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
@@ -1339,7 +1456,9 @@ void governorThread(void *, wait_result_t) {
 
         fastPoll = !screenOff && (highFps || maxPBusy >= 350 || (mode == TbPower::Performance && framing));
 
-        if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
+        if (!gSleepVotes.allowed(voteEpoch)) {
+            downL3 = 0;
+        } else if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
                 if (!gL3.usableRows) buildLevels(gL3, gL3Levels, false);
                 if (gL3Levels.count) {
@@ -1386,7 +1505,7 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (screenOff) {
-                    const unsigned offL3 = sleeping ? 0u : (gL3Levels.count - 1) / 4u;
+                    const unsigned offL3 = (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 750u) {
@@ -1436,14 +1555,18 @@ void governorThread(void *, wait_result_t) {
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable) {
-            if (!ddrInitTried) {
+            if (!ddrInitTried && gSleepVotes.allowed(voteEpoch)) {
                 ddrDelayNs += ns;
                 if (ddrDelayNs >= 15000000000ull) {
                     ddrInitTried = true;
                     initCpuDdrVoter();
                 }
             }
-            if (gDdr.ready) {
+            // Sleep could have intervened during initialization or the log above.
+            IOLockLock(gLock);
+            if (!gSleepVotes.allowed(voteEpoch)) {
+                downDdr = 0;
+            } else if (gDdr.ready) {
                 unsigned wantDdr = 0u;
                 if (maxPBusy >= 700u || sustained) {
                     wantDdr = (framing || sustained) ? (kDdrLevels - 1u) : kTopCeilDdr;
@@ -1480,15 +1603,14 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
-                if (sleeping) wantDdr = 0u;
-                else if (screenOff && wantDdr > 2u) wantDdr = 2u;
+                if (screenOff && wantDdr > 2u) wantDdr = 2u;
                 if ((mode != TbPower::Performance || !hotGaming) && thermalTaperPm >= 875u && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
                 // static window had already dropped the vote, framing must be able
                 // to climb back immediately (upgrade path is unconditional below).
-                if (wantDdr > gDdr.curLevel) {
+                if (gDdr.uncertain || wantDdr > gDdr.curLevel) {
                     downDdr = 0u;
                     sendCpuDdrVote(wantDdr);
                 } else if (wantDdr < gDdr.curLevel) {
@@ -1502,6 +1624,7 @@ void governorThread(void *, wait_result_t) {
                     downDdr = 0u;
                 }
             }
+            IOLockUnlock(gLock);
         }
     }
 }
@@ -1511,52 +1634,61 @@ extern "C" int tb710fu_power_mode(void) {
     return __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
 }
 
-extern "C" void tb710fu_cpu_sleep_prepare(void) {
-    if (__atomic_exchange_n(&gSleeping, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    if (!gLock) {
-        __atomic_store_n(&gSleeping, 0u, __ATOMIC_RELEASE);
-        return;
-    }
-    IOLockLock(gLock);
-    for (unsigned d = 0; d < kDomains; ++d) {
-        if (gDomain[d].va && gLevels[d].count) setDomainLevel(d, 0);
-    }
-    const int savedL3 = (gL3.va && gL3Levels.count && gL3.voted >= 0) ? gL3.voted : -1;
-    if (savedL3 > 0) setL3Level(0);
-    const int savedDdr = gDdr.ready ? static_cast<int>(gDdr.curLevel) : -1;
-    bool ok = false;
-    if (gDdr.ready) ok = sendCpuDdrVote(0u);
-    gSleepSavedL3 = savedL3;
-    gSleepSavedDdr = savedDdr;
-    gSleepDdrRc = ok ? 0 : -1;
-    IOLockUnlock(gLock);
-    snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
-             "cpu_sleep: prepare ddr=%d->0 ok=%u l3=%d->0", savedDdr, ok ? 1u : 0u, savedL3);
+// No MMIO or locking in the last-CPU readiness check. Only a paired
+// preparation publishes "ready". An unsuccessful restore vetoes later deep
+// attempts but leaves ordinary governor recovery and WFI available.
+extern "C" int tb710fu_cpu_sleep_votes_ready(void) {
+    return __atomic_load_n(&gSleepVotesReady, __ATOMIC_ACQUIRE) == 1u;
 }
 
-extern "C" void tb710fu_cpu_sleep_resume(void) {
-    if (__atomic_exchange_n(&gSleeping, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    bool ddrOk = false;
-    bool l3Ok = false;
-    int savedDdr = -1;
-    int savedL3 = -1;
-    if (gLock) {
-        IOLockLock(gLock);
-        savedDdr = gSleepSavedDdr;
-        savedL3 = gSleepSavedL3;
-        if (gDdr.ready && savedDdr >= 0)
-            ddrOk = sendCpuDdrVote(static_cast<unsigned>(savedDdr));
-        if (gL3.va && gL3Levels.count && savedL3 >= 0) {
-            setL3Level(static_cast<unsigned>(savedL3));
-            l3Ok = true;
+extern "C" void tb710fu_read_sleep_stats(TbSleep::Stats *out);
+
+// Only the blocking PM path and the key worker call this function. Keep
+// events distinct so stale wake and cancellation cannot reuse an old entry.
+extern "C" __attribute__((noinline)) void tb710fu_cpu_sleep_event(
+        TbSleep::Event event, const TbSleep::Stats *stats) {
+    using TbSleep::Event;
+    using TbSleep::Vote;
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock || !stats) return;
+    IOLockLock(lock);
+    if (event == Event::Prepare && gSleepVotes.record.event != Event::Prepare) {
+        for (unsigned d = 0; d < kDomains; ++d) {
+            if (gDomain[d].va && gLevels[d].count) setDomainLevel(d, 0);
         }
-        IOLockUnlock(gLock);
     }
-    snprintf(gSleepCpuReport, sizeof(gSleepCpuReport),
-             "cpu_sleep: resume ddr=%d restore=%u l3=%d restore=%u",
-             savedDdr, ddrOk ? 1u : 0u, savedL3, l3Ok ? 1u : 0u);
-    tb710fu_interaction_started(mach_absolute_time());
+    const bool changed = gSleepVotes.transition(
+        event, *stats, gL3Levels.index, gL3.va ? gL3Levels.count : 0u, gL3.voted,
+        gDdr.ready && !gDdr.uncertain ? static_cast<int>(gDdr.curLevel) : -1,
+        setL3Level, sendCpuDdrVote);
+    if (changed && gMeter)
+        gMeter->result.update(gSleepVotes.record, tb710fu_boot_wait_read, captureResidency);
+    if (changed) {
+        const auto &r = gSleepVotes.record;
+        const bool prepare = event == Event::Prepare;
+        if (!prepare && ((r.ddr >= 0 && r.restoreDdr != Vote::Complete) ||
+            (r.logical >= 0 && r.restoreL3 != Vote::Written && r.restoreL3 != Vote::Cached)))
+            gSleepRestoreFailed = true;
+        const bool ready = prepare && !gSleepRestoreFailed && gMeter &&
+                           r.prepareDdr == Vote::Complete &&
+                           (r.prepareL3 == Vote::Written || r.prepareL3 == Vote::Cached);
+        __atomic_store_n(&gSleepVotesReady, ready ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(lock);
+    if (changed && event != Event::Prepare)
+        tb710fu_interaction_started(mach_absolute_time());
 }
+
+static void cpuSleepNotice(TbSleep::Event event) {
+    TbSleep::Stats stats{};
+    tb710fu_read_sleep_stats(&stats);
+    tb710fu_cpu_sleep_event(event, &stats);
+}
+
+extern "C" void tb710fu_cpu_sleep_prepare(void) { cpuSleepNotice(TbSleep::Event::Prepare); }
+extern "C" void tb710fu_cpu_sleep_cancel(void) { cpuSleepNotice(TbSleep::Event::Cancel); }
+extern "C" void tb710fu_cpu_sleep_resume(void) { cpuSleepNotice(TbSleep::Event::PoweredOn); }
+extern "C" void tb710fu_cpu_sleep_key(void) { cpuSleepNotice(TbSleep::Event::KeyThread); }
 
 // The touch and display workloops only signal the governor threads. Never
 // run clock, memory or GPU votes on those latency-sensitive paths.
@@ -1628,8 +1760,8 @@ extern "C" void tb710fu_cpufreq_start(void) {
     gFramePct = framePct > 100 ? 100 : framePct;
     if (!gMode) return;
 
-    gLock = IOLockAlloc();
-    if (!gLock) return;
+    IOLock *lock = IOLockAlloc();
+    if (!lock) return;
     gStage = 1;
     for (unsigned d = 0; d < kDomains; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     mapWindow(gL3, kL3Base);
@@ -1642,7 +1774,8 @@ extern "C" void tb710fu_cpufreq_start(void) {
         initBwmon(gBwmonDdr, kBwmonDdrRegs);
     }
 
-    IOLockLock(gLock);
+    // Publish the lock only after all windows and boot votes are initialized.
+    initSleepMeter();
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
     initEnabledWindows(gMode >= 3);
     gStage = 2;
@@ -1655,7 +1788,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
           gL3.votedKHz / 1000,
           gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],
           gCpuDomain[3], gCpuDomain[4], gCpuDomain[5], gCpuDomainsDetected);
-    IOLockUnlock(gLock);
+    __atomic_store_n(&gLock, lock, __ATOMIC_RELEASE);
 
     if (gMode >= 4) {
         thread_t thread = THREAD_NULL;
@@ -1667,6 +1800,15 @@ extern "C" void tb710fu_cpufreq_start(void) {
 }
 
 extern "C" void tb710fu_cpufreq_report(void) {
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock || !IOLockTryLock(lock)) {
+        printf("TB710FU cpufreq: mode=%u stage=%u votes unavailable\n", gMode, gStage);
+        return;
+    }
+    const unsigned l3MHz = gL3.votedKHz / 1000u;
+    const unsigned ready = gDdr.ready ? 1u : 0u, level = gDdr.curLevel;
+    const unsigned ok = gDdr.votesOk, fail = gDdr.votesFail;
+    IOLockUnlock(lock);
     const int cpuTemp = readCpuTsensDeciC();
     const auto &tpol = TbPower::thermalPolicy(tb710fu_power_mode());
     const uint32_t taperPm = computeCpuThermalTaperPm(cpuTemp, tpol.cpuWarmTemp, tpol.cpuHotTemp);
@@ -1678,8 +1820,7 @@ extern "C" void tb710fu_cpufreq_report(void) {
            gDomain[1].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[1], __ATOMIC_RELAXED) / 10u,
            gDomain[2].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[2], __ATOMIC_RELAXED) / 10u,
            gDomain[3].votedKHz / 1000u, __atomic_load_n(&gCurBusyPm[3], __ATOMIC_RELAXED) / 10u,
-           gL3.votedKHz / 1000u,
-           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail,
+           l3MHz, ready, level, ok, fail,
            gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],
            gCpuDomain[3], gCpuDomain[4], gCpuDomain[5],
            __atomic_load_n(&gPeerRise[1], __ATOMIC_RELAXED),

@@ -23,6 +23,7 @@ static int read_image(void *ctx, uint64_t offset, void *dest, size_t size)
 int tb710fu_iris_read_vfs_firmware(struct Tb710fuIrisVfsFirmware *fw)
 {
     static const uint8_t expected[] = TB710FU_IRIS_SHA256;
+    static const uint8_t expected_stock[] = TB710FU_IRIS_SHA256_STOCK_ARCHIVE;
     vnode_t root = vfs_rootvnode();
     if (!root) return EAGAIN;
     vnode_put(root);
@@ -53,7 +54,8 @@ int tb710fu_iris_read_vfs_firmware(struct Tb710fuIrisVfsFirmware *fw)
     SHA256_Init(&hash);
     SHA256_Update(&hash, fw->file, TB710FU_IRIS_FILE_BYTES);
     SHA256_Final(digest, &hash);
-    if (memcmp(expected, digest, sizeof(digest))) return EFTYPE;
+    if (memcmp(expected, digest, sizeof(digest)) &&
+        memcmp(expected_stock, digest, sizeof(digest))) return EFTYPE;
     if (qcom_mdt_parse(&fw->image, TB710FU_IRIS_FILE_BYTES, read_image, fw->file) || !fw->image.relocatable ||
         qcom_mdt_span(&fw->image) > TB710FU_IRIS_REGION_BYTES) return EINVAL;
     for (unsigned i = 0; i < fw->image.count; ++i) {

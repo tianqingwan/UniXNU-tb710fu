@@ -73,6 +73,124 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def protect_boot_wait(text):
+    """Keep the upstream LPM owner. Unwind it before switching to a timed WFI."""
+    def replace(old, new):
+        nonlocal text
+        if text.count(old) != 1:
+            raise SystemExit('ArmCpu standby anchor changed: ' + old.splitlines()[0])
+        text = text.replace(old, new, 1)
+
+    replace('#include "ArmCpuSleep.h"', '''#include "ArmCpuSleep.h"
+#include "Tb710fuBootWait.h"
+extern "C" int tb710fu_lpm_entry_ok(void);
+extern "C" int tb710fu_lpm_fallback(void);''')
+    replace('  bool tickSuspended;\n};', '''  bool tickSuspended;
+  TbSleep::WaitMark mark; // persistent copy, never a pointer to the pre-reset stack
+};''')
+    replace('static volatile uint32_t gSleepDeepPending = 0;', '''static volatile uint32_t gSleepDeepPending = 0;
+static TbSleep::WaitMark gTbWaitMark = {};
+static uint32_t gTbCpuOffBase;
+extern "C" void tb710fu_boot_wait_read(TbSleep::BootWait *out)
+{
+  // Called only on accepted Prepare and Resume edges under the CPU vote lock.
+  gTbCpuOffBase = armcpu_sleep_stats.cpu_off_failures;
+  *out = {gTbWaitMark, gTbWaitMark.trialState,
+          armcpu_sleep_deep[ArmcpuDeepAttempts], armcpu_sleep_deep[ArmcpuDeepPowerdowns],
+          armcpu_sleep_deep[ArmcpuDeepInline], armcpu_sleep_deep[ArmcpuDeepErrors],
+          static_cast<int32_t>(armcpu_sleep_deep[ArmcpuDeepLastRc]),
+          armcpu_sleep_stats.asleep_ticks, static_cast<uint32_t>(gCounterHz),
+          gTbWaitMark.trialRequest, gTbWaitMark.trialSeconds, gSleepDeep != nullptr, gSleepResetEntry != 0,
+          __atomic_load_n (&gSleepTickSuspend, __ATOMIC_ACQUIRE) != nullptr,
+          __atomic_load_n (&gSleepTickResume, __ATOMIC_ACQUIRE) != nullptr};
+}''')
+    replace('  st.phase = 2;\n  if (gDist == 0) {', '''  st.phase = 2;
+  using TbSleep::Block;
+  if (gDist == 0) {
+    gTbWaitMark = {Block::NoGic, 0, 0};''')
+    replace('  const uint64_t wakeAt = armcpu_sleep_deadline (start, gSleepWakeAfterS, gCounterHz);',
+            '''  const uint32_t requested = __atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE);
+  const uint32_t wakeSeconds = __atomic_load_n (&gSleepWakeAfterS, __ATOMIC_ACQUIRE);
+  uint64_t wakeAt = armcpu_sleep_deadline (start, wakeSeconds, gCounterHz);''')
+    replace('  if (gSleepPsciState != 0) {', '''  TbSleep::WaitMark tbWait = {Block::Disabled, 0, tickTicks ? 1u : 0u,
+                              armcpu_sleep_armed (keep) ? 1u : 0u, start, requested, 0, wakeSeconds};
+  if (requested && gSleepDeep && deepArmed) {''')
+    replace('    deepState = armcpu_sleep_deep_state (gSleepPsciState,',
+            '    deepState = armcpu_sleep_deep_state (requested,')
+    replace('  if (board != nullptr && board->prepare != nullptr) { board->prepare (); }',
+            '''  const bool tbSynced = waitClear (gDist, 0, 1U << 31);
+  if (board != nullptr && board->prepare != nullptr) { board->prepare (); }
+  const auto tbLive = [&] () {
+    if (forcedSpi != 513u || forcedSpi / 32u >= words ||
+        !(keep[forcedSpi / 32u] & (1u << (forcedSpi % 32u)))) return false;
+    return (armcpu_gic_spi_status (forcedSpi) & 2u) &&
+           (read64 (gDist, 0x6000 + 8 * forcedSpi) & 0xff80ffffffULL) == gBootAffinity;
+  };
+  // A failed transition must not leave a nearly uninterruptible WFI,
+  // or a sleeping root disk, behind. Retain an earlier timed wake.
+  const auto tbFallback = [&] (Block why) {
+    deepState = 0;
+    tbWait.block = why;
+    if (tb710fu_lpm_fallback () != 0) { tbWait.block = Block::Rollback; return false; }
+    if (!board || !board->should_wake || gCounterHz < 10u || tickSuspended) return false;
+    const uint64_t now = counter ();
+    tickTicks = gCounterHz / 10u;
+    tickAt = now + tickTicks;
+    wakeAt = armcpu_sleep_next (wakeAt, armcpu_sleep_deadline (now, 2u, gCounterHz));
+    tbWait.periodic = 1;
+    sleepArmTimer (armcpu_sleep_next (wakeAt, tickAt));
+    return true;
+  };
+  uint64_t tbPrevious = counter ();
+  unsigned tbFast = 0, tbReturns = 0;
+  bool tbAbort = false;
+  if (requested) {
+    const Block veto = !gSleepDeep ? Block::NoContext : !gSleepResetEntry ? Block::NoReset :
+      !tbSynced || !tbLive () ? Block::LostWake :
+      st.cpu_off_failures != gTbCpuOffBase ? Block::CpuOff :
+      !deepState || !board || !board->prepare || !board->restore || !board->should_wake ||
+      gCounterHz < 10u || tb710fu_lpm_entry_ok () != 1 ? Block::LpmVeto : Block::None;
+    tbWait.block = veto;
+    if (veto != Block::None) tbAbort = !tbFallback (veto);
+  }''')
+    replace('  for (;;) {\n    if (deepState != 0) {', '''  for (;;) {
+    if (tbAbort) { reason = ArmcpuWakeStorm; break; }
+    if (deepState && (st.cpu_off_failures != gTbCpuOffBase || !tbLive ())) {
+      if (!tbFallback (st.cpu_off_failures != gTbCpuOffBase ? Block::CpuOff : Block::LostWake)) {
+        reason = ArmcpuWakeStorm;
+        break;
+      }
+    }
+    if (deepState != 0) {''')
+    replace('      gSleepDeep->tickSuspended = tickSuspended;', '''      gSleepDeep->tickSuspended = tickSuspended;
+      tbWait.trialState = deepState;
+      gSleepDeep->mark = tbWait;''')
+    replace('      if (rc < 0) { armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1; }',
+            '      if (rc != 0) { armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1; }')
+    replace('      deepState = armcpu_sleep_deep_after_inline (deepState, rc);', '''      deepState = armcpu_sleep_deep_after_inline (deepState, rc);
+      const uint64_t now = counter ();
+      tbFast = now >= tbPrevious && now - tbPrevious >= gCounterHz / 1000u ? 0u : tbFast + 1u;
+      ++tbReturns;
+      if (rc || now < tbPrevious || tbFast >= 32u || tbReturns >= 4096u) {
+        if (!tbFallback (rc ? Block::PsciError : Block::Churn)) { reason = ArmcpuWakeStorm; break; }
+      }
+      tbPrevious = now;''')
+    wfi = '      __asm__ volatile ("dsb sy\\n\\twfi\\n\\tisb" ::: "memory");\n'
+    replace(wfi, wfi + '      ++tbWait.wfi;\n')
+    replace('    if (intid >= 32 && (keep[intid / 32] & bit) != 0) {',
+            '    if (intid >= 32 && intid / 32 < words && (keep[intid / 32] & bit) != 0) {')
+    replace('      st.masked = st.masked + 1;', '''      st.masked = st.masked + 1;
+      if (deepState && intid == forcedSpi && !tbFallback (Block::LostWake)) {
+        reason = ArmcpuWakeStorm;
+        break;
+      }''')
+    replace('  st.last_intid = intid;\n  st.last_reason = reason;',
+            '  gTbWaitMark = tbWait;\n  st.last_intid = intid;\n  st.last_reason = reason;')
+    replace('  st.last_reason = ArmcpuWakePowerdown;',
+            '  gTbWaitMark = gSleepDeep->mark;\n  st.last_reason = ArmcpuWakePowerdown;')
+    return text
+
+
 def transform_armcpu(text):
     patches = (
         # Static kernel linking does not resolve weak_import symbols. XNU (0028)
@@ -255,7 +373,7 @@ def transform_armcpu(text):
          '}'),
         # Allow optional forced wake SPI and disable periodic virtual timer polling when
         # deep PSCI sleep (gSleepPsciState != 0) is armed with a wake SPI or wake-after timer.
-        # In shallow WFI fallback, poll PON/Hall at 5 Hz (200 ms) instead of 10 Hz.
+        # Preserve PL375's 100 ms PON/Hall poll in WFI only.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -270,8 +388,9 @@ def transform_armcpu(text):
          '  }\n'
          '  const bool deepArmed = (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE) != 0u) &&\n'
          '                         (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER);\n'
-         '  const uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 5u) : 0;\n'
+         '  uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 10u) : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
+         '    gTbWaitMark = {Block::Unarmed, 0, 0};\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
          '    st.phase = 5;\n'
@@ -366,7 +485,7 @@ def transform_armcpu(text):
         if text.count(before) != 1:
             raise SystemExit('ArmCpu.cpp patch anchor changed: ' + before.splitlines()[0])
         text = text.replace(before, after, 1)
-    return text
+    return protect_boot_wait(text)
 
 
 def main():
@@ -402,6 +521,10 @@ def main():
     # not refreshed by CI (only scripts/ is), so the header cannot be read from
     # there; emit it from this script instead.
     (out / 'ArmGicLpi.h').write_text(ARM_GIC_LPI_HEADER)
+
+    device = Path(os.environ['UNIXNU_DEVICE']).resolve()
+    header = 'Tb710fuBootWait.h'
+    (out / header).write_bytes((device / 'package' / header).read_bytes())
 
     obj = out / 'ArmCpu.o'
     archive = out / 'libArmCpu.a'

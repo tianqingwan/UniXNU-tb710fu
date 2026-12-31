@@ -35,6 +35,8 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include "ArmCpuSleep.h"
+#include "../Tb710fuSleepVotes.h"
+#include "../Tb710fuWakeRoutes.h"
 #include "Tb710fuStandby.h"
 #include "Tb710fuTouchPacing.h"
 #include "../Tb710fuPowerPolicy.h"
@@ -46,6 +48,10 @@
 #include "Tb710fuTouchRouting.h"
 #include "Tb710fuTorch.h"
 
+extern "C" uint32_t armcpu_gic_spi_status(uint32_t);
+extern "C" void tb710fu_lpm_complete(void);
+extern "C" void tb710fu_cpu_sleep_cancel(void);
+extern "C" void tb710fu_cpu_sleep_key(void);
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
 extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats;
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
@@ -70,6 +76,14 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_after_wake(void) __attribute__((weak_import));
 extern "C" volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern "C" unsigned int tb710fu_wake_ready;
+extern "C" void tb710fu_read_sleep_stats(TbSleep::Stats *out)
+{
+    const auto &st=armcpu_sleep_stats;
+    uint64_t hz=0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    *out={st.entries,st.ticks,st.spurious,st.masked,st.cpu_off_failures,st.unarmed,
+          st.last_reason,st.last_intid,hz ? (st.asleep_ticks*1000ull)/hz : 0ull};
+}
 #include <IOKit/IOLocks.h>
 extern "C" IOLock *tb710fu_rpmh_tcs2_lock(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, uint32_t value) __attribute__((weak_import));
@@ -4085,6 +4099,7 @@ bool gStandbyCoverClosed;
 uint32_t gStandbyCoverOpenCnt;
 uint32_t gStandbyRequests, gStandbyWill, gStandbyCancelled, gStandbyRestored, gStandbyPowered;
 uint32_t gKeepChanges;
+#include "Tb710fuUpstreamWake.h"
 
 void prepareStandby()
 {
@@ -4095,32 +4110,35 @@ void prepareStandby()
     gStandbyCoverClosed = (gCoverPin.va != 0u) &&
                           ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) == 0u);
     if (tb710fu_lpm_enter_masked) tb710fu_lpm_enter_masked();
+    BoardTrace::begin();
 }
 
 int checkStandbyPower(uint32_t intid)
 {
+    BoardTrace::candidate(intid);
     if (intid == 513u) { // PMIC0 SPMI arbiter PDC wake SPI (PON power key + RTC alarm)
         if (tb710fu_lpm_pmic_should_wake) {
             const int why = tb710fu_lpm_pmic_should_wake();
             if (why == 1) {
                 __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
-                return 1;
+                return BoardTrace::confirm(intid,BoardTrace::Key);
             }
-            if (why == 2) return 1; // RTC alarm
+            if (why == 2) return BoardTrace::confirm(intid,BoardTrace::Alarm); // RTC alarm
         }
         uint8_t value = 0;
         const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
         if (rc == 0 && (value & TB710FU_PON_GEN3_KPDPWR) != 0u) {
             __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
-            return 1;
+            return BoardTrace::confirm(intid,BoardTrace::Key);
         }
+        if (BoardTrace::mode) ++BoardTrace::live.rejected;
         return 0;
     }
     if (intid == 240u) { // TLMM summary IRQ (Hall cover open)
         if (gStandbyCoverClosed && gCoverPin.va != 0u &&
             (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
             __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
-            return 1;
+            return BoardTrace::confirm(intid,BoardTrace::Cover);
         }
         return 0;
     }
@@ -4129,7 +4147,7 @@ int checkStandbyPower(uint32_t intid)
         if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
             if (++gStandbyCoverOpenCnt >= 2u) {
                 __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
-                return 1;
+                return BoardTrace::confirm(intid,BoardTrace::PollCover);
             }
         } else {
             gStandbyCoverOpenCnt = 0u;
@@ -4140,11 +4158,12 @@ int checkStandbyPower(uint32_t intid)
     // Wake on first valid hardware-debounced PON press (avoids missing short taps at 5 Hz).
     if (rc != 0 || (value & TB710FU_PON_GEN3_KPDPWR) == 0u) return 0;
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
-    return 1;
+    return BoardTrace::confirm(intid,BoardTrace::PollKey);
 }
 
 void restoreStandby()
 {
+    BoardTrace::finish();
     if (tb710fu_lpm_exit_masked) tb710fu_lpm_exit_masked();
     __atomic_add_fetch(&gStandbyRestored, 1u, __ATOMIC_RELAXED);
     // Consumed by the normal poller before it can submit another HID report.
@@ -4236,7 +4255,8 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_gop_sleep_resume) tb710fu_gop_sleep_resume();
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
-        if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        tb710fu_cpu_sleep_cancel();
+        tb710fu_lpm_complete();
     } else if (message == kIOMessageSystemWillPowerOn && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
@@ -4252,6 +4272,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+        tb710fu_lpm_complete();
         sleepDrainEnd();
         const auto &st = armcpu_sleep_stats;
         uint64_t hz = 0;
@@ -4317,6 +4338,7 @@ void registerStandby()
     }
     __atomic_store_n(&gStandbyFail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&tb710fu_wake_ready, 1u, __ATOMIC_RELEASE);
+    BoardTrace::install();
     if (tb710fu_lpm_init_boot) tb710fu_lpm_init_boot();
     TB710FU_LOG("standby ready: PON + Hall cover (platform-sleep=1)\n");
 }
@@ -4400,7 +4422,7 @@ void keys_loop(void)
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
             if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
-            if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
+            tb710fu_cpu_sleep_key();
             if (tb710fu_lpm_after_wake) tb710fu_lpm_after_wake();
             sleepDrainEnd();
             pwrSleepDeadlineNs = sysSleepDeadlineNs = pwrDownNs = holdUntilNs = 0;

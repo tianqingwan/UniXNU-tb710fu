@@ -1,0 +1,587 @@
+Subject: [PATCH] tb710fu: verify the LUN4 B-slot success marker through actual UFS commands
+
+0019 called a LUN0-only helper. The compiler reduced the first write to
+a constant failure. Keep the general write windows intact. Validate the
+TB710FU GPT and active B entry before issuing four fixed single-sector
+FUA commands. Check the backup before changing the primary. Verify both
+copies after the update and expose the outcome on the NativeUfs parent.
+Exercise the real SCSI descriptor path in both host page-size builds.
+
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2,6 +2,8 @@
+ // Native sheng SM8550 UFS bring-up. Default-off: no MMIO is touched unless
+ // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
+ #include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <kern/task.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/storage/IOBlockStorageDevice.h>
+ #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+@@ -1936,103 +1938,23 @@
+   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+ }
+
+-// Mark Android A/B LUN4 boot_b partition entry as boot_successful (0x7F: active, prio=3, tries=7, successful=1).
+-// Strictly validates both primary and backup GPT headers, CRCs, identical entry tables, and active boot_b state.
+-// Returns 0 on success (or already 0x7F), positive error code on validation/IO failure.
++#include "Tb710fuBootB.h"
++
++// The packed result is published on the same NativeUfs parent as the original
++// rc. The legacy C entry point and MarkBootSuccessful property are unchanged.
++static uint32_t gTbBootBAudit = 0;
+ extern "C" int native_ufs_mark_boot_b_successful (void)
+ {
+-  if (!gHost.ready) return 1;
+-  static volatile uint32_t gBootBMarkBusy = 0;
+-  if (__atomic_exchange_n (&gBootBMarkBusy, 1u, __ATOMIC_ACQ_REL)) return 2;
+-
+-  auto rd64 = [] (const uint8_t *p) -> uint64_t { uint64_t v = 0; memcpy (&v, p, 8); return v; };
+-  int rc = 0;
+-  uint8_t *hdr = static_cast<uint8_t *> (IOMalloc (4096));
+-  uint8_t *bhdr = static_cast<uint8_t *> (IOMalloc (4096));
+-  uint8_t *entries = static_cast<uint8_t *> (IOMalloc (4096 * 4));
+-  uint8_t *bEntries = static_cast<uint8_t *> (IOMalloc (4096 * 4));
+-  if (!hdr || !bhdr || !entries || !bEntries) { rc = 3; goto out; }
+-
+-  if (hostRead4k (4, 1, 1, hdr) != kIOReturnSuccess) { rc = 4; goto out; }
+-  if (memcmp (hdr, "EFI PART", 8) != 0) { rc = 5; goto out; }
+-  {
+-    const uint32_t headerBytes = le32 (hdr + 12);
+-    const uint64_t myLba = rd64 (hdr + 24);
+-    const uint64_t altLba = rd64 (hdr + 32);
+-    const uint64_t entriesLba = rd64 (hdr + 72);
+-    const uint32_t entryCount = le32 (hdr + 80);
+-    const uint32_t entrySize = le32 (hdr + 84);
+-    const uint32_t entriesBytes = entryCount * entrySize;
+-    const uint32_t blocks = (entriesBytes + 4095u) / 4096u;
+-    if (headerBytes != 92 || myLba != 1 || altLba <= 16 || entrySize != 128 ||
+-        entryCount == 0 || entryCount > 128 || blocks == 0 || blocks > 4) { rc = 6; goto out; }
+-    if (rootCrc32 (hdr, headerBytes, true) != le32 (hdr + 16)) { rc = 7; goto out; }
+-    if (hostRead4k (4, entriesLba, blocks, entries) != kIOReturnSuccess) { rc = 8; goto out; }
+-    if (rootCrc32 (entries, entriesBytes) != le32 (hdr + 88)) { rc = 9; goto out; }
+-
+-    if (hostRead4k (4, altLba, 1, bhdr) != kIOReturnSuccess) { rc = 10; goto out; }
+-    if (memcmp (bhdr, "EFI PART", 8) != 0) { rc = 11; goto out; }
+-    const uint32_t bHeaderBytes = le32 (bhdr + 12);
+-    const uint64_t bMyLba = rd64 (bhdr + 24);
+-    const uint64_t bAltLba = rd64 (bhdr + 32);
+-    const uint64_t bEntriesLba = rd64 (bhdr + 72);
+-    const uint32_t bEntryCount = le32 (bhdr + 80);
+-    const uint32_t bEntrySize = le32 (bhdr + 84);
+-    if (bHeaderBytes != 92 || bMyLba != altLba || bAltLba != 1 ||
+-        bEntryCount != entryCount || bEntrySize != 128) { rc = 12; goto out; }
+-    if (rootCrc32 (bhdr, bHeaderBytes, true) != le32 (bhdr + 16)) { rc = 13; goto out; }
+-    if (hostRead4k (4, bEntriesLba, blocks, bEntries) != kIOReturnSuccess) { rc = 14; goto out; }
+-    if (rootCrc32 (bEntries, entriesBytes) != le32 (bhdr + 88)) { rc = 15; goto out; }
+-    if (memcmp (entries, bEntries, entriesBytes) != 0) { rc = 16; goto out; }
+-
+-    int foundIdx = -1;
+-    static const char kBootB[6] = { 'b', 'o', 'o', 't', '_', 'b' };
+-    for (uint32_t i = 0; i < entryCount; ++i) {
+-      const uint8_t *e = entries + i * 128u;
+-      if (rd64 (e + 32) == 0) continue;
+-      bool match = true;
+-      for (unsigned k = 0; k < 6; ++k) {
+-        if (e[56 + 2 * k] != static_cast<uint8_t> (kBootB[k]) || e[57 + 2 * k] != 0) {
+-          match = false;
+-          break;
+-        }
+-      }
+-      if (match && e[56 + 12] == 0 && e[57 + 12] == 0) {
+-        if (foundIdx >= 0) { rc = 17; goto out; }
+-        foundIdx = static_cast<int> (i);
+-      }
+-    }
+-    if (foundIdx < 0) { rc = 18; goto out; }
+-
+-    const uint32_t flagOff = static_cast<uint32_t> (foundIdx) * 128u + 54u;
+-    const uint8_t oldFlag = entries[flagOff];
+-    if (oldFlag == 0x7Fu) {
+-      rc = 0;
+-      goto out;
+-    }
+-    if ((oldFlag & 0x07u) != 0x07u) { rc = 19; goto out; }
+-
+-    entries[flagOff] = 0x7Fu;
+-    const uint32_t newEcrc = rootCrc32 (entries, entriesBytes);
+-    memcpy (hdr + 88, &newEcrc, 4);
+-    memcpy (bhdr + 88, &newEcrc, 4);
+-    const uint32_t newHcrc = rootCrc32 (hdr, headerBytes, true);
+-    const uint32_t newBhcrc = rootCrc32 (bhdr, bHeaderBytes, true);
+-    memcpy (hdr + 16, &newHcrc, 4);
+-    memcpy (bhdr + 16, &newBhcrc, 4);
+-
+-    if (hostWrite4k (4, entriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 20; goto out; }
+-    if (hostWrite4k (4, 1, 1, hdr, true) != kIOReturnSuccess) { rc = 21; goto out; }
+-    if (hostWrite4k (4, bEntriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 22; goto out; }
+-    if (hostWrite4k (4, altLba, 1, bhdr, true) != kIOReturnSuccess) { rc = 23; goto out; }
+-    IOLog ("NativeUfs: LUN4 boot_b marked successful (0x%02x -> 0x7f, ecrc=%08x)\n", oldFlag, newEcrc);
+-  }
+-out:
+-  if (bEntries) IOFree (bEntries, 4096 * 4);
+-  if (entries) IOFree (entries, 4096 * 4);
+-  if (bhdr) IOFree (bhdr, 4096);
+-  if (hdr) IOFree (hdr, 4096);
+-  __atomic_store_n (&gBootBMarkBusy, 0u, __ATOMIC_RELEASE);
++  static uint32_t busy = 0;
++  if (__atomic_exchange_n (&busy, 1u, __ATOMIC_ACQ_REL)) return 2;
++  TbBootB::Audit audit = {};
++  auto *pages = static_cast<TbBootB::Pages *> (IOMalloc (sizeof (TbBootB::Pages)));
++  const int rc = pages ? TbBootB::mark (*pages, audit) : 3;
++  if (pages) IOFree (pages, sizeof (TbBootB::Pages));
++  const uint32_t detail = uint32_t (audit.before) | (uint32_t (audit.submitted) << 8) |
++                          (uint32_t (audit.verified) << 16) | (uint32_t (audit.after) << 24);
++  __atomic_store_n (&gTbBootBAudit, detail, __ATOMIC_RELEASE);
++  __atomic_store_n (&busy, 0u, __ATOMIC_RELEASE);
+   return rc;
+ }
+
+@@ -3239,9 +3161,17 @@
+ {
+   OSDictionary *dict = OSDynamicCast (OSDictionary, properties);
+   if (dict && dict->getObject ("MarkBootSuccessful") == kOSBooleanTrue) {
++    if (IOUserClient::clientHasPrivilege (current_task (), kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
++      return kIOReturnNotPrivileged;
+     const int rc = native_ufs_mark_boot_b_successful ();
++    if (rc == 2) return kIOReturnBusy;
++    const uint32_t detail = __atomic_load_n (&gTbBootBAudit, __ATOMIC_ACQUIRE);
++    setProperty ("Tb710fuBootBBefore", uint64_t (detail & 0xff), 32);
++    setProperty ("Tb710fuBootBSubmitted", uint64_t ((detail >> 8) & 0xff), 32);
++    setProperty ("Tb710fuBootBVerified", uint64_t ((detail >> 16) & 0xff), 32);
++    setProperty ("Tb710fuBootBAfter", uint64_t (detail >> 24), 32);
+     setProperty ("Tb710fuBootBMarkResult", static_cast<uint64_t> (rc), 32);
+-    if (rc == 0) setProperty ("Tb710fuBootBSuccessful", kOSBooleanTrue);
++    setProperty ("Tb710fuBootBSuccessful", rc == 0 ? kOSBooleanTrue : kOSBooleanFalse);
+     return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+   }
+   return IOService::setProperties (properties);
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -72,8 +72,8 @@
+ }
+
+ // Issue the UPIU already placed in the slot's command descriptor through its request list entry. `direction` is
+-// the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
+-// confines it to the persistent store window. Returns the overall command status
++// the UTRD data direction (0 none, 1 from host, 2 to host). Store writes use hostWrite4k with its existing LUN0 windows.
++// The TB710FU slot marker has its own fixed GPT targets. Returns the overall command status
+ // (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation. Commands of different slots run concurrently:
+ // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
+ // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
+@@ -274,7 +274,7 @@
+ }
+
+ // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
+-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
++// -> host into the DMA data area. Data-out commands must supply the contents of the slot buffer or PRDs.
+ // The task tag is the slot's request list entry, unique among the commands in flight. hostScsiIssue builds and rings the command,
+ // hostScsiAwait waits for it and checks its response; hostScsiDir runs both.
+ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
+@@ -665,7 +665,7 @@
+ }
+
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+-// The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
++// Persistent store writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+ // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+ // root image; every write is checked against them again here, so nothing outside them can be written even if a caller is wrong.
+ static bool gStoreOpen = false, gLogOpen = false;
+diff --git a/RootLayout.h b/RootLayout.h
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -31,35 +31,7 @@
+
+ static uint8_t gScratch[kDataMax];
+
+-static uint32_t le32 (const uint8_t *at)
+-{
+-  return uint32_t (at[0]) | (uint32_t (at[1]) << 8) | (uint32_t (at[2]) << 16) | (uint32_t (at[3]) << 24);
+-}
+-
+-static uint64_t le64 (const uint8_t *at)
+-{
+-  return uint64_t (le32 (at)) | (uint64_t (le32 (at + 4)) << 32);
+-}
+-
+-// GPT uses the reflected IEEE CRC32 polynomial. The header CRC field is zero
+-// during its own checksum; array CRC covers exactly count * entrySize bytes.
+-static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = false)
+-{
+-  uint32_t crc = 0xffffffffU;
+-  for (size_t i = 0; i < bytes; ++i) {
+-    crc ^= header && i >= 16 && i < 20 ? 0 : data[i];
+-    for (unsigned bit = 0; bit < 8; ++bit)
+-      crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
+-  }
+-  return ~crc;
+-}
+-
+-static bool rootEntryUsed (const uint8_t *entry)
+-{
+-  uint8_t used = 0;
+-  for (unsigned i = 0; i < 16; ++i) used |= entry[i];
+-  return used != 0;
+-}
++#include "RootGptFields.h"
+
+ // Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+diff --git a/RootGptFields.h b/RootGptFields.h
+new file mode 100644
+--- /dev/null
++++ b/RootGptFields.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Shared unchanged primitives for RootLayout and the board-specific marker.
++static uint32_t le32 (const uint8_t *at)
++{
++  return uint32_t (at[0]) | (uint32_t (at[1]) << 8) | (uint32_t (at[2]) << 16) | (uint32_t (at[3]) << 24);
++}
++
++static uint64_t le64 (const uint8_t *at)
++{
++  return uint64_t (le32 (at)) | (uint64_t (le32 (at + 4)) << 32);
++}
++
++// GPT uses the reflected IEEE CRC32 polynomial. The header CRC field is zero
++// during its own checksum; array CRC covers exactly count * entrySize bytes.
++static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = false)
++{
++  uint32_t crc = 0xffffffffU;
++  for (size_t i = 0; i < bytes; ++i) {
++    crc ^= header && i >= 16 && i < 20 ? 0 : data[i];
++    for (unsigned bit = 0; bit < 8; ++bit)
++      crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
++  }
++  return ~crc;
++}
++
++static bool rootEntryUsed (const uint8_t *entry)
++{
++  uint8_t used = 0;
++  for (unsigned i = 0; i < 16; ++i) used |= entry[i];
++  return used != 0;
++}
+diff --git a/Tb710fuBootB.h b/Tb710fuBootB.h
+new file mode 100644
+--- /dev/null
++++ b/Tb710fuBootB.h
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++// Included after RootCommands and the shared GPT helpers. No user-supplied
++// block number, command, partition name or data enters the write path.
++namespace TbBootB {
++constexpr uint32_t Sector = 4096, Rows = 96, Width = 128, Array = Rows * Width;
++constexpr uint32_t Last = 1048575, Primary = 2, Backup = Last - 4;
++constexpr uint32_t BootA = 10, BootB = 40, Attribute = BootB * Width + 54;
++static_assert(Array == 3 * Sector && Attribute / Sector == 1, "TB710FU LUN4 layout");
++struct Audit {
++  uint8_t before, submitted, verified, after;
++};
++struct Pages {
++  uint8_t primary[Sector], secondary[Sector], entries[Array], mirror[Array], check[Sector];
++};
++
++static bool headerMatches (const uint8_t *p, bool backup)
++{
++  return le32 (p + 8) == 0x00010000 && le32 (p + 12) == 92 && !le32 (p + 20) &&
++         le64 (p + 24) == (backup ? Last : 1) && le64 (p + 32) == (backup ? 1 : Last) &&
++         le64 (p + 40) == 6 && le64 (p + 48) == Last - 5 && rootEntryUsed (p + 56) &&
++         le64 (p + 72) == (backup ? Backup : Primary) && le32 (p + 80) == Rows && le32 (p + 84) == Width;
++}
++
++static bool nameMatches (const uint8_t *entry, char slot)
++{
++  const char label[7] = { 'b','o','o','t','_',slot,0 };
++  for (unsigned j = 0; j != sizeof (label); ++j) {
++    if (entry[56 + 2 * j] != static_cast<uint8_t> (label[j]) || entry[57 + 2 * j]) return false;
++  }
++  return true;
++}
++
++static bool bootPartition (const uint8_t *entry, uint64_t first)
++{
++  return rootEntryUsed (entry) && rootEntryUsed (entry + 16) &&
++         le64 (entry + 32) == first && le64 (entry + 40) == first + 24576 - 1;
++}
++
++// Write exactly one sector of this board's GPT, then compare every byte.
++// The source and destination both follow from the same two choices.
++// No general LUN4 write API, retries, write-window changes or LUN0 fallback.
++static __attribute__((noinline)) bool commitSector (Pages &p, bool backup, bool header, Audit &a)
++{
++  if (!gHost.ready || gHost.poisoned || gHostPanic) return false;
++  const uint32_t lba = header ? (backup ? Last : 1) : (backup ? Backup + 1 : Primary + 1);
++  const uint8_t *src = header ? (backup ? p.secondary : p.primary) : p.entries + Sector;
++  uint8_t cdb[10] = { 0x2a, 0x08, 0, 0, 0, 0, 0, 0, 1, 0 }; // WRITE(10), FUA, one 4 KiB sector
++  putBe32 (cdb + 2, lba);
++  bool pooled;
++  const UfsSlot slot = hostSlotTake (&pooled);
++  memcpy (slot.data, src, Sector);
++  uint32_t scsi = 0xffff;
++  ++a.submitted;
++  const IOReturn status = hostScsiDir (slot, 4, cdb, sizeof (cdb), 1, Sector, 15000000, &scsi);
++  hostSlotGive (slot, pooled);
++  if (status != kIOReturnSuccess || scsi != 0) return false;
++  if (hostRead4k (4, lba, 1, p.check) != kIOReturnSuccess || memcmp (src, p.check, Sector)) return false;
++  ++a.verified;
++  return true;
++}
++
++static bool unchanged (Pages &p, bool backup, bool original = false)
++{
++  const uint8_t *h = backup ? p.secondary : p.primary;
++  const uint8_t *table = original ? p.mirror : p.entries;
++  if (hostRead4k (4, backup ? Last : 1, 1, p.check) != kIOReturnSuccess ||
++      memcmp (p.check, h, Sector)) return false;
++  for (unsigned i = 0; i < Array / Sector; ++i) {
++    if (hostRead4k (4, (backup ? Backup : Primary) + i, 1, p.check) != kIOReturnSuccess ||
++        memcmp (p.check, table + i * Sector, Sector)) return false;
++  }
++  return true;
++}
++
++static int mark (Pages &p, Audit &a)
++{
++  if (!gHost.ready || gHost.poisoned || gHostPanic) return 1;
++  if (hostRead4k (4, 1, 1, p.primary) != kIOReturnSuccess) return 4;
++  if (memcmp (p.primary, "EFI PART", 8)) return 5;
++  if (!headerMatches (p.primary, false)) return 6;
++  if (rootCrc32 (p.primary, 92, true) != le32 (p.primary + 16)) return 7;
++  if (hostRead4k (4, Primary, Array / Sector, p.entries) != kIOReturnSuccess) return 8;
++  if (rootCrc32 (p.entries, Array) != le32 (p.primary + 88)) return 9;
++  if (hostRead4k (4, Last, 1, p.secondary) != kIOReturnSuccess) return 10;
++  if (memcmp (p.secondary, "EFI PART", 8)) return 11;
++  if (!headerMatches (p.secondary, true) || memcmp (p.primary + 56, p.secondary + 56, 16)) return 12;
++  if (rootCrc32 (p.secondary, 92, true) != le32 (p.secondary + 16)) return 13;
++  if (hostRead4k (4, Backup, Array / Sector, p.mirror) != kIOReturnSuccess) return 14;
++  if (rootCrc32 (p.mirror, Array) != le32 (p.secondary + 88)) return 15;
++  if (memcmp (p.entries, p.mirror, Array)) return 16;
++  const uint8_t *bootA = p.entries + BootA * Width, *bootB = p.entries + BootB * Width;
++  for (unsigned i = 0; i < Rows; ++i) {
++    const uint8_t *e = p.entries + i * Width;
++    if ((i != BootA && nameMatches (e, 'a')) || (i != BootB && nameMatches (e, 'b'))) return 17;
++  }
++  if (!nameMatches (bootA, 'a') || !nameMatches (bootB, 'b') ||
++      !bootPartition (bootA, 112006) || !bootPartition (bootB, 454454) ||
++      !memcmp (bootA + 16, bootB + 16, 16)) return 18;
++  a.before = p.entries[Attribute];
++  // B must be active, priority 3, bootable. Never make an inactive slot active.
++  if ((a.before & 0x87u) != 7 || (bootA[54] & 4u)) return 19;
++  if (a.before == 0x7f) { a.after = a.before; return 0; }
++  if (!unchanged (p, false) || !unchanged (p, true)) return 24;
++  p.entries[Attribute] = 0x7f;
++  const uint32_t crc = rootCrc32 (p.entries, Array);
++  auto setCrc = [crc] (uint8_t *h) {
++    memcpy (h + 88, &crc, 4);
++    const uint32_t header = rootCrc32 (h, 92, true);
++    memcpy (h + 16, &header, 4);
++  };
++  setCrc (p.secondary);
++  // Keep a fully validated primary until the entire backup is readable.
++  if (!commitSector (p, true, false, a)) return 22;
++  if (!commitSector (p, true, true, a)) return 23;
++  if (!unchanged (p, true) || !unchanged (p, false, true)) return 25;
++  setCrc (p.primary);
++  if (!commitSector (p, false, false, a)) return 20;
++  if (!commitSector (p, false, true, a)) return 21;
++  if (!unchanged (p, false) || !unchanged (p, true)) return 26;
++  a.after = p.entries[Attribute];
++  return 0;
++}
++} // namespace TbBootB
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -270,6 +270,8 @@
+   puts("PASS: zero-copy PRDT limits, DMA revalidation, read/write splitting, FUA and slot balance");
+ }
+
++#include "Tb710fuBootBTests.h"
++
+ int main()
+ {
+   reset(); assert(ufs_test_nop()==0);
+@@ -351,6 +353,7 @@
+   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
+   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
+   testPrdt();
++  testBootB();
+   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
+   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
+ }
+diff --git a/tests/Tb710fuBootBTests.h b/tests/Tb710fuBootBTests.h
+new file mode 100644
+--- /dev/null
++++ b/tests/Tb710fuBootBTests.h
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Use the real RootCommands transport. Only the controller and media are simulated.
++#include "../RootGptFields.h"
++#include "../Tb710fuBootB.h"
++
++namespace BootBFixture {
++using namespace TbBootB;
++using Image = std::array<uint8_t, 10 * Sector>;
++static Image disk;
++static unsigned nout, failure, disturb, nread;
++static uint32_t lbas[4];
++
++static uint8_t *block (uint32_t lba, unsigned count = 1)
++{
++  assert(count && count <= 3);
++  assert((lba >= 1 && lba + count <= 5) || (lba >= Backup && lba + count <= Last + 1));
++  return disk.data() + Sector * (lba < 5 ? lba : 5 + lba - Backup);
++}
++
++static uint64_t controller (unsigned op, uint64_t address, uint64_t value, void *bytes)
++{
++  const auto result = io(op,address,value,bytes);
++  if (op != 1 || address != 0x58) return result;
++  auto *cmd=device.data()+ufsSlotUcdOffset(lastSlot);
++  auto *data=device.data()+ufsSlotDataOffset(lastSlot);
++  const uint32_t lba=loadBe32(cmd+18), count=(unsigned(cmd[23])<<8)|cmd[24];
++  assert(cmd[0]==1 && cmd[2]==4 && loadBe32(cmd+12)==count*Sector);
++  auto *target=block(lba,count);
++  if (cmd[16]==0x28) {
++    assert(cmd[1]==0x40);
++    ++nread;
++    if (disturb==5 && nread==5) block(1)[97]^=1;
++    if (disturb==6 && nout==2) { block(1)[97]^=1; disturb=0; }
++    memcpy(data,target,Sector*count);
++  } else {
++    assert(cmd[16]==0x2a && cmd[1]==0x20 && cmd[17]==8 && count==1 && nout<4);
++    const uint32_t allowed[]={1048572,1048575,3,1};
++    assert(lba==allowed[nout]);
++    lbas[nout++]=lba;
++    assert(written.size()==Sector && !memcmp(written.data(),data,Sector));
++    if (failure==nout) {
++      cmd[kRspOffset+7]=0x08; // BUSY. Must stop without a second write.
++    } else {
++      memcpy(target,data,Sector);
++      if (disturb==nout) target[256]^=1;
++    }
++  }
++  return result;
++}
++
++static void fixCrc (bool back)
++{
++  auto *h=block(back ? Last : 1);
++  uint32_t c=rootCrc32(block(back ? Backup : Primary,3),Array);
++  memcpy(h+88,&c,4);
++  c=rootCrc32(h,92,true);
++  memcpy(h+16,&c,4);
++}
++static void syncTables ()
++{
++  memcpy(block(Backup,3),block(Primary,3),Array);
++  fixCrc(false); fixCrc(true);
++}
++static void init (uint8_t flags=0x37)
++{
++  reset(); callback=controller;
++  nout=failure=disturb=nread=0;
++  disk.fill(0);
++  auto set32=[](uint8_t *p, uint32_t val){memcpy(p,&val,4);};
++  for (bool back : {false,true}) {
++    auto *h=block(back ? Last : 1);
++    memcpy(h,"EFI PART",8); set32(h+8,65536); set32(h+12,92);
++    set32(h+24,back ? Last : 1); set32(h+32,back ? 1 : Last);
++    set32(h+40,6); set32(h+48,Last-5); h[56]=9;
++    set32(h+72,back ? Backup : Primary); set32(h+80,96); set32(h+84,128);
++    h[1234]=back ? 0x34 : 0x56; // preserve unused header bytes
++  }
++  for (bool isB : {false,true}) {
++    auto *e=block(Primary,3)+128*(isB ? 40 : 10);
++    e[0]=1; e[16]=isB ? 77 : 99;
++    const uint32_t first=isB ? 454454 : 112006;
++    set32(e+32,first); set32(e+40,first+24575);
++    e[54]=isB ? flags : 0x72;
++    const char *s=isB ? "boot_b" : "boot_a";
++    for (int j=0;s[j];++j) e[56+2*j]=uint8_t(s[j]);
++  }
++  block(3)[1337]=0x9b; // another partition in the same sector
++  syncTables();
++}
++
++static int run (Audit &audit)
++{
++  const uint32_t slots=ufs_test_free_slots();
++  audit={};
++  Pages pages{};
++  const int rc=mark(pages,audit);
++  assert(ufs_test_free_slots()==slots && audit.submitted==nout);
++  return rc;
++}
++
++static void test ()
++{
++  Audit a{};
++  // The previous implementation rejected every marker at this call site.
++  init();
++  assert(hostWrite4k(4,2,3,block(2,3),true)==kIOReturnBadArgument && nout==0 && writes==0);
++  assert(hostWrite4k(0,3,1,block(3),true)==kIOReturnBadArgument && writes==0);
++  for (unsigned flags=0; flags<256; ++flags) {
++    init(uint8_t(flags));
++    const Image old=disk;
++    const int rc=run(a);
++    if ((flags & 0x87)!=7) {
++      assert(rc==19 && nout==0 && old==disk);
++      continue;
++    }
++    assert(rc==0 && a.before==flags && a.after==127 && a.verified==nout);
++    assert(nout==(flags==127 ? 0u : 4u));
++    const Image updated=disk;
++    disk=old; block(2,3)[5174]=127; syncTables();
++    assert(updated==disk);
++    nout=0;
++    assert(run(a)==0 && nout==0 && a.before==127 && a.after==127 && updated==disk);
++  }
++  for (unsigned error=1;error<=4;++error) {
++    const int code[]={0,22,23,20,21};
++    for (bool corrupt : {false,true}) {
++      init();
++      if (corrupt) disturb=error; else failure=error;
++      const Image old=disk;
++      assert(run(a)==code[error] && nout==error && a.verified==error-1 && !a.after);
++      if (error<=2) assert(!memcmp(disk.data(),old.data(),5*Sector));
++      else {
++        const Image withError=disk;
++        disk=old; block(2,3)[5174]=127; syncTables();
++        assert(!memcmp(disk.data()+5*Sector,withError.data()+5*Sector,5*Sector));
++      }
++    }
++  }
++  init(); disturb=5; assert(run(a)==24 && !nout);
++  init(); disturb=6; assert(run(a)==25 && nout==2);
++  for (int kind=0;kind<13;++kind) {
++    init();
++    auto *table=block(2,3), *e=table+40*128;
++    switch (kind) {
++      case 0: block(1)[72]=3; fixCrc(false); break;
++      case 1: block(Last)[72]^=1; fixCrc(true); break;
++      case 2: block(1)[16]^=1; break;
++      case 3: block(Backup)[123]^=1; break;
++      case 4: block(2)[123]^=1; fixCrc(false); break;
++      case 5: memcpy(table+41*128,e,128); syncTables(); break;
++      case 6: e[32]^=1; syncTables(); break;
++      case 7: table[10*128+54]|=4; syncTables(); break;
++      case 8: block(Last)[56]^=1; fixCrc(true); break;
++      case 9: e[58]=0; syncTables(); break;
++      case 10: block(Last)[16]^=1; break;
++      case 11: block(1)[80]=128; fixCrc(false); break;
++      case 12: block(1)[48]^=1; fixCrc(false); break;
++    }
++    const Image old=disk;
++    assert(run(a)!=0 && !nout && old==disk);
++  }
++  puts("PASS: boot_b via actual UPIU, LUN4 only, 256 flags, idempotence, GPT bounds, changed media, FUA errors and readback faults");
++}
++} // namespace BootBFixture
++static void testBootB () { BootBFixture::test(); }

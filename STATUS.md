@@ -55,6 +55,11 @@
 - **SoC Scheduling, Memory & Thermal (`R1`–`R3`, `pl319`–`pl321`, `pl325k`)**: 4-cluster Edge topology, CLPC-lite `sched_perfcontrol`, LLCC CPUSS SCID 1, BWMON-LLCC/DDR memlat, GPU ACD, smooth CPU thermal taper, GPU OPP cap at 903 MHz (`pl325k` hardware bin ceiling), and lock-window FUS wake deferral (`56ff922`).
 - **Clean-Room Governance (2026-12-25)**: Split XNU patches into L1 `patches/xnu/core/` (`13/15`) + L1.5 `patches/xnu/platform/` (`31`); `manifests/bootargs.toml` bidirectional validator passing.
 
+## PL377 · isolated e01cf32 upstream power integration
+- Hardware sleep first. Keep PL376 at 120bb74 as a separate control. PL377 uses native upstream E3/OSI, PMIC 513, UFS, audio and DDR coordination with explicit error unwind and the previous CPU, GPU policy table.
+- Keep the board firmware allowlist, boot B success marker, paired RPMh and boot CPU records. PL377 wake views use schema 2, with a single upstream IRQ owner. Verify actual recovery and residency independently.
+- Local candidate only. No target boot or power claim.
+
 ## Open Items
 
 - **UBWC 4.0 & Hybrid 16K/4K Sign-Off**: Validate `gUbwcMode=2` cold-boot stability, 0 GPU faults, and `vm_stat`/swap behavior on hardware.
