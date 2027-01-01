@@ -48,6 +48,7 @@ void tb710fu_cdc_log_tap_append(const char *, size_t) __attribute__((weak_import
 }
 
 #include "Tb710fuSleepWire.h"
+#include "Tb710fuSleepUfsWire.h"
 
 namespace {
 
@@ -195,9 +196,29 @@ struct UfsParkState {
     uint32_t ie, ahit, cfg;
     uint32_t cbcr[kUfsBranchCount];
     uint32_t mux[kUfsBranchCount];
+    uint32_t touchedCbcr, touchedMux;  // only registers actually issued writes
     bool parked;
     bool clksGated;
 } gUfsState = {};
+
+// Frozen by the LPM journal owner. No MMIO from readers. See docs/PL382_UFS.md.
+struct UfsEvidence {
+    uint32_t step, lane, reg, value, expected, mask, exits, state;
+};
+static_assert(sizeof(UfsEvidence)==32, "UFS first failure format");
+UfsEvidence gUfsEvidence{};
+enum UfsStep : unsigned {
+    UfsNone, UfsPrecheck, UfsQueue, UfsHcsBefore, UfsSave, UfsDisable,
+    UfsUcrdy, UfsStaleIs, UfsUccs, UfsResult, UfsDone, UfsUpmcrs,
+    UfsRefOff, UfsGateMux, UfsGateCbcr, UfsRestoreCbcr, UfsRestoreMux,
+    UfsBranchReady, UfsAhbReady, UfsRefOn, UfsAhit, UfsIe, UfsHcsAfter, UfsFatal
+};
+enum UfsFlag : uint32_t {
+    UfsSent=1u<<16, UfsEntered=1u<<17, UfsRefDropped=1u<<18, UfsGated=1u<<19,
+    UfsAhbOk=1u<<20, UfsRefBack=1u<<21, UfsExited=1u<<22, UfsControls=1u<<23,
+    UfsHcsOk=1u<<24, UfsUncertain=1u<<25, UfsRollback=1u<<26, UfsRetry=1u<<27,
+    UfsHwcg=1u<<28, UfsFsmOn=1u<<29, UfsFatalSeen=1u<<30
+};
 
 // PMK8550 PON (0x013 bit 7) + RTC (0x061) + ALARM (0x062 bit 1) hardware wake IRQ state
 struct PmicSrc {
@@ -892,163 +913,302 @@ bool ensureUfsMapped() {
     return gUfsHcVa != nullptr && gUfsGccVa != nullptr;
 }
 
-bool ufsWaitMask(uint32_t off, uint32_t mask, uint32_t want, uint32_t limitUs) {
-    const uint64_t t0 = qtimerTicks();
-    const uint64_t lim = (static_cast<uint64_t>(limitUs) * 96ull + 4ull) / 5ull;
-    auto matches = [&] {
-        const uint32_t value = rd32(gUfsHcVa, off);
-        return value != ~0u && (value & mask) == want;
-    };
-    while (!matches()) {
-        if ((qtimerTicks() - t0) > lim) return matches();
+// All UFS access is serialized by the masked boot CPU. Preserve the first
+// failed observation even if a bounded retry or unwind later succeeds.
+bool ufsFail(UfsStep step, uint32_t reg, uint32_t value, uint32_t expected,
+             uint32_t mask, unsigned lane=0) {
+    auto &e=gUfsEvidence;
+    if (!e.step) {
+        e.step=step; e.lane=lane; e.reg=reg;
+        e.value=value; e.expected=expected; e.mask=mask;
+    }
+    return false;
+}
+bool ufsCheck(UfsStep step, uint32_t off, uint32_t val, uint32_t want,
+              uint32_t mask=~0u, unsigned lane=0) {
+    return (val!=~0u && (val&mask)==(want&mask)) ||
+        ufsFail(step,off,val,want&mask,mask,lane);
+}
+
+constexpr uint32_t kUfsRefBit=1u<<26;
+constexpr uint32_t kUfsErrors=0x71884u; // UFSHCI IS: crypto/bus/HC/UTP/device, link lost, UIC error
+bool ufsInterruptOk(uint32_t is) {
+    if (is==~0u || !(is&kUfsErrors)) return true; // all ones rejected separately by caller
+    gUfsEvidence.state|=UfsFatalSeen;
+    return ufsFail(UfsFatal,0x20u,is,0u,kUfsErrors);
+}
+// A transition in the other direction cannot be attributed to this UIC.
+// Keep this separate from a plain timeout waiting for the ENTER event.
+bool ufsEventValid(UfsStep step, uint32_t is, uint32_t doneBit) {
+    if (ufsInterruptOk(is) && ufsCheck(step,0x20u,is,0u,0x60u^doneBit)) return true;
+    gUfsEvidence.state|=UfsUncertain;
+    return false;
+}
+bool ufsWaitEvent(UfsStep step, uint32_t bit, uint32_t doneBit) {
+    const uint64_t start=qtimerTicks();
+    uint32_t is;
+    do {
+        is=rd32(gUfsHcVa,0x20u);
+        if (!ufsEventValid(step,is,doneBit)) return false;
+        if (is&bit) return true;
+    } while (qtimerTicks()-start<19200ull*100ull);
+    return ufsFail(step,0x20u,is,bit,bit);
+}
+
+// A nonzero UIC result is a completed rejection. Missing completion, an
+// unreadable result, and an unconfirmed power transition are NOT reissued.
+int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
+    auto &e=gUfsEvidence;
+    const uint32_t hcs=rd32(gUfsHcVa,0x30u);
+    if (!ufsCheck(UfsUcrdy,0x30u,hcs,8u,8u)) return -1;
+    constexpr uint32_t completion=(1u<<10)|(1u<<6)|(1u<<5);
+    // A delayed transition after a rejected EXIT must not be erased by W1C.
+    if (cmd==0x18u && e.exits) {
+        const uint32_t previous=rd32(gUfsHcVa,0x20u);
+        if (!ufsInterruptOk(previous) || !ufsCheck(UfsStaleIs,0x20u,previous,0,0x60u)) {
+            e.state|=UfsUncertain;
+            return -2;
+        }
+    }
+    wr32(gUfsHcVa,0x20u,completion);
+    const uint32_t is=rd32(gUfsHcVa,0x20u);
+    if (!ufsInterruptOk(is) || !ufsCheck(UfsStaleIs,0x20u,is,0,completion)) return -1;
+    wr32(gUfsHcVa,0x94u,0u);
+    wr32(gUfsHcVa,0x98u,0u);
+    wr32(gUfsHcVa,0x9cu,0u);
+    if (cmd==0x18u) ++e.exits;
+    else e.state|=UfsSent;
+    wr32(gUfsHcVa,0x90u,cmd);
+    if (!ufsWaitEvent(UfsUccs,1u<<10,doneBit)) { e.state|=UfsUncertain; return -2; }
+    const uint32_t result=rd32(gUfsHcVa,0x98u);
+    if (!ufsCheck(UfsResult,0x98u,result,0u,0xffu)) {
+        const uint32_t pending=rd32(gUfsHcVa,0x20u);
+        if (result!=~0u && pending!=~0u && ufsInterruptOk(pending) && !(pending&0x60u))
+            return -3;
+        e.state|=UfsUncertain;
+        return -2;
+    }
+    if (!ufsWaitEvent(UfsDone,doneBit,doneBit)) {
+        if (e.state&UfsUncertain) return -2;
+        e.state|=UfsUncertain;
+        return -4;
+    }
+    const uint32_t status=rd32(gUfsHcVa,0x30u);
+    const uint32_t ack=(1u<<10)|doneBit;
+    const uint32_t beforeAck=rd32(gUfsHcVa,0x20u);
+    if (!ufsInterruptOk(beforeAck) || !ufsCheck(UfsDone,0x20u,beforeAck,ack,completion)) {
+        e.state|=UfsUncertain;
+        return -2;
+    }
+    wr32(gUfsHcVa,0x20u,ack);
+    const uint32_t afterAck=rd32(gUfsHcVa,0x20u);
+    if (!ufsInterruptOk(afterAck) || !ufsCheck(UfsStaleIs,0x20u,afterAck,0,completion)) {
+        e.state|=UfsUncertain;
+        return -2;
+    }
+    if (status==~0u || ((status>>8)&7u)>1u) {
+        ufsFail(UfsUpmcrs,0x30u,status,0,0x600u);
+        e.state|=UfsUncertain;
+        return -5;
+    }
+    e.state|=cmd==0x18u ? UfsExited : UfsEntered;
+    return 0;
+}
+
+bool ufsRestoreControls() {
+    wr32(gUfsHcVa,0x18u,gUfsState.ahit);
+    wr32(gUfsHcVa,0x24u,gUfsState.ie);
+    const bool ahit=ufsCheck(UfsAhit,0x18u,rd32(gUfsHcVa,0x18u),gUfsState.ahit);
+    const bool ie=ufsCheck(UfsIe,0x24u,rd32(gUfsHcVa,0x24u),gUfsState.ie);
+    if (ahit && ie) gUfsEvidence.state|=UfsControls;
+    else gCycle.undo|=LpmLink;
+    return ahit && ie;
+}
+
+bool ufsAfterHcs() {
+    gUfsLinkAfter=rd32(gUfsHcVa,0x30u);
+    if (!ufsCheck(UfsHcsAfter,0x30u,gUfsLinkAfter,0xbu,0xbu)) return false;
+    gUfsEvidence.state|=UfsHcsOk;
+    return true;
+}
+
+// SM8650 gcc-sm8650.c and clk-branch.c. A voted branch can be held by
+// another client. Check our vote and preserve HWCG, never force CLK_OFF.
+bool ufsBranchOn(unsigned i, bool ahb) {
+    const uint32_t off=kSm8650UfsBranches[i].cbcr;
+    const uint64_t start=qtimerTicks();
+    uint32_t val;
+    do {
+        val=rd32(gUfsGccVa,off);
+        if (val==~0u) break;
+        if (!(val>>31)) return true;
+        if (((val>>28)&7u)==2u) { gUfsEvidence.state|=UfsFsmOn; return true; }
+    } while (qtimerTicks()-start<19200ull);
+    return ufsFail(ahb ? UfsAhbReady : UfsBranchReady,off,val,0,1u<<31,i+1);
+}
+
+bool ufsClockSnapshot() {
+    for (unsigned i=0; i<kUfsBranchCount; ++i) {
+        const auto &b=kSm8650UfsBranches[i];
+        const uint32_t val=gUfsState.cbcr[i]=rd32(gUfsGccVa,b.cbcr);
+        if (val==~0u) return ufsFail(UfsSave,b.cbcr,val,0,0,i+1);
+        if (!b.mux && (val&2u)) gUfsEvidence.state|=UfsHwcg;
+        if (b.mux) {
+            const uint32_t mux=gUfsState.mux[i]=rd32(gUfsGccVa,b.mux);
+            if (mux==~0u) return ufsFail(UfsSave,b.mux,mux,0,0,i+1);
+        }
     }
     return true;
 }
 
-bool ufsLinkReady(uint32_t hcs) {
-    return hcs != ~0u && (hcs & 0xbu) == 0xbu;
+bool ufsBranchWrite(unsigned i, bool restore, bool mux) {
+    const auto &b=kSm8650UfsBranches[i];
+    const uint32_t off=mux ? b.mux : b.cbcr;
+    const uint32_t old=mux ? gUfsState.mux[i] : gUfsState.cbcr[i];
+    const uint32_t mask=mux ? 3u : 1u;
+    const uint32_t verify=mux || !b.mux ? 3u : 1u;
+    const uint32_t want=restore ? old : ((old&~mask)|(mux ? 2u : 0u));
+    const UfsStep step=mux ? (restore ? UfsRestoreMux : UfsGateMux)
+                           : (restore ? UfsRestoreCbcr : UfsGateCbcr);
+    const uint32_t val=rd32(gUfsGccVa,off);
+    if (val==~0u || (!restore && ((val^old)&verify)))
+        return ufsFail(step,off,val,old&verify,verify,i+1);
+    auto &touched=mux ? gUfsState.touchedMux : gUfsState.touchedCbcr;
+    if (restore && !(touched&(1u<<i)))
+        return ufsCheck(step,off,val,want,verify,i+1); // observed only, never repair another voter
+    if ((val^want)&mask) {
+        if (!restore) touched|=1u<<i;
+        wr32(gUfsGccVa,off,(val&~mask)|(want&mask));
+    }
+    if (!mux && (b.mux || (!restore && !(old&2u)))) spinUs(10u);
+    return ufsCheck(step,off,rd32(gUfsGccVa,off),want,verify,i+1);
 }
 
-int ufsUicCmd(uint32_t cmd, uint32_t arg1) {
-    const uint32_t hcs = rd32(gUfsHcVa, 0x30u);
-    if (hcs == ~0u || !(hcs & 8u)) return -1; // HCS.UCRDY
-    constexpr uint32_t completion = (1u << 10) | (1u << 6) | (1u << 5);
-    wr32(gUfsHcVa, 0x20u, completion);
-    if (rd32(gUfsHcVa, 0x20u) & completion) return -1; // stale or unreadable IS
-    wr32(gUfsHcVa, 0x94u, arg1);
-    wr32(gUfsHcVa, 0x98u, 0u);
-    wr32(gUfsHcVa, 0x9cu, 0u);
-    wr32(gUfsHcVa, 0x90u, cmd);
-    if (!ufsWaitMask(0x20u, 1u << 10, 1u << 10, 100000u)) return -2;
-    const uint32_t result = rd32(gUfsHcVa, 0x98u);
-    if (result == ~0u) return -2; // completion unknown
-    return (result & 0xffu) != 0u ? -3 : 0;
-}
-
-int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
-    const int rc = ufsUicCmd(cmd, 0u);
-    if (rc != 0) return rc;
-    if (!ufsWaitMask(0x20u, doneBit, doneBit, 100000u)) return -4;
-    const uint32_t mode = (rd32(gUfsHcVa, 0x30u) >> 8) & 7u;
-    wr32(gUfsHcVa, 0x20u, (1u << 10) | doneBit);
-    return mode <= 1u ? 0 : -5;
-}
-
-// A successful UIC command alone cannot confirm that normal host operation
-// has been restored. Check both saved controls even on an entry rollback.
-bool ufsRestoreControls() {
-    wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
-    wr32(gUfsHcVa, 0x24u, gUfsState.ie);
-    const bool ok = rd32(gUfsHcVa, 0x18u) == gUfsState.ahit &&
-                    rd32(gUfsHcVa, 0x24u) == gUfsState.ie;
-    if (!ok) gCycle.undo |= LpmLink;
-    return ok;
-}
-
-int ufsPark(int mode) {
-    if (mode <= 0 || !gUfsHcVa || (mode >= 2 && !gUfsGccVa)) return 1;
-    if (gUfsState.parked) return -10;
-    if (rd32(gUfsHcVa, 0x58u) || rd32(gUfsHcVa, 0x78u)) return -11;          // UTRLDBR busy
-    if (!ufsLinkReady(rd32(gUfsHcVa, 0x30u))) return -12;
-    gUfsState.cfg = rd32(gUfsHcVa, 0xdcu);
-    gUfsState.ie = rd32(gUfsHcVa, 0x24u);
-    gUfsState.ahit = rd32(gUfsHcVa, 0x18u);
-    if (gUfsState.cfg == ~0u || gUfsState.ie == ~0u || gUfsState.ahit == ~0u) return -14;
-    wr32(gUfsHcVa, 0x24u, 0u);
-    if (gUfsState.ahit != 0u) {
-        wr32(gUfsHcVa, 0x18u, 0u);
-        const uint64_t t0 = qtimerTicks();
-        while (rd32(gUfsHcVa, 0x2700u) != rd32(gUfsHcVa, 0x270cu) &&
-               (qtimerTicks() - t0) < 19200ull * 20ull) {}
-        spinUs(50u);
+bool ufsGate() {
+    spinUs(110u);
+    wr32(gUfsHcVa,0xdcu,gUfsState.cfg&~kUfsRefBit);
+    if (!ufsCheck(UfsRefOff,0xdcu,rd32(gUfsHcVa,0xdcu),0,kUfsRefBit)) return false;
+    gUfsEvidence.state|=UfsRefDropped;
+    for (unsigned i=0; i<kUfsBranchCount; ++i) {
+        if (!(gUfsState.cbcr[i]&1u)) continue;
+        if (kSm8650UfsBranches[i].mux && !ufsBranchWrite(i,false,true)) return false;
+        if (!ufsBranchWrite(i,false,false)) return false;
+        gUfsEvidence.state|=1u<<i;
     }
-    const uint32_t head = gUfsState.ahit ? rd32(gUfsHcVa,0x2700u) : 0u;
-    if (rd32(gUfsHcVa,0x58u) || rd32(gUfsHcVa,0x78u) ||
-        rd32(gUfsHcVa,0x24u) || rd32(gUfsHcVa,0x18u) ||
-        (gUfsState.ahit && (head == ~0u || head != rd32(gUfsHcVa,0x270cu)))) {
-        (void)ufsRestoreControls();
-        return -13;
-    }
-    const int rc = ufsHibernate(0x17u /* DME_HIBERNATE_ENTER */, 1u << 6);
-    if (rc != 0) {
-        if (rc<=-4 && ufsHibernate(0x18u,1u<<5)) gCycle.undo |= LpmLink;
-        if (rc==-2) gCycle.undo |= LpmLink; // UIC command completion unknown
-        (void)ufsRestoreControls();
-        gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
-        if (!ufsLinkReady(gUfsLinkAfter)) gCycle.undo |= LpmLink;
-        return rc;
-    }
-    gUfsState.clksGated = false;
-    if (mode >= 2 && gUfsGccVa) {
-        spinUs(110u);
-        wr32(gUfsHcVa, 0xdcu, rd32(gUfsHcVa, 0xdcu) & ~(1u << 26)); // CFG1.DEV_REF_CLK_EN = 0
-        (void)rd32(gUfsHcVa, 0xdcu);
-        for (uint32_t i = 0u; i < kUfsBranchCount; ++i) {
-            const auto &b = kSm8650UfsBranches[i];
-            gUfsState.cbcr[i] = rd32(gUfsGccVa, b.cbcr);
-            if (b.mux) {
-                gUfsState.mux[i] = rd32(gUfsGccVa, b.mux);
-                wr32(gUfsGccVa, b.mux, (gUfsState.mux[i] & ~3u) | 2u);
-            }
-            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i] & ~1u);
-        }
-        (void)rd32(gUfsGccVa, 0x024u);
-        gUfsState.clksGated = true;
-    }
-    gUfsState.parked = true;
-    return 0;
+    gUfsEvidence.state|=UfsGated;
+    return true;
 }
 
 int ufsUnpark() {
     if (!gUfsState.parked) return 1;
-    if (!gUfsHcVa || (gUfsState.clksGated && !gUfsGccVa)) return -7;
-    bool clocksOk = true;
+    if (!gUfsHcVa || (gUfsState.clksGated && !gUfsGccVa)) {
+        ufsFail(UfsPrecheck,0,0,1,1);
+        return -7;
+    }
+    auto &e=gUfsEvidence;
     if (gUfsState.clksGated) {
-        bool failed=false;
-        for (uint32_t i = kUfsBranchCount; i-- > 0u;) {
-            const auto &b = kSm8650UfsBranches[i];
-            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i]);
+        bool clocksOk=true;
+        for (unsigned i=kUfsBranchCount; i-- > 0u;) {
+            bool ok=ufsBranchWrite(i,true,false);
+            const auto &b=kSm8650UfsBranches[i];
             if (b.mux) {
-                wr32(gUfsGccVa, b.mux, gUfsState.mux[i]);
-            }
-            if (gUfsState.cbcr[i] & 1u) {
-                const uint64_t t0 = qtimerTicks();
-                while ((rd32(gUfsGccVa, b.cbcr) >> 31) != 0u &&
-                       (qtimerTicks() - t0) < 19200ull) {}
-                // The symbol clocks can stay halted until PHY link exit.
-                if (!b.mux && (rd32(gUfsGccVa,b.cbcr)>>31)) failed=true;
-            }
+                if (!ufsBranchWrite(i,true,true)) ok=false;
+            } else if (b.cbcr!=0x024u && (gUfsState.cbcr[i]&3u)==1u && !ufsBranchOn(i,false)) ok=false;
+            if (!ok) clocksOk=false;
+            else if ((gUfsState.touchedCbcr|gUfsState.touchedMux)&(1u<<i)) e.state|=1u<<(8+i);
         }
-        // Check AHB even if the saved branch was not software-enabled.
-        // An inaccessible HCI window must not be used to issue EXIT.
-        if (rd32(gUfsGccVa,0x024u)>>31) return -7;
-        if (failed) {
-            // A PHY-dependent clock may remain stopped until UIC exit.
-            // Allow the bounded exit but flag failed active readback.
-            gCycle.undo |= LpmLink;
-        }
+        // Even an HWCG or externally held AHB must be live for HCI access.
+        constexpr unsigned ahb=kUfsBranchCount-1u;
+        static_assert(kSm8650UfsBranches[ahb].cbcr==0x024u,"independent AHB");
+        // Use only this pass. A prior attempt can have restored a CBCR
+        // successfully and then failed the independent AHB readiness check.
+        if (!ufsBranchOn(ahb,true) || !clocksOk) return -7;
+        e.state|=UfsAhbOk;
         spinUs(5u);
-        wr32(gUfsHcVa, 0xdcu, gUfsState.cfg);
-        const uint32_t cfg = rd32(gUfsHcVa, 0xdcu);
-        clocksOk = !failed && cfg != ~0u && !((cfg ^ gUfsState.cfg) & (1u << 26));
-        if (!clocksOk) gCycle.undo |= LpmLink;
+        gUfsState.clksGated=false;
+        for (unsigned n=0; n<2; ++n) {
+            wr32(gUfsHcVa,0xdcu,gUfsState.cfg);
+            if (ufsCheck(UfsRefOn,0xdcu,rd32(gUfsHcVa,0xdcu),kUfsRefBit,kUfsRefBit)) {
+                e.state|=UfsRefBack;
+                break;
+            }
+            if (n) return -8;
+            spinUs(10u);
+        }
         spinUs(60u);
     }
-    gUfsState.clksGated = false;
-    int rc = 0;
-    for (uint32_t n = 0u; n < 3u; ++n) {
-        if (n) spinUs(1000u);
-        rc = ufsHibernate(0x18u /* DME_HIBERNATE_EXIT */, 1u << 5);
-        if (rc == 0) break;
+    int rc=-1;
+    for (unsigned attempt=0; attempt<3u; ++attempt) {
+        rc=ufsHibernate(0x18u,1u<<5);
+        if (rc!=-3 || e.exits>=3u) break;
+        e.state|=UfsRetry;
+        spinUs(1000u);
     }
-    const bool controlsOk = ufsRestoreControls();
-    gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
+    const bool controlsOk=ufsRestoreControls();
+    const bool linkOk=ufsAfterHcs();
     if (rc) return rc;
-    if (!ufsLinkReady(gUfsLinkAfter)) return -6;
-    // The link has exited Hibern8. A failed host restore still vetoes the
-    // cycle, but must not cause another EXIT against a running link.
-    gUfsState.parked = false;
-    return controlsOk && clocksOk ? 0 : -8;
+    if (!linkOk) return -6;
+    gUfsState.parked=false; // do not repeat a completed EXIT to fix unrelated registers
+    return controlsOk ? 0 : -8;
+}
+
+bool ufsQueuesIdle() {
+    return ufsCheck(UfsQueue,0x58u,rd32(gUfsHcVa,0x58u),0) &&
+           ufsCheck(UfsQueue,0x78u,rd32(gUfsHcVa,0x78u),0);
+}
+int ufsPark(int mode) {
+    auto &s=gUfsState;
+    if (mode<=0 || !gUfsHcVa || (mode>=2 && !gUfsGccVa) || s.parked) {
+        ufsFail(UfsPrecheck,0,s.parked ? 2u : 0u,1,~0u);
+        return s.parked ? -10 : 1;
+    }
+    s.touchedCbcr=s.touchedMux=0;
+    if (!ufsQueuesIdle()) return -11;
+    if (!ufsCheck(UfsHcsBefore,0x30u,rd32(gUfsHcVa,0x30u),0xbu,0xbu)) return -12;
+    s.cfg=rd32(gUfsHcVa,0xdcu);
+    s.ie=rd32(gUfsHcVa,0x24u);
+    s.ahit=rd32(gUfsHcVa,0x18u);
+    if (!ufsCheck(UfsSave,0xdc,s.cfg,kUfsRefBit,mode>=2 ? kUfsRefBit : 0u) || !ufsCheck(UfsSave,0x24,s.ie,0,0) ||
+        !ufsCheck(UfsSave,0x18,s.ahit,0,0) || (mode>=2 && !ufsClockSnapshot())) return -14;
+    wr32(gUfsHcVa,0x24u,0u);
+    if (s.ahit) {
+        wr32(gUfsHcVa,0x18u,0u);
+        const uint64_t t0=qtimerTicks();
+        while (rd32(gUfsHcVa,0x2700u)!=rd32(gUfsHcVa,0x270cu) &&
+               qtimerTicks()-t0<19200ull*20ull) {}
+        spinUs(50u);
+    }
+    const uint32_t head=s.ahit ? rd32(gUfsHcVa,0x2700u) : 0u;
+    if (!ufsQueuesIdle() || !ufsCheck(UfsDisable,0x24u,rd32(gUfsHcVa,0x24u),0) ||
+        !ufsCheck(UfsDisable,0x18u,rd32(gUfsHcVa,0x18u),0) ||
+        (s.ahit && !ufsCheck(UfsQueue,0x2700u,head,rd32(gUfsHcVa,0x270cu)))) {
+        gUfsEvidence.state|=UfsRollback;
+        (void)ufsRestoreControls();
+        return -13;
+    }
+    const int rc=ufsHibernate(0x17u,1u<<6);
+    if (rc) {
+        gUfsEvidence.state|=UfsRollback;
+        // An accepted ENTER with a missing/invalid power event needs the
+        // original single undo attempt. Never reissue an indeterminate UIC.
+        if (rc<=-4 && !(gUfsEvidence.state&UfsFatalSeen) && ufsHibernate(0x18u,1u<<5)) gCycle.undo|=LpmLink;
+        if (gUfsEvidence.state&(UfsUncertain|UfsFatalSeen)) gCycle.undo|=LpmLink;
+        (void)ufsRestoreControls();
+        if (!ufsAfterHcs()) gCycle.undo|=LpmLink;
+        return rc;
+    }
+    s.parked=true;
+    const bool gated=mode<2 || ufsGate();
+    s.clksGated=mode>=2;
+    if (!gated) {
+        gUfsEvidence.state|=UfsRollback;
+        // StorageParked has not been published; the caller cannot unwind us.
+        gUfsUnparkRc=ufsUnpark();
+        if (s.clksGated) gUfsUnparkRc=ufsUnpark();
+        if (gUfsUnparkRc) gCycle.undo|=LpmLink;
+        return -15;
+    }
+    return 0;
 }
 
 uint32_t gWaitSaved[4];
@@ -1324,7 +1484,9 @@ enum Slot : unsigned {
     Start, Enter, Pass, Back, Unwind, End, Cancel, FailedAt, Span,
     Attempts, Powerdowns, Inlines, Errors, Rc,
     Prepared, Required, Ready, Known, Awake, ArmDone, ArmRc, RtcStart, RtcNow, RtcGoal,
-    Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains, Length=Domains+5*3
+    Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains,
+    UfsStep=Domains+5*3, UfsLane, UfsReg, UfsValue, UfsExpected, UfsMask,
+    UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, Length
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
@@ -1366,7 +1528,18 @@ void mirror() {
     line.field(" inl=",get(Inlines));
     line.field(" err=",get(Errors));
     line.field(" undo=",get(Undo));
-    if (const size_t n=line.finish()) tb710fu_cdc_log_tap_append(line.bytes,n);
+    // Finish each edge with a single bounded ring append. Capture the
+    // return before UFS MMIO, including on a subsequent restore failure.
+    if (get(Stage)==Returned) {
+        TbSleep::appendReturnWire(line, tb710fu_cdc_log_tap_append, bootEpoch(),
+            uint32_t(get(Seq)), get(Start), uint32_t(get(Wake)), uint32_t(get(IrqBits)),
+            get(Span), get(Dispatch), get(InlineAt), get(ResetAt), uint32_t(get(Calls)), &words[Domains]);
+    } else {
+        TbSleep::appendUfsWire(line, tb710fu_cdc_log_tap_append, bootEpoch(),
+            uint32_t(get(Seq)), get(Start), uint32_t(get(Stage)), uint32_t(get(Undo)),
+            gCycle.ufs, gUfsParkRc, gUfsUnparkRc, gUfsLinkAfter,
+            gUfsState.parked, gUfsState.clksGated, gUfsEvidence);
+    }
 }
 void publish(Step step, bool refresh=false) {
     const auto &c=gCycle;
@@ -1387,6 +1560,10 @@ void publish(Step step, bool refresh=false) {
     put(RtcStart,c.rtcStart); put(RtcNow,c.rtcNow); put(RtcGoal,c.rtcGoal);
     put(Checks,c.checks); put(Reject,c.reject); put(IrqBits,c.irqBits);
     put(Hcs,gUfsLinkAfter); put(Parked,gUfsState.parked); put(Gated,gUfsState.clksGated);
+    const auto &u=gUfsEvidence;
+    put(UfsStep,u.step); put(UfsLane,u.lane); put(UfsReg,u.reg); put(UfsValue,u.value);
+    put(UfsExpected,u.expected); put(UfsMask,u.mask); put(UfsExits,u.exits); put(UfsStateBits,u.state);
+    put(UfsMode,c.ufs); put(UfsParkResult,uint32_t(gUfsParkRc)); put(UfsUnparkResult,uint32_t(gUfsUnparkRc));
     if (step==Entry && !refresh) capture(baseline);
     if (step==Returned) {
         const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
@@ -1414,7 +1591,7 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     for (unsigned i=0;i<Length;++i) copy[i]=get(i);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (before!=__atomic_load_n(&generation,__ATOMIC_RELAXED)) return EBUSY;
-    char buf[1536];
+    char buf[2048];
     const int n=snprintf(buf,sizeof(buf),
         "seq=%llu stage=%llu steps=%llu requested=%llu depth=%llu veto=%llu undo=%llu poison=%llu wake=%llu "
         "prepare=%llu entry=%llu allowed=%llu returned=%llu restored=%llu finished=%llu cancel=%llu window_ticks=%llu "
@@ -1422,7 +1599,9 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         "prepared=%llu required=%llu ready=%llu known=%llu awake=%llu "
         "guard=1 arm_done=%llu armed_rc=%d rtc_start=%llu rtc_now=%llu rtc_goal=%llu checks=%llu reject=%llu "
         "failed_at=%llu hcs=%llu parked=%llu gated=%llu irq_bits=%llu "
-        "epoch=%llu dispatch=%llu inline_at=%llu reset_at=%llu calls=%llu",
+        "epoch=%llu dispatch=%llu inline_at=%llu reset_at=%llu calls=%llu "
+        "ufs_mode=%llu ufs_park=%d ufs_unpark=%d ufs_step=%llu ufs_lane=%llu ufs_reg=%llu "
+        "ufs_value=%llu ufs_expected=%llu ufs_mask=%llu ufs_exits=%llu ufs_state=%llu",
         copy[Seq],copy[Stage],copy[Steps],copy[Request],copy[Depth],copy[Veto],copy[Undo],copy[Poison],copy[Wake],
         copy[Start],copy[Enter],copy[Pass],copy[Back],copy[Unwind],copy[End],copy[Cancel],copy[Span],
         copy[Attempts],copy[Powerdowns],copy[Inlines],copy[Errors],copy[Rc],
@@ -1430,7 +1609,10 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         copy[Prepared],copy[Required],copy[Ready],copy[Known],copy[Awake],
         copy[ArmDone],int32_t(copy[ArmRc]),copy[RtcStart],copy[RtcNow],copy[RtcGoal],copy[Checks],copy[Reject],
         copy[FailedAt],copy[Hcs],copy[Parked],copy[Gated],copy[IrqBits],
-        static_cast<unsigned long long>(bootEpoch()),copy[Dispatch],copy[InlineAt],copy[ResetAt],copy[Calls]);
+        static_cast<unsigned long long>(bootEpoch()),copy[Dispatch],copy[InlineAt],copy[ResetAt],copy[Calls],
+        copy[UfsMode],int32_t(copy[UfsParkResult]),int32_t(copy[UfsUnparkResult]),
+        copy[UfsStep],copy[UfsLane],copy[UfsReg],copy[UfsValue],copy[UfsExpected],
+        copy[UfsMask],copy[UfsExits],copy[UfsStateBits]);
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
     size_t size=size_t(n);
     static const char *const names[]={"apss","adsp","cxsd","ddr","aosd"};
@@ -1754,6 +1936,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
 #endif
     if (guard.lock) takeTrial(epoch);
     else { disarm(); stop(LpmContext); }
+    gUfsEvidence={};
     gUfsParkRc=1; gUfsUnparkRc=1; gUfsLinkAfter=0; gLastVotesRc=0; gLastOsiRc=0;
     c.armRc=1;
     Journal::publish(Journal::Prepare);
@@ -2061,10 +2244,14 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     }
     if ((pendingBits&1u) && !clearChild(gPmicKey)) c.undo|=LpmKey;
     (void)unwindMasked();
+    // Publish the fault before secondary status reads can block on MMIO.
+    if (c.undo) {
+        c.ok=false;
+        Journal::publish(Journal::RestoreFailed);
+    }
     readSocModes(gAfter);
     gHaveDelta=gStatsVa!=nullptr;
-    if (c.undo) c.ok=false;
-    Journal::publish(c.undo ? Journal::RestoreFailed : Journal::Restored);
+    if (!c.undo) Journal::publish(Journal::Restored);
     __atomic_store_n(&gPhase,LpmExited,__ATOMIC_RELEASE);
 }
 

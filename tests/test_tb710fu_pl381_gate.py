@@ -8,13 +8,18 @@ BASE = runpy.run_path(str(Path(__file__).with_name("test_tb710fu_lpm377.py")))
 HOOKS = r"""
 static int wifiOk=1, wifiBad=0;
 static unsigned armedCount, completeCount, prepSeq, endSeq;
-static char wire[20][512];
+static char wire[20][849];
 static unsigned frames;
 extern "C" int tb710fu_wifi_sleep_ready(){return wifiOk;}
 extern "C" int tb710fu_wifi_sleep_fault(){return wifiBad;}
 extern "C" void tb710fu_cdc_log_tap_append(const char *line, size_t n) {
-    assert(frames<20 && n<512 && n>10 && !memcmp(line,"\nPL381 ",7));
-    assert(!memcmp(line+n-9," end=381\n",9));
+    assert(frames<20 && n<sizeof(wire[0]) && n>10 && !memcmp(line,"\nPL381 ",7));
+    const char *end=(const char *)memchr(line+1,'\n',n-1);
+    assert(end && end>=line+9 && !memcmp(end-8," end=381\n",9));
+    if (end+1!=line+n) {
+        assert(line+n-end>18 && !memcmp(end+1,"PL382 ",6));
+        assert(!memcmp(line+n-9," end=382\n",9));
+    }
     memcpy(wire[frames],line,n);
     wire[frames++][n]=0;
 }
@@ -56,7 +61,11 @@ int main(){
     assert(strstr(wire[0]," stage=1 ") && strstr(wire[0]," arm_done=0 "));
     assert(strstr(wire[1]," stage=1 ") && strstr(wire[1]," arm_done=1 "));
     assert(strstr(wire[6]," stage=6 ") && strstr(wire[6]," att=2 pd=1 inl=1 err=0 "));
+    assert(strstr(wire[4],"\nPL382 R=") && strstr(wire[5],"\nPL382 U="));
+    assert(strstr(wire[6],"\nPL382 U="));
     journalCheck(" calls=2 ");
+    journalCheck(" ufs_step=0 ");
+    journalCheck(" ufs_exits=1 ");
     frames=0;wifiBad=1;
     ordinary();assert(gCycle.veto==LpmWifi && recoveryFaults()==4);
     assert(completeCount==4);

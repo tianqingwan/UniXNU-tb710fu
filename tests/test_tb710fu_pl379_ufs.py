@@ -109,6 +109,10 @@ int main(int argc, char **argv) {
     } else if (inject("ahb_stopped") || inject("ahb_auto")) {
         assert(!exits && gUfsUnparkRc == -7 && gUfsState.clksGated);
         journalCheck("hcs=0 parked=1 gated=1");
+    } else if (inject("restore_refclk")) {
+        assert(!exits && gUfsUnparkRc == -8 && gUfsState.parked);
+        assert(!hc[0x18/4] && !hc[0x24/4]);
+        journalCheck("hcs=0 parked=1 gated=0");
     } else if (linkStuck) {
         assert(exits == 3 && gUfsUnparkRc == -3 && gUfsState.parked);
         journalCheck("hcs=11 parked=1 gated=0");

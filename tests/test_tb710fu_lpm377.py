@@ -23,7 +23,7 @@ IOLock *IOLockAlloc(){static IOLock gate{};return &gate;}
 void IOLockLock(IOLock *p){assert(!p->held);p->held=true;}
 void IOLockUnlock(IOLock *p){assert(p->held);p->held=false;}
 #define SYSCTL_PROC(...)
-struct sysctl_req { int *newptr; size_t newlen; char text[1024]; };
+struct sysctl_req { int *newptr; size_t newlen; char text[2048]; };
 struct sysctl_oid {};
 int readValue;
 int sysctl_handle_int(sysctl_oid *,void *v,int,sysctl_req *r){
@@ -70,7 +70,7 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
    if(off==0x90){
      if(val==0x17) {++parks;if(invalidateAtPark)clockSec=25;}
      if(val==0x18) ++exits;
-     data[0x20/4]|=1024+(val==0x17?64:32);
+     data[0x20/4]|=1024+(val==0x17?64:linkStuck?0:32); // rejection has no UHXS
      data[0x98/4]=linkStuck&&val==0x18;
    }
  }
