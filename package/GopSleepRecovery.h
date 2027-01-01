@@ -124,6 +124,9 @@ struct Cycle {
             if (start.ok || tries == 2) {
                 on = io.send(0x29);
                 if (!on.ok()) faults |= OnFailed;
+                // Some engines only advance after the panel accepts Display On.
+                // Recheck both links before publishing a successful recovery.
+                else if (!start.ok) (void)scan(io, false, start);
             }
             if (tries == 1) {
                 firstStart = start;

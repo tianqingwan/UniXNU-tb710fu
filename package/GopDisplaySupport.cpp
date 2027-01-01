@@ -671,7 +671,7 @@ int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
 }
 
 TbGopSleep::Cycle gDisplayCycle;
-// 0 = in progress, 1 = normal, 2 = allow user recovery only. A fault is
+// 0 = parked or unresolved, 1 = normal, 2 = allow user recovery only. A fault is
 // sticky until reboot. The masked sleep path never waits on a display lock.
 unsigned gDisplayReady = 1;
 unsigned gDisplayPrepared;
@@ -2486,7 +2486,12 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         return;
     }
     IOLockLock(lock);
-    if (tb710fu_gop_sleep_ready() != 2) {
+    if (gDisplayCycle.degraded && gPanelPower.needsWakeRetry()) {
+        // A new sleep must not sample stopped engines or discard a fault.
+        // Keep the original timing state and exclude manual retries until wake.
+        gPanelPower.sleeping = true;
+        tb710fu_vblank_switch_quiet(true);
+    } else if (!gDisplayCycle.degraded && tb710fu_gop_sleep_ready() != 2) {
         __atomic_store_n(&gDisplayPrepared, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDisplayReady, 0u, __ATOMIC_RELEASE);
         const bool fw = tb710fu_touch_has_fw && tb710fu_touch_has_fw();
@@ -2498,21 +2503,65 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
     IOLockUnlock(lock);
 }
 
-extern "C" void tb710fu_gop_sleep_resume(void)
+// A failed automatic recovery remains a deep-sleep veto even if the user
+// later recovers the panel. Keep the failed cycle's original readbacks.
+static bool retryPanelLocked()
+{
+    SleepDisplayIo io = {scanoutCtl()};
+    auto send = [&](uint8_t cmd) {
+        unsigned rc = 0;
+        for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+            if (attempt) IOSleep(2);
+            const auto dcs = io.send(cmd);
+            if (dcs.ok()) return 1u;
+            rc = dcs.rc == 1u ? 5u : dcs.rc;
+        }
+        return rc;
+    };
+    gPanelPower.resume(send, tb710fu_vblank_switch_quiet, [&] {
+        TbGopSleep::Scan live{};
+        return gDisplayCycle.scan(io, false, live);
+    });
+    const bool ready = gPanelPower.canSwitch();
+    __atomic_store_n(&gDisplayReady, ready ? 2u : 0u, __ATOMIC_RELEASE);
+    return ready;
+}
+
+extern "C" bool tb710fu_gop_sleep_resume(void)
 {
     IOLock *lock = tb710fuPanelLock();
-    if (!lock) return; // a successful suspend retains this lock for life
+    if (!lock) return true; // No suspend could have run without the same lock.
     IOLockLock(lock);
     if (gDisplayCycle.active) {
         __atomic_store_n(&gDisplayPrepared, 0u, __ATOMIC_RELEASE);
         SleepDisplayIo io = {gDisplayCycle.sentOff ? scanoutCtl() : nullptr};
         gDisplayCycle.resume(io);
         if (!gDisplayCycle.active) {
-            gPanelPower.sleeping = gPanelPower.pendingOn = false;
-            __atomic_store_n(&gDisplayReady, gDisplayCycle.degraded ? 2u : 1u, __ATOMIC_RELEASE);
+            gPanelPower.sleeping = false;
+            gPanelPower.pendingOn = gDisplayCycle.sentOff &&
+                                    (!gDisplayCycle.start.ok || !gDisplayCycle.on.ok());
+            if (!gPanelPower.pendingOn)
+                __atomic_store_n(&gDisplayReady, gDisplayCycle.degraded ? 2u : 1u, __ATOMIC_RELEASE);
         }
+    } else if (gPanelPower.sleeping && gPanelPower.pendingOn) {
+        (void)retryPanelLocked();
     }
+    const bool ready = gPanelPower.canSwitch();
     IOLockUnlock(lock);
+    return ready;
+}
+
+// A fresh press may retry an incomplete wake, never an ongoing suspend.
+// Consume that press even on failure so its release cannot schedule sleep.
+extern "C" bool tb710fu_gop_retry_on_power(bool *ready)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock || !ready) return false;
+    IOLockLock(lock);
+    const bool retry = gPanelPower.needsWakeRetry();
+    if (retry) *ready = retryPanelLocked();
+    IOLockUnlock(lock);
+    return retry;
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko

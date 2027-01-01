@@ -71,7 +71,7 @@ struct Record {
     }
 };
 
-// Only epoch reads run outside the CPUFreq lock. Odd epochs block DDR/L3
+// Only epoch reads run outside the CPUFreq lock. Odd epochs block CPU/DDR/L3
 // governor votes. Even an entire sleep/wake between sampling and voting is stale.
 struct Votes {
     uint32_t epoch;
@@ -82,11 +82,15 @@ struct Votes {
 
     template<class L3, class Ddr>
     bool transition(Event event, const Stats &stats, const uint8_t *rows, unsigned count,
-                    int currentRow, int currentDdr, L3 setL3, Ddr setDdr) {
+                    int currentRow, int currentDdr, L3 setL3, Ddr setDdr,
+                    void (*parkDomains)() = nullptr) {
         Record &r = record;
         if (event == Event::Prepare) {
             if (r.event == Event::Prepare) return false;
             __atomic_add_fetch(&epoch, 1u, __ATOMIC_RELEASE);
+            // Drain any fast EPSS vote that started before this epoch,
+            // before lowering the shared cache and memory votes.
+            if (parkDomains) parkDomains();
             const uint32_t next = r.sequence + 1u;
             r = {};
             r.sequence = next;

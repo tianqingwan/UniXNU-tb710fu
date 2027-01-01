@@ -182,8 +182,32 @@ struct FrameStartup {
     }
 };
 
+// The submit lock serializes the single writer. Publish the dark-job generation
+// and the number of lit submissions since it together. Each governor has its
+// own cursor, so a dark interval between polls also breaks frame history.
+struct LitSubmissions {
+    uint64_t state;
+
+    uint64_t snapshot() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
+
+    void record(bool lit) {
+        const uint64_t old = __atomic_load_n(&state, __ATOMIC_RELAXED);
+        const uint64_t generation = (old >> 32) + (lit ? 0u : 1u);
+        const uint32_t count = lit ? uint32_t(old) + 1u : 0u;
+        __atomic_store_n(&state, (generation << 32) | count, __ATOMIC_RELEASE);
+    }
+
+    uint32_t consume(uint64_t &cursor, bool &reset) const {
+        const uint64_t now = snapshot();
+        reset = (now >> 32) != (cursor >> 32);
+        const uint32_t delta = uint32_t(now) - (reset ? 0u : uint32_t(cursor));
+        cursor = now;
+        return delta;
+    }
+};
+
 // Newest first. Consume each burst once so steady traffic keeps the same
-// renewal cadence. Ages include polls where the fence query was unavailable.
+// renewal cadence.
 struct SubmitWindow {
     uint64_t ageNs[3];
     unsigned count;
@@ -243,6 +267,7 @@ struct SustainedLoad {
 struct GpuSample {
     uint64_t stamp;
     uint32_t packed;
+    LitSubmissions submissions;
     void publish(uint64_t now, unsigned mhz, unsigned pct, int tempDeciC, bool valid) {
         __atomic_store_n(&stamp, 0ull, __ATOMIC_RELAXED);
         if (!valid || !now || !mhz || mhz > 4095 || pct > 100 ||

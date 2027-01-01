@@ -16,6 +16,7 @@ def input_source():
         start=s.index(a)
         return s[start:s.index(b,start)]
     src=r"""
+    #include "Tb710fuInput/Tb710fuStandby.h"
     #include <cassert>
     #include <cstdio>
     #include <cstdint>
@@ -39,8 +40,16 @@ def input_source():
         if(!failed)lit=on;
         return !failed;
     }
+    unsigned powerGen;
+    uint32_t tb710fu_backlight_power_gen() {return powerGen;}
+    bool tb710fu_backlight_park(uint32_t *g) {
+        if(!lit || !tb710fu_backlight_power(false))return false;
+        *g=++powerGen;
+        return true;
+    }
+    bool tb710fu_backlight_unpark(uint32_t g) {return !lit && g==powerGen && tb710fu_backlight_power(true);}
     void (*tb710fu_gop_sleep_suspend)()=[](){ready=0;resumes=0;};
-    void (*tb710fu_gop_sleep_resume)()=[](){assert(lock.held); ++resumes; if(resumes>=goodAfter)ready=finalReady;};
+    bool (*tb710fu_gop_sleep_resume)()=[](){assert(lock.held); ++resumes; if(resumes>=goodAfter)ready=finalReady; return ready!=0;};
     struct IOService {
         static IOService *getPMRootDomain(){static IOService root;return &root;}
         void requestUserActive(int, const char *why){assert(!lock.held && why && hall==1); ++activity;}
@@ -52,6 +61,16 @@ def input_source():
     unsigned gStandbyPowered, gStandbyCancelled, gPogoLedResyncPending;
     struct { unsigned entries, last_reason, last_intid, ticks, asleep_ticks, spurious, masked, cpu_off_failures; } armcpu_sleep_stats;
     struct { unsigned pending; } gSleepDrain;
+    Tb710fuWakeCycle gWakeCycle;
+    Tb710fuEntryKey gEntryKey;
+    Tb710fuTouchResume gTouchResume;
+    unsigned gStandbyRestored, gTouchCancelResume;
+    using event_t = void *;
+    void thread_wakeup(event_t t){assert(t==&gTouchResume && ready && !lock.held);}
+    struct Tb710fuPenSleep {enum End {Waking,Cancelled};};
+    void beginPenSleep(){} void endPenSleep(Tb710fuPenSleep::End){}
+    void (*tb710fu_lpm_after_wake)();
+    void reportStandbyResume(bool,bool){}
     void kbd_set_sleeping(bool){} void torchPark(bool){} void torchResume(){} void tb710fu_pen_pairing_set(int){}
     void tb710fu_pen_dock_suspend(int){} void sleepDrainBegin(){} void sleepDrainEnd(){}
     void tb710fu_cpu_sleep_cancel(){} void tb710fu_lpm_complete(){}
@@ -88,29 +107,40 @@ def input_source():
         notice(kIOMessageSystemWillSleep);
         assert(!promoteSleepDisplay(stale,"stale") && !resumeSleepDisplay(stale,false));
         assert(!resumes && !lit && !activity);
+        ++gStandbyRestored;
         armcpu_sleep_stats.last_reason=ArmcpuWakeTimer;
         notice(kIOMessageSystemHasPoweredOn);
         assert(resumes==2 && lit && activity==1 && !promoteSleepDisplay(stale,"stale"));
         // Handle key worker first, check powerdown promotes from root PM too.
         notice(kIOMessageSystemWillSleep);
+        ++gStandbyRestored;
         armcpu_sleep_stats.last_reason=ArmcpuWakePowerdown;
         assert(resumeSleepDisplay(gStandbyWill,false) && resumes==2);
         assert(promoteSleepDisplay(gStandbyWill,sleepWakeReason(false,false,ArmcpuWakePowerdown)));
         notice(kIOMessageSystemHasPoweredOn);
         assert(lit && resumes==2 && activity==3);
         // Closed before an ON attempt and during I2C.
-        notice(kIOMessageSystemWillSleep); hall=0; notice(kIOMessageSystemHasPoweredOn);
+        notice(kIOMessageSystemWillSleep); ++gStandbyRestored; hall=0; notice(kIOMessageSystemHasPoweredOn);
         assert(!lit && !promoteSleepDisplay(gStandbyWill,"retry") && activity==3);
         hall=1; lit=true; closing=true;
         notice(kIOMessageSystemWillSleep); notice(kIOMessageSystemWillNotSleep);
         assert(!lit && !hall); closing=false; hall=1;
         // Terminal failure permits rescue and is sticky for future deep sleeps.
         finalReady=2;
-        notice(kIOMessageSystemWillSleep);notice(kIOMessageSystemHasPoweredOn);
+        notice(kIOMessageSystemWillSleep);++gStandbyRestored;notice(kIOMessageSystemHasPoweredOn);
         assert(lit && tb710fu_lpm_display_fault() && resumes==2);
         goodAfter=finalReady=1;
-        notice(kIOMessageSystemWillSleep);notice(kIOMessageSystemHasPoweredOn);
+        notice(kIOMessageSystemWillSleep);++gStandbyRestored;notice(kIOMessageSystemHasPoweredOn);
         assert(lit && tb710fu_lpm_display_fault() && resumes==1);
+        // Stale powerdown must not promote a failed or cancelled transaction.
+        lit=false;
+        const unsigned before=activity;
+        notice(kIOMessageSystemWillSleep);notice(kIOMessageSystemHasPoweredOn);
+        assert(!lit && activity==before);
+        finalReady=0;
+        notice(kIOMessageSystemWillSleep);++gStandbyRestored;notice(kIOMessageSystemHasPoweredOn);
+        assert(!lit && activity==before && resumes==2 && !panelCanLight());
+        assert(Tb710fuTouchResume::parked(gTouchResume.ticket()));
         std::puts("PL378 InputProbe real PM handlers + promotion/cover tests passed");
     }
     """
@@ -164,6 +194,7 @@ def dsi_source():
     unsigned scan[8]={5,1,0,0,9,1,0,0};
     volatile unsigned *scanoutCtl(){return scan;}
     unsigned scanoutWord(volatile unsigned *p, unsigned offset){return p[offset/4u];}
+    void IOSleep(unsigned ms) {assert(ms==2 && lock.held);}
     void IODelay(unsigned n){
         elapsed+=n;
         if (triggered && n==10 && ++traceStep==3 && (scriptedMask&2))mmio[str+dma]|=1;
@@ -204,10 +235,10 @@ def dsi_source():
         tb710fu_gop_sleep_suspend();
         assert(!tb710fu_gop_sleep_ready() && tb710fu_gop_sleep_prepared() && suppressed);
         scriptedMask=1;
-        tb710fu_gop_sleep_resume();
+        assert(!tb710fu_gop_sleep_resume());
         assert(!tb710fu_gop_sleep_ready() && !tb710fu_gop_sleep_prepared() && suppressed);
         scriptedMask=3;
-        tb710fu_gop_sleep_resume();
+        assert(tb710fu_gop_sleep_resume());
         assert(tb710fu_gop_sleep_ready()==1 && !suppressed && triggers==3);
         sysctl_req req{};
         assert(!sleepScanoutSysctl(nullptr,nullptr,0,&req));
@@ -216,13 +247,20 @@ def dsi_source():
         scriptedMask=1;
         tb710fu_gop_sleep_suspend();
         assert(!tb710fu_gop_sleep_prepared());
-        tb710fu_gop_sleep_resume();
-        tb710fu_gop_sleep_resume();
-        assert(tb710fu_gop_sleep_ready()==2 && !suppressed && triggers==6);
+        assert(!tb710fu_gop_sleep_resume());
+        assert(!tb710fu_gop_sleep_resume());
+        assert(!tb710fu_gop_sleep_ready() && !suppressed && triggers==6);
+        assert(!tb710fu_gop_sleep_resume() && triggers==6); // duplicate callback
+        bool ready = false;
+        assert(tb710fu_gop_retry_on_power(&ready) && !ready && !suppressed && triggers==9);
+        scriptedMask=3;
+        assert(tb710fu_gop_retry_on_power(&ready) && ready && !suppressed && triggers==10);
+        assert(!tb710fu_gop_retry_on_power(&ready));
         tb710fu_gop_sleep_suspend();
-        tb710fu_gop_sleep_resume();
-        assert(tb710fu_gop_sleep_ready()==2 && !tb710fu_gop_sleep_prepared() && triggers==6);
+        assert(tb710fu_gop_sleep_resume());
+        assert(tb710fu_gop_sleep_ready()==2 && !tb710fu_gop_sleep_prepared() && triggers==10);
         assert(!sleepScanoutSysctl(nullptr,nullptr,0,&req));
+        assert(strstr(req.out,"ready=2 faults=136 tries=2 ack28=1 ack29=1"));
         puts(req.out);
         puts("PL378 actual sleep DMA/status wrappers + simulated MMIO passed");
     }

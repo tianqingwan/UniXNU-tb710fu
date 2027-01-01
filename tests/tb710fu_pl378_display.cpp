@@ -12,7 +12,7 @@ struct Fake {
     unsigned counters[2] = {};
     unsigned stopFault = 0, startFault = 0, writes = 0, delay = 0;
     unsigned off = 0, on = 0, quietCount = 0;
-    bool present = true, masked = false, badStatus = false;
+    bool present = true, masked = false, badStatus = false, needsOn = false;
     Dcs offReply = {1, 3}, onReply = {1, 3};
 
     bool mapped() const { return present; }
@@ -45,6 +45,7 @@ struct Fake {
         if (cmd == 0x28) { ++off; return offReply; }
         assert(cmd == 0x29);
         ++on;
+        if (needsOn && onReply.ok()) startFault = 0;
         return onReply;
     }
 };
@@ -140,6 +141,19 @@ void retry(bool loseDcs, bool permanent) {
     assert(hw.writes == 4 && hw.quietCount == 2);
 }
 
+void startsAfterDcs() {
+    Cycle c{};
+    Fake hw;
+    c.suspend(hw, true);
+    hw.startFault = 3;
+    hw.needsOn = true;
+    c.resume(hw);
+    assert(c.active && !c.firstStart.ok && hw.masked && !hw.on);
+    c.resume(hw);
+    assert(!c.active && !c.degraded && c.start.ok && c.on.ok());
+    assert(c.faults == StartFailed && hw.on == 1 && !hw.masked);
+}
+
 void ownership() {
     Cycle c{};
     Fake hw;
@@ -157,6 +171,7 @@ int main() {
     preflight();
     preparationFailed();
     for (unsigned f = 0; f < 4; ++f) retry(f & 1u, f & 2u);
+    startsAfterDcs();
     ownership();
     std::puts("PL378 dual DSI + DPU scanout fault tests passed");
 }
