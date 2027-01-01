@@ -84,6 +84,7 @@ def protect_boot_wait(text):
     replace('#include "ArmCpuSleep.h"', '''#include "ArmCpuSleep.h"
 #include "Tb710fuBootWait.h"
 extern "C" int tb710fu_lpm_entry_ok(void);
+extern "C" int tb710fu_lpm_pmic_isolated(void);
 extern "C" int tb710fu_lpm_fallback(void);''')
     replace('  bool tickSuspended;\n};', '''  bool tickSuspended;
   TbSleep::WaitMark mark; // persistent copy, never a pointer to the pre-reset stack
@@ -127,7 +128,7 @@ extern "C" void tb710fu_boot_wait_read(TbSleep::BootWait *out)
   const auto tbLive = [&] () {
     if (forcedSpi != 513u || forcedSpi / 32u >= words ||
         !(keep[forcedSpi / 32u] & (1u << (forcedSpi % 32u)))) return false;
-    return (armcpu_gic_spi_status (forcedSpi) & 2u) &&
+    return !tb710fu_lpm_pmic_isolated () && armcpu_gic_spi_status (forcedSpi) == 2u &&
            (read64 (gDist, 0x6000 + 8 * forcedSpi) & 0xff80ffffffULL) == gBootAffinity;
   };
   // A failed transition must not leave a nearly uninterruptible WFI,
@@ -153,14 +154,17 @@ extern "C" void tb710fu_boot_wait_read(TbSleep::BootWait *out)
       !tbSynced || !tbLive () ? Block::LostWake :
       st.cpu_off_failures != gTbCpuOffBase ? Block::CpuOff :
       !deepState || !board || !board->prepare || !board->restore || !board->should_wake ||
-      gCounterHz < 10u || tb710fu_lpm_entry_ok () != 1 ? Block::LpmVeto : Block::None;
+      gCounterHz < 10u ? Block::LpmVeto : Block::None;
     tbWait.block = veto;
     if (veto != Block::None) tbAbort = !tbFallback (veto);
   }''')
     replace('  for (;;) {\n    if (deepState != 0) {', '''  for (;;) {
     if (tbAbort) { reason = ArmcpuWakeStorm; break; }
-    if (deepState && (st.cpu_off_failures != gTbCpuOffBase || !tbLive ())) {
-      if (!tbFallback (st.cpu_off_failures != gTbCpuOffBase ? Block::CpuOff : Block::LostWake)) {
+    if (deepState) {
+      const Block veto = st.cpu_off_failures != gTbCpuOffBase ? Block::CpuOff :
+        tb710fu_lpm_entry_ok () != 1 ? Block::LpmVeto :
+        !tbLive () ? Block::LostWake : Block::None;
+      if (veto != Block::None && !tbFallback (veto)) {
         reason = ArmcpuWakeStorm;
         break;
       }
@@ -385,7 +389,14 @@ def transform_armcpu(text):
          '    return;\n'
          '  }\n'
          '  const uint64_t tickTicks = board != nullptr && board->tick != nullptr && board->tick_s != 0 ? uint64_t (board->tick_s) * gCounterHz : 0;',
-         '  const uint32_t forcedSpi = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '  // Never reinstate a quarantined shared PMIC SPI, even for ordinary WFI.\n'
+         '  const bool isolated = tb710fu_lpm_pmic_isolated () != 0;\n'
+         '  if (isolated && words > 513u / 32u) {\n'
+         '    saved[513u / 32u] &= ~(1u << (513u % 32u));\n'
+         '    keep[513u / 32u] &= ~(1u << (513u % 32u));\n'
+         '  }\n'
+         '  const uint32_t candidate = __atomic_load_n (&gSleepForceWakeSpi, __ATOMIC_ACQUIRE);\n'
+         '  const uint32_t forcedSpi = isolated && candidate == 513u ? 0u : candidate;\n'
          '  if (forcedSpi >= 32u && forcedSpi < 1020u && (forcedSpi / 32u) < words) {\n'
          '    keep[forcedSpi / 32u] |= 1U << (forcedSpi % 32u);\n'
          '    write64 (gDist, 0x6000 + 8 * forcedSpi, gBootAffinity);\n'

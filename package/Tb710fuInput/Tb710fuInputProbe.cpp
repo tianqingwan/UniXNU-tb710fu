@@ -4249,7 +4249,7 @@ int checkStandbyPower(uint32_t intid)
         }
         uint8_t value = 0;
         const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
-        if (rc == 0 && (value & TB710FU_PON_GEN3_KPDPWR) != 0u) {
+        if (rc == 0 && value != 0xffu && (value & TB710FU_PON_GEN3_KPDPWR) != 0u) {
             __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
             return BoardTrace::confirm(intid,BoardTrace::Key);
         }
@@ -4257,8 +4257,7 @@ int checkStandbyPower(uint32_t intid)
         return 0;
     }
     if (intid == 240u) { // TLMM summary IRQ (Hall cover open)
-        if (gStandbyCoverClosed && gCoverPin.va != 0u &&
-            (tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
+        if (gStandbyCoverClosed && tb710fu_lpm_cover_open()) {
             __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
             return BoardTrace::confirm(intid,BoardTrace::Cover);
         }
@@ -4266,7 +4265,7 @@ int checkStandbyPower(uint32_t intid)
     }
     if (intid != 27u) return 0; // ArmCpu virtual timer PPI
     if (gStandbyCoverClosed && gCoverPin.va != 0u) {
-        if ((tb710fu_mmio_read32((const void *)gCoverPin.va, 4u) & 1u) != 0u) {
+        if (tb710fu_lpm_cover_open()) {
             if (++gStandbyCoverOpenCnt >= 2u) {
                 __atomic_store_n(&gWakeByCover, 1u, __ATOMIC_RELEASE);
                 return BoardTrace::confirm(intid,BoardTrace::PollCover);
@@ -4278,7 +4277,7 @@ int checkStandbyPower(uint32_t intid)
     uint8_t value = 0;
     const int rc = tb710fu_spmi_read8(&gSpmi, gKeys.pon_apid, TB710FU_PON_RT_STS, &value);
     // Wake on first valid hardware-debounced PON press (avoids missing short taps at 5 Hz).
-    if (rc != 0 || (value & TB710FU_PON_GEN3_KPDPWR) == 0u) return 0;
+    if (rc != 0 || value == 0xffu || (value & TB710FU_PON_GEN3_KPDPWR) == 0u) return 0;
     __atomic_store_n(&gWakeByPower, 1u, __ATOMIC_RELEASE);
     return BoardTrace::confirm(intid,BoardTrace::PollKey);
 }
@@ -5506,7 +5505,10 @@ extern "C" int tb710fu_lpm_cover_open(void)
 
 extern "C" int tb710fu_lpm_display_fault(void)
 {
-    return static_cast<int>(__atomic_load_n(&gDisplayFault, __ATOMIC_ACQUIRE));
+    // A later native brightness request can supersede our park. The last
+    // CPU may inspect these atomics but cannot issue an I2C transaction.
+    return __atomic_load_n(&gDisplayFault, __ATOMIC_ACQUIRE) ||
+           (__atomic_load_n(&gDisplayBusy, __ATOMIC_ACQUIRE) && !tb710fu_backlight_is_off());
 }
 
 extern "C" int tb710fu_rtc_get_utctime(uint64_t *sec, uint32_t *usec)

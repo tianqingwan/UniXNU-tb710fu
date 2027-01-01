@@ -13,7 +13,8 @@ static volatile uint32_t armcpu_sleep_deep[8];
 
 enum class Mode { Standby, Inline, Reset, Reject, Denied, Expire, NoContext, NoReset,
                   NoPmic, BadRoute, Lost, ErrorWake, CpuOff, CpuLate, Fast, Slow,
-                  Rollback, Mask, Lpi, Unarmed, NoGic, SyncFailed, Early };
+                  Rollback, Mask, Lpi, Unarmed, NoGic, SyncFailed, Early,
+                  Isolated, IsolatedDeep, Pending, LatePending, LateVeto };
 static Mode mode;
 constexpr uint32_t kVirtualTimerPpi = 27, ARMCPU_SMP_SLOT_MASK = 7, ARMCPU_PSCI_FN_CPU_SUSPEND = 0xc4000001;
 static uint32_t gDist, gSleepForceWakeSpi, gCoreOnlineMask, gSpiUsed, gBootLogicalId,
@@ -28,10 +29,13 @@ static void restoreGicAfterPowerdown(uint64_t *) {group1 = 0;}
 static uint64_t counter() {return now;}
 static bool waitClear(unsigned, unsigned, unsigned) {return mode != Mode::SyncFailed;}
 static void write32(unsigned, unsigned off, uint32_t value) {
+    if (mode == Mode::Isolated || mode == Mode::IsolatedDeep)
+        assert(off != 0x140 || !(value & 2u));
     if (off >= 0x180) enabled[(off-0x180)/4] &= ~value;
     else enabled[(off-0x100)/4] |= value;
 }
 static void write64(unsigned, unsigned off, uint64_t value) {
+    assert(mode != Mode::Isolated && mode != Mode::IsolatedDeep);
     assert(off == 0x6000 + 8*513);
     route = mode == Mode::BadRoute ? 0x80000000u : value;
 }
@@ -41,7 +45,8 @@ static uint64_t read64(unsigned, unsigned off) {
 }
 static uint32_t read32(unsigned, unsigned off) {
     if (off == 4) return 31;
-    if (off >= 0x200) return (pendingId == 513 && off == 0x240) ? 2u : 0u;
+    if (off >= 0x200) return ((pendingId == 513 || mode == Mode::Pending ||
+                              (mode == Mode::LatePending && calls)) && off == 0x240) ? 2u : 0u;
     assert(off >= 0x100 && off < 0x180);
     return enabled[(off-0x100)/4];
 }
@@ -54,16 +59,20 @@ static void prepare() {
 }
 static void restore() {assert(!restored++); gSleepWakeAfterS = 0;}
 static int shouldWake(uint32_t id) {
-    return (id == 513 && mode != Mode::Mask) || (id == 27 && mode == Mode::Standby);
+    return (id == 513 && mode != Mode::Mask) ||
+           (id == 27 && (mode == Mode::Standby || mode == Mode::Isolated));
 }
+static int tb710fu_lpm_pmic_isolated() {return mode == Mode::Isolated || mode == Mode::IsolatedDeep;}
 static int tb710fu_lpm_entry_ok() {
     assert(prepared && !released);
+    if (mode == Mode::LateVeto && calls) return 0;
     return mode != Mode::Denied && mode != Mode::Rollback;
 }
 static int tb710fu_lpm_fallback() {assert(prepared && !released++); return mode == Mode::Rollback;}
 static void modelWfi() {
     assert(group1 && ++waits <= 20 && deadline != ARMCPU_SLEEP_NEVER && deadline > now);
-    assert(mode == Mode::Standby || released);
+    assert(mode == Mode::Standby || mode == Mode::Isolated || released);
+    if (tb710fu_lpm_pmic_isolated()) assert(!(enabled[16]&2u));
     assert(deadline - now <= gCounterHz / 10);
     now = deadline;
     pendingId = 27;
@@ -74,7 +83,7 @@ static int64_t psciCall(bool, unsigned, unsigned state, uint64_t entry, unsigned
     assert(state == gSleepPsciState && entry == gSleepResetEntry && gSleepDeepPending);
     assert(deadline == armcpu_sleep_deadline(1, gSleepWakeAfterS, gCounterHz));
     switch (mode) {
-        case Mode::Fast: ++now; return 0;
+        case Mode::LateVeto: case Mode::LatePending: case Mode::Fast: ++now; return 0;
         case Mode::Slow: now += gCounterHz / 100; return 0;
         case Mode::Lost: enabled[16] = 0; return 0;
         case Mode::CpuLate: ++armcpu_sleep_stats.cpu_off_failures; return 0;
@@ -107,6 +116,7 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     pendingId = 1023;
     std::memset(enabled, 0, sizeof(enabled));
     enabled[11] = 0x1000;
+    if (test == Mode::Isolated) enabled[16]=2u; // stale enable snapshot
     gCounterHz = 19200000;
     deadline = ARMCPU_SLEEP_NEVER;
     now = 1;
@@ -116,7 +126,8 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     gSleepResetEntry = test == Mode::NoReset ? 0 : 4096;
     gSleepForceWakeSpi = test == Mode::NoPmic || test == Mode::Unarmed ? 0 : 513;
     gSleepBoard = test == Mode::Unarmed ? nullptr : &board;
-    gSleepPsciState = test == Mode::Standby ? 0 : test == Mode::Reset ? 0x40000004 : 0x0100c344;
+    gSleepPsciState = test == Mode::Standby || test == Mode::Isolated ? 0 :
+                      test == Mode::Reset ? 0x40000004 : 0x0100c344;
     const unsigned wake = test == Mode::Expire ? 1 : test == Mode::Reset || test == Mode::Inline ? 15 : 0;
     gSleepWakeAfterS = wake;
     BootWait pre{}, post{};
@@ -132,6 +143,9 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     assert(deadline == ARMCPU_SLEEP_NEVER && armcpu_sleep_stats.phase == 5 && !group1);
     assert(enabled[11] == 0x1000 && !enabled[16]);
     assert(calls == expectedCalls && calls == d.attempts && d.powerdowns == (test == Mode::Reset));
+    if (waits != expectedWaits || post.last.wfi != waits || post.last.block != why)
+        fprintf(stderr, "mode=%u waits=%u/%u expected=%u block=%u expected=%u\n",
+                unsigned(test), waits, post.last.wfi, expectedWaits, unsigned(post.last.block), unsigned(why));
     assert(waits == expectedWaits && post.last.wfi == waits && post.last.block == why);
     if (test == Mode::NoGic || test == Mode::Unarmed) {
         assert(!prepared && !restored && !released); return;
@@ -141,6 +155,8 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     assert(prepared && restored && released == (why != Block::Disabled && why != Block::None));
     if (waits) assert(post.last.periodic);
     if (test == Mode::Mask) assert(armcpu_sleep_stats.masked == 1);
+    if (test == Mode::Pending || test == Mode::LatePending)
+        assert(armcpu_sleep_stats.last_reason == ArmcpuWakeSource && armcpu_sleep_stats.last_intid == 513);
     if (test == Mode::Rollback || test == Mode::Lpi) assert(armcpu_sleep_stats.last_reason == ArmcpuWakeStorm);
     if (test == Mode::ErrorWake || test == Mode::Reject || test == Mode::Expire) assert(d.errors == 1);
     const char *path = d.path(post.last.wfi, isFallback(why));
@@ -173,5 +189,10 @@ int main() {
     exercise(Mode::Inline,Block::None,1,0);
     exercise(Mode::Early,Block::None,1,0);
     exercise(Mode::Reset,Block::None,1,0);
-    puts("PASS 23 PL377 generated waits including fallback, timer deadline, reset and restore");
+    exercise(Mode::Isolated,Block::Disabled,0,1);
+    exercise(Mode::IsolatedDeep,Block::LostWake,0,20);
+    exercise(Mode::Pending,Block::LostWake,0,1);
+    exercise(Mode::LatePending,Block::LostWake,1,1);
+    exercise(Mode::LateVeto,Block::LpmVeto,1,20);
+    puts("PASS 28 generated waits including isolation, pending, late veto, reset and restore");
 }

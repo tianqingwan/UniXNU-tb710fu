@@ -139,7 +139,8 @@ class Evidence(unittest.TestCase):
     def test_timer(self):
         a, b = inputs()
         a = alter(a, [("depth=3", "depth=0"), ("wake=2", "wake=0"), ("psci_inline", "wfi"),
-                      ("reason=1 intid=513", "reason=2 intid=27"), ("0x100c344", "0"),
+                      ("reason=1 intid=513", "reason=2 intid=27"), ("cancel=0 reason=1", "cancel=0 reason=2"),
+                      ("0x100c344", "0"),
                       ("attempts=1", "attempts=0"), ("inline_returns=1", "inline_returns=0"),
                       ("periodic=0 wfi=0", "periodic=1 wfi=140"), ("att=1", "att=0"),
                       ("inl=1", "inl=0"), ("final_irq=513 confirmed=2", "final_irq=4294967295 confirmed=0")])
@@ -151,6 +152,10 @@ class Evidence(unittest.TestCase):
     def test_wrong_rtc(self):
         a, b = inputs()
         for err in (("alm=536/0/0","alm=535/0/0"), ("gic513=2","gic513=0"),
+                    ("alm=536/0/0", ""), ("alm=536/0/0", "alm=536/0/0 alm=999/0/0"),
+                    ("alarm_irq=536", "alarm_irq=1234"), ("pon_irq=533", "pon_irq=536"),
+                    ("pon_ee=0", "pon_ee=1"), ("pdc1=c","pdc1=0"), ("pdc1=c","pdc1=4"),
+                    ("pdc1=c", "pdc1=ffffffff"), ("gic513=2","gic513=3"),
                     ("wake_after_s=15","wake_after_s=0"), ("confirmed=2","confirmed=0")):
             r = t.report(alter(a, [err]), b)
             self.assertTrue(r["issues"])

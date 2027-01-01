@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Read PL378 state or replay PL377/378 JSON. Never change settings or request sleep.
+"""Read PL379 state or replay PL377–379 JSON. Never change settings or request sleep.
 
 A clean decode is not a sleep verdict. Guest reset, firmware residency, IRQ
 confirmation and peripheral observations are intentionally separate.
@@ -142,12 +142,38 @@ def guest(raw, old, cpu, pm, ev, depth, r):
             and (depth or (wfi and periodic)), "PSCI error or fallback")
 
 
+def pmic_stats(text):
+    """Require a single PMIC block. The version is not a PDC enable readback."""
+    blocks = re.findall(r"\bpmic=\(([^()]*)\)", text)
+    require(len(blocks) == 1 and re.findall(r"\bspi513=(\S+)", text) == ["2"],
+            "missing, ambiguous or pending SPI 513")
+    pmic = fields(blocks[0])
+    require(n(pmic, "rdy") == 1 and not n(pmic, "att") and not n(pmic, "st") and
+            0x30200 <= n(pmic, "pdc") < MASK and pmic["key"] == "533/0" and
+            pmic["alm"] == "536/0/0", "PMIC not armed, storm or wrong APID/owner")
+    return pmic
+
+
+def check_route(routes, spmi):
+    # wake_routes prints PDC config with %x, without a 0x prefix. This board
+    # uses per-pin enable bit 3 and level-high trigger 4, unlike older banked PDCs.
+    cfg = routes["pdc1"]
+    require(n(routes, "pdc_valid") == 1 and re.fullmatch(r"[a-fA-F0-9]{1,8}", cfg)
+            and int(cfg, 16) & 15 == 12 and n(routes, "gic513") == 2,
+            "unverified PDC or pending/disabled SPI 513")
+    require(n(spmi, "valid") == 1 and n(spmi, "pon_irq") == 533 and n(spmi, "alarm_irq") == 536
+            and not n(spmi, "pon_ee") and not n(spmi, "alarm_ee"), "unverified SPMI routes")
+
+
 def wake(raw, cpu, ev, c, tr, routes, spmi, r):
     seconds, depth, source = n(c, "wake_s"), n(c, "depth"), n(tr, "confirmed")
     reason, irq = n(cpu, "reason"), n(cpu, "intid")
     r.update(first_irq=n(tr, "first_irq"), final_irq=n(tr, "final_irq"), polls=n(tr, "polls"))
     require(tr["status"] == "restored" and seconds == n(ev, "wake_after_s") and
             0 <= seconds <= 86400, "stale wake record")
+    if r["guard"]:
+        pmic = pmic_stats(raw["lpm_stats"])
+        require(n(pmic, "w") == n(c, "wake"), "PMIC wake mismatch")
     if reason == 2:
         require(irq == 27 and not source and n(tr, "final_irq") == MASK and not n(c, "wake"),
                 "unconfirmed timer")
@@ -162,14 +188,10 @@ def wake(raw, cpu, ev, c, tr, routes, spmi, r):
     else:
         require(n(c, "wake") == (source if source <= 2 else 0), "PMIC mismatch")
     if source in (1, 2):
-        child = "alarm" if source == 2 else "pon"
-        require(n(routes, "pdc_valid") == 1 and n(routes, "gic513") & 2 and
-                n(spmi, "valid") == 1 and n(spmi, child+"_ee") == 0 and
-                n(spmi, child+"_irq") >= 0, "unverified PMIC route")
-        match = re.search(r"\b" + ("alm" if source == 2 else "key") + r"=(\d+)/([-\d/]+)", raw["lpm_stats"])
-        if match:
-            require(int(match[1]) == n(spmi, child+"_irq") and
-                    match[2] == ("0/0" if source == 2 else "0"), "child APID mismatch")
+        check_route(routes, spmi)
+        name, expected = ("alm", "536/0/0") if source == 2 else ("key", "533/0")
+        require(re.findall(r"\b"+name+r"=([^\s)]+)", raw["lpm_stats"]) == [expected],
+                "missing, ambiguous or mismatched child APID")
     r.update(wake=confirmed, rtc=source == 2)
     require((source == 2) == bool(seconds and depth), "unexpected timed wake")
 
@@ -255,16 +277,47 @@ def participation(raw, seq, r):
                 "admitted without required gates")
 
 
+def guarded_cycle(raw, c, r):
+    """Decode guard v1 without promoting historical or partial records."""
+    if "lpm_journal" not in raw:
+        return
+    j = fields(raw["lpm_journal"])
+    if "guard" not in j:
+        r["unknown"].append("guard")
+        return
+    require(n(j, "guard") == 1 and n(j, "seq") == r["seq"], "wrong guard or sequence")
+    keys = ("stage", "arm_done", "armed_rc", "rtc_start", "rtc_now", "rtc_goal", "checks",
+            "reject", "failed_at", "hcs", "parked", "gated", "irq_bits")
+    g = r["guard"] = {key: n(j, key) for key in keys}
+    require(g["stage"] == 6 and not any(g[k] for k in ("failed_at", "parked", "gated", "reject")),
+            "incomplete or failed recovery")
+    require(r["cohort"] and not any(n(j, k) for k in ("fault", "poison", "undo", "veto"))
+            and n(j, "open") == 1, "missing cohort or unsafe final status")
+    require(n(j, "requested") == r["depth"]*100000+r["wake_s"] and
+            n(j, "wake") == n(c, "wake"), "journal request or wake mismatch")
+    if r["depth"] and r["ufs"]:
+        require(0 < g["hcs"] < MASK and g["hcs"] & 11 == 11, "UFS link not restored")
+    if r["depth"] == 3 and r["wake_s"]:
+        require((r["tier"], r["ufs"], n(c, "votes")) == (1, 2, 3), "unexpected E3 vote profile")
+        require(g["irq_bits"] == 2, "RTC child missing, ambiguous or unreadable")
+        require(g["arm_done"] == 1 and not g["armed_rc"] and
+                1 <= g["rtc_start"] <= g["rtc_now"] <= g["rtc_goal"]-2 and
+                g["rtc_start"] + r["wake_s"] == g["rtc_goal"] <= MASK and
+                1 <= g["checks"] == n(j, "att") <= MASK, "invalid RTC arm or final checks")
+
+
 def scanout(raw, old):
     # GOP and input mode counters have their own epochs. Only compare GOP
     # with GOP. Never infer that the actual pixels were seen by the user.
     text = raw["sleep_scanout"]
     suspend, resume = text.split(" | ", 1)
-    ok = "sus dcs28=1 sc=1" in suspend and "res dcs29=1 sc=1" in resume
+    ok = suspend.startswith("sus dcs28=1 sc=1 ") and resume.startswith("res dcs29=1 sc=1 ")
     if " seq=" not in resume and " prepared=" not in resume:
         return dict(driver="legacy_ok" if ok else "failed", paired=False)
     def metrics(s):
-        return {k: int(v) for k, v in re.findall(r"\b(seq|prepared|ready|faults|tries|ack28|ack29)=(\d+)", s)}
+        pairs = re.findall(r"\b(seq|prepared|ready|faults|tries|ack28|ack29)=([^\s]+)", s)
+        require(len(dict(pairs)) == len(pairs), "duplicate scanout field")
+        return {k: int(v) for k, v in pairs}
     a = metrics(resume)
     paired = False
     if old is not None:
@@ -279,7 +332,8 @@ def scanout(raw, old):
 def standby(raw, old, seq):
     s = fields(raw["standby_status"])
     require(n(s, "v") == n(s, "ready") == 1 and n(s, "will") == seq and
-            not n(s, "setup_err") and n(s, "phase") == 5, "invalid PM stage")
+            not n(s, "setup_err") and n(s, "phase") == 5 and not n(s, "off") and
+            n(s, "reason") == n(fields(raw["sleep_cpu"]), "reason"), "invalid PM stage or backlight")
     if old is not None:
         b = fields(old["standby_status"])
         require(n(b, "will")+1 == seq and n(s, "cancel") == n(b, "cancel") and
@@ -290,9 +344,8 @@ def standby(raw, old, seq):
 
 def progress(raw, old, key, counters):
     a, b = fields(raw[key]), fields(old[key])
-    result = {name: n(a, name) - n(b, name) for name in counters}
-    require(min(result.values()) >= 0, "counter reset")
-    return result
+    require(all(0 <= n(b, k) <= n(a, k) for k in counters), "counter reset")
+    return {name: n(a, name) - n(b, name) for name in counters}
 
 
 def battery(raw, old, elapsed):
@@ -316,7 +369,7 @@ def report(item, before=None, *, expected_kernel=None):
     """Return independently validated evidence; None denotes unavailable data."""
     recovery = dict(pm="unknown", scanout=None, standby=None, touch=None, panel=None)
     r = dict(issues=[], unknown=[], paired=False, status="invalid", guest=None, reset=None,
-             wake=None, rtc=None, battery=None, recovery=recovery, cohort=None,
+             wake=None, rtc=None, battery=None, recovery=recovery, cohort=None, guard=None,
              firmware=dict(apss=None, adsp=None), rpmh=dict(cxsd=None, ddr=None, aosd=None))
 
     def check(key, test):
@@ -355,7 +408,8 @@ def report(item, before=None, *, expected_kernel=None):
     if r["depth"] in range(len(STATES)):
         r["state"] = ("WFI", "C4", "D4", "E3")[r["depth"]]
     check("cohort", lambda: participation(raw, seq, r))
-    if r["undo"] or r["blocked"]:
+    check("guard", lambda: guarded_cycle(raw, c, r))
+    if r["undo"] or r["blocked"] or (r["guard"] or {}).get("stage") == 8:
         recovery["pm"] = "failed"
     if r["enter"] != 1:
         r["issues"].append("no completed wait")
@@ -366,6 +420,8 @@ def report(item, before=None, *, expected_kernel=None):
     check("guest", lambda: guest(raw, old, cpu, pm, ev, r["depth"], r))
     check("wake", lambda: wake(raw, cpu, ev, c, tr, data["wake_routes"], data["wake_spmi"], r))
     check("pm", lambda: restore(c, cpu, r))
+    if (r["guard"] or {}).get("stage") == 8:
+        recovery["pm"] = "failed"
     window = check("timing", lambda: timing(pm, ev))
     if window:
         us, elapsed = window
@@ -386,6 +442,8 @@ def report(item, before=None, *, expected_kernel=None):
         recovery["scanout"] = check("scanout", lambda: scanout(raw, old))
         if (recovery["scanout"] or {}).get("driver") == "failed":
             r["issues"].append("scanout recovery failed")
+        elif r["guard"] and (recovery["scanout"] or {}).get("faults"):
+            r["issues"].append("scanout reported faults")
     if "standby_status" in raw:
         recovery["standby"] = check("standby", lambda: standby(raw, old, seq))
     if old is not None:
@@ -395,6 +453,8 @@ def report(item, before=None, *, expected_kernel=None):
                 recovery[group] = check(group, lambda: progress(raw, old, key, counters))
                 if (recovery[group] or {}).get(counters[-1]):
                     r["issues"].append(group + " errors increased")
+                if r["guard"] and recovery[group] and not recovery[group][counters[0]]:
+                    r["issues"].append(group + " progress unconfirmed")
         if window and recovery["standby"] and "sleep_drain" in raw and "power" in raw:
             try:
                 r["battery"] = battery(raw, old, elapsed)

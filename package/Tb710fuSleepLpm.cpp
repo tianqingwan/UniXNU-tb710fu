@@ -108,24 +108,30 @@ struct RpmhVote {
 };
 
 struct SleepVoteTable {
-    static constexpr uint32_t kCap = 32u;
+    static constexpr uint32_t kCap = kSetsEach * kPerSet;
     RpmhVote v[kCap];
     uint32_t count;
+    bool invalid;
 
-    void clear() { count = 0u; }
+    void clear() { count = 0u; invalid = false; }
     int add(uint32_t addr, uint32_t s, uint32_t w) {
-        if (!addr) return -1;
+        if (!addr || addr == UINT32_MAX) { invalid = true; return -1; }
         for (uint32_t i = 0u; i < count; ++i) {
             if (v[i].addr == addr) {
-                v[i].sleepVal = s;
-                v[i].wakeVal = w;
+                if (v[i].sleepVal != s || v[i].wakeVal != w) { invalid = true; return -1; }
                 return static_cast<int>(i);
             }
         }
-        if (count >= kCap) return -28;
+        if (count >= kCap) { invalid = true; return -28; }
         v[count] = {addr, s, w};
         return static_cast<int>(count++);
     }
+};
+
+// Per-attempt overlay. Never cache a sampled active command in a boot template.
+struct WakeVotes {
+    uint32_t value[SleepVoteTable::kCap];
+    uint32_t known, seq;
 };
 
 IOMemoryMap *gStatsMap = nullptr;
@@ -140,7 +146,11 @@ uint32_t gCmdDbFoundRail = 0u;
 SleepVoteTable gDdrTable = {};
 SleepVoteTable gBusTable = {};
 SleepVoteTable gFullTable = {};
+// Only the masked PM owner touches this overlay. Each attempt replaces all
+// used entries from the selected immutable template before applying samples.
+WakeVotes gArmedWake = {};
 uint32_t gWakeKnownCount = 0u;
+uint32_t gWakeTemplateCount = 0u;
 
 volatile int gSleepDepth = 0;       // actual setting while the PM transaction is active
 volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
@@ -236,7 +246,7 @@ struct LpmExclusive {
 };
 enum Veto : unsigned { LpmNone, LpmRoute, LpmAlarm, LpmCpuVote, LpmMapping, LpmPark, LpmOsi, LpmTcs, LpmCpuFallback, LpmCancelled, LpmPoison, LpmCpuOff,
                        LpmDisplay, LpmLid, LpmContext, LpmExpired, LpmGpu, LpmAudio, LpmAdsp, LpmCohort };
-enum Rollback : unsigned { LpmVotes=1, LpmCoord=2, LpmLink=4, LpmRtc=8, LpmDeadline=16 };
+enum Rollback : unsigned { LpmVotes=1, LpmCoord=2, LpmLink=4, LpmRtc=8, LpmDeadline=16, LpmKey=32 };
 struct SubSample {
     uint64_t enter, leave, ticks;
     uint32_t count, type;
@@ -246,6 +256,10 @@ struct SubSample {
 struct Cycle {
     unsigned seq, requested, depth, tier, ufs, seconds, entered, veto, undo, wake;
     unsigned prepared, required, ready, known, awake;
+    unsigned rtcStart, rtcNow, rtcGoal, checks, reject, irqBits;
+    int armRc;
+    bool armDone;
+    uint64_t armTicks;
     bool ok, osi, deadline, tables, armed;
     uint32_t lo, hi;
     uint64_t begin, end;
@@ -394,7 +408,7 @@ void spmiArmSrc(PmicSrc &s) {
 // stopped, including after a timeout or a partial programming operation.
 enum { FreeAlarm, EditingAlarm, OwnAlarm, LostAlarm };
 unsigned gAlarmState;
-struct Comparator { uint32_t target; uint8_t ctrl, data[4]; } gCmp{};
+struct Comparator { uint32_t start, target; uint8_t ctrl, data[4]; } gCmp{};
 bool alarmMatches() {
     for (unsigned i=0;i<4;++i) {
         uint8_t v=0;
@@ -411,14 +425,22 @@ bool clockRead(uint32_t &now) {
             now|=uint32_t(v)<<(8*i);
         }
         uint8_t low=0;
-        if (!spmiRead8(gPmicClock.obs,0x48u,&low) && low==uint8_t(now)) return true;
+        if (!spmiRead8(gPmicClock.obs,0x48u,&low) && low==uint8_t(now) && now!=UINT32_MAX) return true;
     }
     return false;
+}
+bool clearChild(const PmicSrc &s) {
+    wr32(s.chn,kSpmiIrqClear,s.bit);
+    uint8_t latch=0;
+    if (spmiWrite8(s.chn,0x14u,s.bit) || spmiRead8(s.obs,0x18u,&latch) || (latch&s.bit))
+        return false;
+    const uint32_t status=rd32(s.chn,kSpmiIrqStatus);
+    return status<0xffu && !(status&s.bit);
 }
 bool releaseAlarm(unsigned changed,bool started) {
     auto &a=gPmicAlarm;
     uint8_t v=0;
-    if (spmiRead8(a.obs,0x46u,&v) || (v&0x7fu)!=gCmp.ctrl || (!started && (v&0x80u))) return false;
+    if (spmiRead8(a.obs,0x46u,&v) || v==255 || (v&0x7fu)!=gCmp.ctrl || (!started && (v&0x80u))) return false;
     for (unsigned i=0;i<4;++i) {
         uint8_t byte=0;
         if (spmiRead8(a.obs,uint8_t(0x40+i),&byte)) return false;
@@ -427,10 +449,9 @@ bool releaseAlarm(unsigned changed,bool started) {
     }
     if (started) {
         if ((v&0x80u) && spmiWrite8(a.chn,0x46u,gCmp.ctrl)) return false;
-        if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl || spmiRead8(a.obs,0x48u,&v)) return false;
+        if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl || spmiRead8(a.obs,0x48u,&v) || v==255) return false;
         if ((v&1u) && spmiWrite8(a.chn,0x48u,uint8_t(v&~1u))) return false;
-        wr32(a.chn,kSpmiIrqClear,a.bit);
-        if (spmiWrite8(a.chn,0x14u,a.bit)) return false;
+        if (spmiRead8(a.obs,0x48u,&v) || (v&1u) || !clearChild(a)) return false;
     }
     for (unsigned i=0;i<changed;++i) {
         if (spmiRead8(a.obs,0x46u,&v) || v!=gCmp.ctrl ||
@@ -465,7 +486,8 @@ int spmiAlarmSet(uint32_t seconds) {
         spmiRead8(a.obs,0x48u,&v) || (v&1u) || spmiRead8(a.obs,0x18u,&v) || v ||
         spmiRead8(a.obs,0x15u,&v) || v!=a.bit || rd32(a.chn,kSpmiIrqStatus) ||
         rd32(a.chn,kSpmiAccEnable)!=1u || spmiRead8(gPmicClock.obs,0x46u,&v) || !(v&0x80u) ||
-        !clockRead(now) || !now || UINT32_MAX-now<seconds) return fail(0);
+        v==255 || gCmp.ctrl==0x7fu || !clockRead(now) || !now || UINT32_MAX-now<=seconds) return fail(0);
+    gCmp.start=now;
     gCmp.target=now+seconds;
     for (unsigned i=0;i<4;++i)
         if (spmiRead8(a.obs,uint8_t(0x40+i),gCmp.data+i)) return fail(0);
@@ -514,11 +536,18 @@ bool foreignPending() {
     return false;
 }
 
+// Reject bus-fill patterns before masking. A sibling can share an APID,
+// but only the owned child may ever be acknowledged.
+uint32_t ownedPending(const PmicSrc &source) {
+    const uint32_t status=rd32(source.chn,kSpmiIrqStatus);
+    return status>=0xffu ? 0u : status & source.bit;
+}
+
 void onPmicIrq(void *) {
     gPmicIrqs = gPmicIrqs + 1u;
     uint32_t k = 0u, a = 0u;
     if (gPmicKey.rc == 0 && gPmicKey.chn) {
-        k = rd32(gPmicKey.chn, kSpmiIrqStatus) & gPmicKey.bit;
+        k = ownedPending(gPmicKey);
         if (k) {
             wr32(gPmicKey.chn, kSpmiIrqClear, k);
             (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(k));
@@ -526,7 +555,7 @@ void onPmicIrq(void *) {
         }
     }
     if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
-        if ((rd32(gPmicAlarm.chn,kSpmiIrqStatus)&gPmicAlarm.bit) && alarmFired() && spmiAlarmOff()) {
+        if (ownedPending(gPmicAlarm) && alarmFired() && spmiAlarmOff()) {
             a=gPmicAlarm.bit;
             gPmicAlarmHits=gPmicAlarmHits+1u;
         }
@@ -538,9 +567,9 @@ void onPmicIrq(void *) {
         const uint32_t run = gPmicIdleRun + 1u;
         gPmicIdleRun = run;
         if (run >= 32u) {
-            (void)armcpu_spi_mask(kWakeSpiPmic, true);
-            gPmicStorm = 1u;
+            __atomic_store_n(&gPmicStorm,1u,__ATOMIC_RELEASE);
             gPmicArmed = false;
+            (void)armcpu_spi_mask(kWakeSpiPmic, true);
         }
     }
 }
@@ -597,16 +626,20 @@ bool ensurePmicIrqInited() {
     if (!gIntrVa || !gPdcVa) return false;
 
     if (gPmicKey.apid<0) return false;
-    spmiArmSrc(gPmicKey);
-    spmiArmSrc(gPmicAlarm);
     gPdcVer = rd32(gPdcVa, kPdcVersion);
     const uint32_t was = rd32(gPdcVa, kPdcCfg1);
     if (gPdcVer==UINT32_MAX || !gPdcVer || was==UINT32_MAX) return false;
+    spmiArmSrc(gPmicKey);
+    if (gPmicKey.rc) return false;
+    spmiArmSrc(gPmicAlarm);
+    if (foreignPending()) return false;
     if (gPdcVer >= kPdcEnableInConfig) {
         wr32(gPdcVa, kPdcCfg1, (was & ~0xfu) | (1u << 3) | kPdcLevelHigh);
     } else {
+        const uint32_t bank=rd32(gPdcVa,kPdcBank0);
+        if (bank==UINT32_MAX) return false;
         wr32(gPdcVa, kPdcCfg1, kPdcLevelHigh);
-        wr32(gPdcVa, kPdcBank0, rd32(gPdcVa, kPdcBank0) | (1u << 1));
+        wr32(gPdcVa, kPdcBank0, bank | (1u << 1));
     }
     if (foreignPending()) return false;
     gPmicAttachRc = armcpu_spi_attach(kWakeSpiPmic, false, onPmicIrq, nullptr, &gPmicSpiRb, &gPmicSpiRouter);
@@ -684,17 +717,19 @@ bool ensureRpmhInited() {
         if (addr) {
             if (b.ddrOnly) (void)gDdrTable.add(addr, kVoteNone, b.wake);
             (void)gBusTable.add(addr, kVoteNone, b.wake);
-            if (gFullTable.add(addr, kVoteNone, b.wake) >= 0) ++gCmdDbFoundBus;
+            (void)gFullTable.add(addr, kVoteNone, b.wake);
         }
     }
+    gCmdDbFoundBus = gFullTable.count;
     for (const auto &r : kRails) {
         const uint32_t addr = findCmdDbAddr(copy, kCmdDbSize, r.name);
         if (addr) {
-            if (gFullTable.add(addr, r.sleepVal, r.wakeVal) >= 0) ++gCmdDbFoundRail;
+            (void)gFullTable.add(addr, r.sleepVal, r.wakeVal);
         }
     }
+    gCmdDbFoundRail = gFullTable.count - gCmdDbFoundBus;
     IOFreeData(copy, kCmdDbSize);
-    if (gDdrTable.count != 3u) return false;
+    if (gDdrTable.invalid || gDdrTable.count != 3u) return false;
 
     if (gRscMap && gRscVa) {
         gRpmhReady = true;
@@ -705,7 +740,10 @@ bool ensureRpmhInited() {
     if (rscMem) rscMem->release();
     if (!gRscMap) return false;
     gRscVa = reinterpret_cast<volatile uint8_t *>(gRscMap->getVirtualAddress());
-    gRscLayout = qcom_rsc_layout(rd32(gRscVa, 0u));
+    if (!gRscVa) return false;
+    const uint32_t drv = rd32(gRscVa, 0u);
+    if (drv == UINT32_MAX) return false;
+    gRscLayout = qcom_rsc_layout(drv);
     gRpmhReady = true;
     return true;
 }
@@ -722,37 +760,80 @@ inline void spinUs(uint32_t us) {
     while ((qtimerTicks() - start) < span) {}
 }
 
-// Snapshot the latest active TCS 0..2 votes so wake TCS restores exact active levels.
-void snapshotWakeVotes(SleepVoteTable &tbl) {
-    if (!gRpmhReady || !gRscVa) return;
+// Active sets are transient. The ordinary completion path clears cmd_enable
+// but leaves old payloads in the slots. Only stable, enabled writes count.
+// No ordering can be inferred across two sets voting for the same address.
+int snapshotWakeVotes(const SleepVoteTable &tbl, WakeVotes &wake) {
+    static_assert(SleepVoteTable::kCap <= 32u, "wake vote bitmap");
+    if (!gRpmhReady || !gRscVa || tbl.invalid || !tbl.count ||
+        tbl.count > SleepVoteTable::kCap) return -18;
     const QcomRscLayout &l = gRscLayout;
-    uint32_t known = 0u;
+    uint32_t seen = 0u, cleared = 0u;
+    wake.known = 0u;
+    for (uint32_t i = 0; i < tbl.count; ++i) wake.value[i] = tbl.v[i].wakeVal;
     for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        const uint32_t at = kRscTcs + l.tcs_stride * t;
+        const uint32_t enabled = rd32(gRscVa, at + l.cmd_enable);
+        if (!enabled) continue;
+        if ((enabled >> kPerSet) || rd32(gRscVa, at + l.status) != 1u) return -16;
         for (uint32_t c = 0u; c < kPerSet; ++c) {
-            const uint32_t cmd = kRscTcs + l.tcs_stride * t + l.cmd_stride * c;
+            if (!(enabled & (1u << c))) continue;
+            const uint32_t cmd = at + l.cmd_stride * c;
+            const uint32_t msg = rd32(gRscVa, cmd + l.cmd_msgid);
             const uint32_t addr = rd32(gRscVa, cmd + l.cmd_addr);
             const uint32_t data = rd32(gRscVa, cmd + l.cmd_data);
-            if (!addr) continue;
+            if (!addr || addr == UINT32_MAX || data == UINT32_MAX || msg == UINT32_MAX ||
+                msg != rd32(gRscVa, cmd + l.cmd_msgid) || addr != rd32(gRscVa, cmd + l.cmd_addr) ||
+                data != rd32(gRscVa, cmd + l.cmd_data)) return -18;
+            if ((msg & ~kMsgAnswer) != kMsgWrite) continue;
             const uint32_t kind = addr >> 16;
             if (kind != 3u && kind != 5u) continue;
-            if (kind == 5u && (data & (1u << 29)) == 0u) continue; // BCM_TCS_CMD_VALID
             for (uint32_t i = 0u; i < tbl.count; ++i) {
                 if (tbl.v[i].addr == addr) {
-                    tbl.v[i].wakeVal = (kind == 5u) ? (data | (1u << 30)) : data;
-                    ++known;
+                    const uint32_t bit = 1u << i;
+                    // A cleared BCM vote has no active level to restore.
+                    // An enabled clear and an enabled raise conflict too.
+                    if (kind == 5u && !(data & (1u << 29))) {
+                        if (seen & bit) return -18;
+                        cleared |= bit;
+                        break;
+                    }
+                    if (cleared & bit) return -18;
+                    const uint32_t value = kind == 5u ? data | (1u << 30) : data;
+                    if (seen & bit) {
+                        if (wake.value[i] != value) return -18;
+                    } else {
+                        wake.value[i] = value;
+                        seen |= bit;
+                        ++wake.known;
+                    }
                     break;
                 }
             }
         }
+        if (rd32(gRscVa, at + l.cmd_enable) != enabled ||
+            rd32(gRscVa, at + l.status) != 1u) return -16;
     }
-    gWakeKnownCount = known;
+    wake.seq = gCycle.seq;
+    return 0;
+}
+
+constexpr uint32_t rscWakeHi(uint64_t ticks) {
+    return (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u;
+}
+
+bool rscWakeMatches(uint64_t ticks) {
+    return gRpmhReady && gRscVa &&
+           rd32(gRscVa, kRscCtlDataLo) == static_cast<uint32_t>(ticks) &&
+           rd32(gRscVa, kRscCtlDataHi) == rscWakeHi(ticks);
 }
 
 // Write next wakeup timestamp (~0ULL = no scheduled timer wakeup) to apps_rsc CONTROL TCS.
-void rscWriteNextWake(uint64_t ticks) {
-    if (!gRpmhReady || !gRscVa) return;
+bool rscWriteNextWake(uint64_t ticks) {
+    if (!gRpmhReady || !gRscVa) return false;
     wr32(gRscVa, kRscCtlDataLo, static_cast<uint32_t>(ticks));
-    wr32(gRscVa, kRscCtlDataHi, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);
+    wr32(gRscVa, kRscCtlDataHi, rscWakeHi(ticks));
+    return rscWakeMatches(ticks);
 }
 
 // Read subsystem sleep stats from SMEM (wpss=13/605, adsp=2/606, soccp=19/607, apss=0xffff/631).
@@ -800,21 +881,34 @@ bool ensureUfsMapped() {
 bool ufsWaitMask(uint32_t off, uint32_t mask, uint32_t want, uint32_t limitUs) {
     const uint64_t t0 = qtimerTicks();
     const uint64_t lim = (static_cast<uint64_t>(limitUs) * 96ull + 4ull) / 5ull;
-    while ((rd32(gUfsHcVa, off) & mask) != want) {
-        if ((qtimerTicks() - t0) > lim) return (rd32(gUfsHcVa, off) & mask) == want;
+    auto matches = [&] {
+        const uint32_t value = rd32(gUfsHcVa, off);
+        return value != ~0u && (value & mask) == want;
+    };
+    while (!matches()) {
+        if ((qtimerTicks() - t0) > lim) return matches();
     }
     return true;
 }
 
+bool ufsLinkReady(uint32_t hcs) {
+    return hcs != ~0u && (hcs & 0xbu) == 0xbu;
+}
+
 int ufsUicCmd(uint32_t cmd, uint32_t arg1) {
-    if (!(rd32(gUfsHcVa, 0x30u) & 8u)) return -1; // HCS.UCRDY
-    wr32(gUfsHcVa, 0x20u, (1u << 10) | (1u << 6) | (1u << 5)); // IS clear
+    const uint32_t hcs = rd32(gUfsHcVa, 0x30u);
+    if (hcs == ~0u || !(hcs & 8u)) return -1; // HCS.UCRDY
+    constexpr uint32_t completion = (1u << 10) | (1u << 6) | (1u << 5);
+    wr32(gUfsHcVa, 0x20u, completion);
+    if (rd32(gUfsHcVa, 0x20u) & completion) return -1; // stale or unreadable IS
     wr32(gUfsHcVa, 0x94u, arg1);
     wr32(gUfsHcVa, 0x98u, 0u);
     wr32(gUfsHcVa, 0x9cu, 0u);
     wr32(gUfsHcVa, 0x90u, cmd);
     if (!ufsWaitMask(0x20u, 1u << 10, 1u << 10, 100000u)) return -2;
-    return (rd32(gUfsHcVa, 0x98u) & 0xffu) != 0u ? -3 : 0;
+    const uint32_t result = rd32(gUfsHcVa, 0x98u);
+    if (result == ~0u) return -2; // completion unknown
+    return (result & 0xffu) != 0u ? -3 : 0;
 }
 
 int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
@@ -826,14 +920,26 @@ int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
     return mode <= 1u ? 0 : -5;
 }
 
+// A successful UIC command alone cannot confirm that normal host operation
+// has been restored. Check both saved controls even on an entry rollback.
+bool ufsRestoreControls() {
+    wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+    wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+    const bool ok = rd32(gUfsHcVa, 0x18u) == gUfsState.ahit &&
+                    rd32(gUfsHcVa, 0x24u) == gUfsState.ie;
+    if (!ok) gCycle.undo |= LpmLink;
+    return ok;
+}
+
 int ufsPark(int mode) {
     if (mode <= 0 || !gUfsHcVa || (mode >= 2 && !gUfsGccVa)) return 1;
     if (gUfsState.parked) return -10;
     if (rd32(gUfsHcVa, 0x58u) || rd32(gUfsHcVa, 0x78u)) return -11;          // UTRLDBR busy
-    if ((rd32(gUfsHcVa, 0x30u) & 0xbu) != 0xbu) return -12; // HCS link not ready
+    if (!ufsLinkReady(rd32(gUfsHcVa, 0x30u))) return -12;
     gUfsState.cfg = rd32(gUfsHcVa, 0xdcu);
     gUfsState.ie = rd32(gUfsHcVa, 0x24u);
     gUfsState.ahit = rd32(gUfsHcVa, 0x18u);
+    if (gUfsState.cfg == ~0u || gUfsState.ie == ~0u || gUfsState.ahit == ~0u) return -14;
     wr32(gUfsHcVa, 0x24u, 0u);
     if (gUfsState.ahit != 0u) {
         wr32(gUfsHcVa, 0x18u, 0u);
@@ -842,18 +948,20 @@ int ufsPark(int mode) {
                (qtimerTicks() - t0) < 19200ull * 20ull) {}
         spinUs(50u);
     }
+    const uint32_t head = gUfsState.ahit ? rd32(gUfsHcVa,0x2700u) : 0u;
     if (rd32(gUfsHcVa,0x58u) || rd32(gUfsHcVa,0x78u) ||
-        (gUfsState.ahit && rd32(gUfsHcVa,0x2700u)!=rd32(gUfsHcVa,0x270cu))) {
-        wr32(gUfsHcVa,0x18u,gUfsState.ahit);
-        wr32(gUfsHcVa,0x24u,gUfsState.ie);
+        rd32(gUfsHcVa,0x24u) || rd32(gUfsHcVa,0x18u) ||
+        (gUfsState.ahit && (head == ~0u || head != rd32(gUfsHcVa,0x270cu)))) {
+        (void)ufsRestoreControls();
         return -13;
     }
     const int rc = ufsHibernate(0x17u /* DME_HIBERNATE_ENTER */, 1u << 6);
     if (rc != 0) {
         if (rc<=-4 && ufsHibernate(0x18u,1u<<5)) gCycle.undo |= LpmLink;
         if (rc==-2) gCycle.undo |= LpmLink; // UIC command completion unknown
-        wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
-        wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+        (void)ufsRestoreControls();
+        gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
+        if (!ufsLinkReady(gUfsLinkAfter)) gCycle.undo |= LpmLink;
         return rc;
     }
     gUfsState.clksGated = false;
@@ -879,7 +987,9 @@ int ufsPark(int mode) {
 
 int ufsUnpark() {
     if (!gUfsState.parked) return 1;
-    if (gUfsState.clksGated && gUfsGccVa) {
+    if (!gUfsHcVa || (gUfsState.clksGated && !gUfsGccVa)) return -7;
+    bool clocksOk = true;
+    if (gUfsState.clksGated) {
         bool failed=false;
         for (uint32_t i = kUfsBranchCount; i-- > 0u;) {
             const auto &b = kSm8650UfsBranches[i];
@@ -895,15 +1005,19 @@ int ufsUnpark() {
                 if (!b.mux && (rd32(gUfsGccVa,b.cbcr)>>31)) failed=true;
             }
         }
+        // Check AHB even if the saved branch was not software-enabled.
+        // An inaccessible HCI window must not be used to issue EXIT.
+        if (rd32(gUfsGccVa,0x024u)>>31) return -7;
         if (failed) {
-            if (rd32(gUfsGccVa,0x024u)>>31) return -7;
             // A PHY-dependent clock may remain stopped until UIC exit.
             // Allow the bounded exit but flag failed active readback.
             gCycle.undo |= LpmLink;
         }
         spinUs(5u);
         wr32(gUfsHcVa, 0xdcu, gUfsState.cfg);
-        (void)rd32(gUfsHcVa, 0xdcu);
+        const uint32_t cfg = rd32(gUfsHcVa, 0xdcu);
+        clocksOk = !failed && cfg != ~0u && !((cfg ^ gUfsState.cfg) & (1u << 26));
+        if (!clocksOk) gCycle.undo |= LpmLink;
         spinUs(60u);
     }
     gUfsState.clksGated = false;
@@ -913,12 +1027,14 @@ int ufsUnpark() {
         rc = ufsHibernate(0x18u /* DME_HIBERNATE_EXIT */, 1u << 5);
         if (rc == 0) break;
     }
-    wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
-    wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+    const bool controlsOk = ufsRestoreControls();
     gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
-    if (rc == 0 && (gUfsLinkAfter & 0xbu) != 0xbu) rc = -6;
-    if (!rc) gUfsState.parked=false;
-    return rc;
+    if (rc) return rc;
+    if (!ufsLinkReady(gUfsLinkAfter)) return -6;
+    // The link has exited Hibern8. A failed host restore still vetoes the
+    // cycle, but must not cause another EXIT against a running link.
+    gUfsState.parked = false;
+    return controlsOk && clocksOk ? 0 : -8;
 }
 
 uint32_t gWaitSaved[4];
@@ -930,19 +1046,61 @@ void tcsSetsOff() {
     }
 }
 
-int tcsSetsWrite(const SleepVoteTable &table) {
-    if (!gRpmhReady || !gRscVa || table.count == 0u) return 0;
-    const QcomRscLayout &l = gRscLayout;
-    for (uint32_t t = 0u; t < kActiveSets; ++t) {
-        const uint32_t at = kRscTcs + l.tcs_stride * t;
-        if (rd32(gRscVa, at + l.cmd_enable) != 0u && (rd32(gRscVa, at + l.status) & 1u) == 0u) {
-            return -16; // active TCS busy
+const SleepVoteTable &rpmhTemplate(unsigned tier) {
+    return tier >= 3 ? gFullTable : (tier == 2 ? gBusTable : gDdrTable);
+}
+
+uint32_t tcsMask(unsigned count, unsigned set) {
+    if (count <= kPerSet * set) return 0u;
+    const unsigned n = count - kPerSet * set;
+    return (1u << (n < kPerSet ? n : kPerSet)) - 1u;
+}
+
+int rpmhVerifyPayload(const SleepVoteTable &table) {
+    if (gArmedWake.seq != gCycle.seq || table.invalid || !table.count ||
+        table.count > SleepVoteTable::kCap) return -18;
+    const auto &l = gRscLayout;
+    for (uint32_t i = 0; i < table.count; ++i) {
+        for (uint32_t wake = 0; wake < 2; ++wake) {
+            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (i / kPerSet);
+            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (i % kPerSet);
+            if (rd32(gRscVa, cmd + l.cmd_msgid) != (kMsgWrite | (wake ? kMsgAnswer : 0u)) ||
+                rd32(gRscVa, cmd + l.cmd_addr) != table.v[i].addr ||
+                rd32(gRscVa, cmd + l.cmd_data) != (wake ? gArmedWake.value[i] : table.v[i].sleepVal))
+                return -19;
         }
     }
+    return 0;
+}
+
+// Recheck on every PSCI attempt against this cycle's frozen wake payload.
+// Never resample active slots or rewrite a command during inline re-entry.
+int rpmhVerifyArmed() {
+    if (!gCycle.deadline || !rscWakeMatches(~0ULL)) return -20;
+    if (!gCycle.tier) return gCycle.tables ? -17 : 0;
+    if (!gCycle.tables) return -17;
+    const auto &table = rpmhTemplate(gCycle.tier);
+    const auto &l = gRscLayout;
+    for (unsigned t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
+        const auto at = kRscTcs + l.tcs_stride * t;
+        const bool wake = t >= kWakeSet;
+        const auto mask = tcsMask(table.count, t - (wake ? kWakeSet : kSleepSet));
+        if (rd32(gRscVa, at + l.cmd_enable) != mask ||
+            rd32(gRscVa, at + l.wait_for_cmpl) != (wake ? mask : 0u)) return -17;
+    }
+    return rpmhVerifyPayload(table);
+}
+
+int tcsSetsWrite() {
+    const auto &table = rpmhTemplate(gCycle.tier);
+    const int rc = snapshotWakeVotes(table, gArmedWake);
+    if (rc) return rc;
+    const QcomRscLayout &l = gRscLayout;
     for (unsigned t=kSleepSet;t<kWakeSet+kSetsEach;++t) {
         const auto at=kRscTcs+l.tcs_stride*t;
-        if (rd32(gRscVa,at+l.cmd_enable) || !(rd32(gRscVa,at+l.status)&1u)) return -16;
+        if (rd32(gRscVa,at+l.cmd_enable) || rd32(gRscVa,at+l.status)!=1u) return -16;
         gWaitSaved[t-kSleepSet]=rd32(gRscVa,at+l.wait_for_cmpl);
+        if (gWaitSaved[t-kSleepSet] >> kPerSet) return -16;
     }
     gCycle.tables=true;
     for (uint32_t t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
@@ -954,23 +1112,21 @@ int tcsSetsWrite(const SleepVoteTable &table) {
             const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (i % kPerSet);
             wr32(gRscVa, cmd + l.cmd_msgid, kMsgWrite | (wake ? kMsgAnswer : 0u));
             wr32(gRscVa, cmd + l.cmd_addr, table.v[i].addr);
-            wr32(gRscVa, cmd + l.cmd_data, wake ? table.v[i].wakeVal : table.v[i].sleepVal);
+            wr32(gRscVa, cmd + l.cmd_data, wake ? gArmedWake.value[i] : table.v[i].sleepVal);
         }
     }
+    // Read back both complete payloads before enabling either set. A mask
+    // alone cannot detect a lost command write or a stale wake address.
+    if (const int error = rpmhVerifyPayload(table)) return error;
     for (uint32_t t = 0u; t < kSetsEach; ++t) {
-        const uint32_t have = table.count > kPerSet * t ? table.count - kPerSet * t : 0u;
-        const uint32_t mask = have >= kPerSet ? 0xffffu : (have ? ((1u << have) - 1u) : 0u);
+        const uint32_t mask = tcsMask(table.count, t);
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.wait_for_cmpl, mask);
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kSleepSet + t) + l.cmd_enable, mask);
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.cmd_enable, mask);
     }
-    for (unsigned j=0;j<4;++j) {
-        const auto at=kRscTcs+l.tcs_stride*(kSleepSet+j);
-        const auto mask=(j&1) ? (table.count<=16 ? 0u : (1u<<(table.count-16))-1u)
-                              : (table.count>=16 ? 65535u : (1u<<table.count)-1u);
-        if (rd32(gRscVa,at+l.cmd_enable)!=mask ||
-            rd32(gRscVa,at+l.wait_for_cmpl)!=(j<2?0u:mask)) return -17;
-    }
+    if (const int error = rpmhVerifyArmed()) return error;
+    gWakeKnownCount = gArmedWake.known;
+    gWakeTemplateCount = table.count - gArmedWake.known;
     return static_cast<int>(table.count);
 }
 
@@ -1138,12 +1294,13 @@ void takeTrial(unsigned epoch) {
 // This is a volatile observation, not a promise of survival across reboots.
 namespace Journal {
 using namespace TbSleep::Rpmh;
-enum Step : unsigned { Prepare=1, Entry, Allowed, Returned, Restored, Finished, Cancelled };
+enum Step : unsigned { Prepare=1, Entry, Allowed, Returned, Restored, Finished, Cancelled, RestoreFailed };
 enum Slot : unsigned {
     Seq, Stage, Steps, Request, Depth, Veto, Undo, Poison, Wake,
-    Start, Enter, Pass, Back, Unwind, End, Cancel, Span,
+    Start, Enter, Pass, Back, Unwind, End, Cancel, FailedAt, Span,
     Attempts, Powerdowns, Inlines, Errors, Rc,
-    Prepared, Required, Ready, Known, Awake, Domains, Length=Domains+5*3
+    Prepared, Required, Ready, Known, Awake, ArmDone, ArmRc, RtcStart, RtcNow, RtcGoal,
+    Checks, Reject, Hcs, Parked, Gated, IrqBits, Domains, Length=Domains+5*3
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
@@ -1161,21 +1318,25 @@ void capture(Snapshot &s) {
     s.read(gStatsVa ? State::Ok : State::MapFailed,
            [](unsigned off) { return rd32(gStatsVa,off); });
 }
-void publish(Step step) {
+void publish(Step step, bool refresh=false) {
     const auto &c=gCycle;
     const uint64_t now=qtimerTicks();
     __atomic_add_fetch(&generation,1u,__ATOMIC_ACQ_REL);
-    if (step==Prepare) {
+    if (step==Prepare && !refresh) {
         for (unsigned i=0;i<Length;++i) put(i,0);
         for (unsigned i=0;i<4;++i) deep[i]=armcpu_sleep_deep[i+1];
     }
     put(Seq,c.seq); put(Stage,step); put(Steps,get(Steps)|(1u<<(step-1)));
-    put(Start+unsigned(step)-1,now);
+    if (!refresh) put(Start+unsigned(step)-1,now);
     put(Request,c.requested); put(Depth,c.depth); put(Veto,c.veto);
     put(Undo,c.undo); put(Poison,gPoison); put(Wake,c.wake);
     put(Prepared,c.prepared); put(Required,c.required); put(Ready,c.ready);
     put(Known,c.known); put(Awake,c.awake);
-    if (step==Entry) capture(baseline);
+    put(ArmDone,c.armDone); put(ArmRc,uint32_t(c.armRc));
+    put(RtcStart,c.rtcStart); put(RtcNow,c.rtcNow); put(RtcGoal,c.rtcGoal);
+    put(Checks,c.checks); put(Reject,c.reject); put(IrqBits,c.irqBits);
+    put(Hcs,gUfsLinkAfter); put(Parked,gUfsState.parked); put(Gated,gUfsState.clksGated);
+    if (step==Entry && !refresh) capture(baseline);
     if (step==Returned) {
         const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
         put(Span,span);
@@ -1206,12 +1367,16 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         "seq=%llu stage=%llu steps=%llu requested=%llu depth=%llu veto=%llu undo=%llu poison=%llu wake=%llu "
         "prepare=%llu entry=%llu allowed=%llu returned=%llu restored=%llu finished=%llu cancel=%llu window_ticks=%llu "
         "att=%llu pd=%llu inl=%llu err=%llu rc=%llu fault=%d open=%d "
-        "prepared=%llu required=%llu ready=%llu known=%llu awake=%llu",
+        "prepared=%llu required=%llu ready=%llu known=%llu awake=%llu "
+        "guard=1 arm_done=%llu armed_rc=%d rtc_start=%llu rtc_now=%llu rtc_goal=%llu checks=%llu reject=%llu "
+        "failed_at=%llu hcs=%llu parked=%llu gated=%llu irq_bits=%llu",
         copy[Seq],copy[Stage],copy[Steps],copy[Request],copy[Depth],copy[Veto],copy[Undo],copy[Poison],copy[Wake],
         copy[Start],copy[Enter],copy[Pass],copy[Back],copy[Unwind],copy[End],copy[Cancel],copy[Span],
         copy[Attempts],copy[Powerdowns],copy[Inlines],copy[Errors],copy[Rc],
         recoveryFaults(),tb710fu_lpm_cover_open(),
-        copy[Prepared],copy[Required],copy[Ready],copy[Known],copy[Awake]);
+        copy[Prepared],copy[Required],copy[Ready],copy[Known],copy[Awake],
+        copy[ArmDone],int32_t(copy[ArmRc]),copy[RtcStart],copy[RtcNow],copy[RtcGoal],copy[Checks],copy[Reject],
+        copy[FailedAt],copy[Hcs],copy[Parked],copy[Gated],copy[IrqBits]);
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
     size_t size=size_t(n);
     static const char *const names[]={"apss","adsp","cxsd","ddr","aosd"};
@@ -1280,10 +1445,10 @@ int lpmSubsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         ? ((static_cast<uint64_t>(rd32(gRscVa, kRscCtlDataHi)) << 32) | rd32(gRscVa, kRscCtlDataLo))
         : 0ull;
     int n = snprintf(buf, sizeof(buf),
-                     "ufs=(mode=%d park=%d unpark=%d hcs=%#x) adsp_wait=%ums(m=%#x) wake_known=%u rsc_wake=%#llx",
+                     "ufs=(mode=%d park=%d unpark=%d hcs=%#x) adsp_wait=%ums(m=%#x) wake_known=%u wake_template=%u rsc_wake=%#llx",
                      __atomic_load_n(&gSleepUfsMode, __ATOMIC_RELAXED),
                      gUfsParkRc, gUfsUnparkRc, gUfsLinkAfter,
-                     gAdspWaitMs, gAdspAwakeMask, gWakeKnownCount,
+                     gAdspWaitMs, gAdspAwakeMask, gWakeKnownCount, gWakeTemplateCount,
                      static_cast<unsigned long long>(rscWake));
     if (n > 0) pos = static_cast<size_t>(n);
     for (const auto &s : kSubs) {
@@ -1525,9 +1690,10 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     c.seq=seq; c.tier=gSleepRpmhMode; c.ufs=gSleepUfsMode;
     if (guard.lock) takeTrial(epoch);
     else { disarm(); stop(LpmContext); }
+    gUfsParkRc=1; gUfsUnparkRc=1; gUfsLinkAfter=0; gLastVotesRc=0; gLastOsiRc=0;
+    c.armRc=1;
     Journal::publish(Journal::Prepare);
-    gUfsParkRc=1; gUfsUnparkRc=1; gLastVotesRc=0; gLastOsiRc=0;
-    gWakeKnownCount=0; gAdspWaitMs=0; gAdspAwakeMask=0;
+    gWakeKnownCount=0; gWakeTemplateCount=0; gAdspWaitMs=0; gAdspAwakeMask=0;
     gPmicWakeReason=0;
     (void)ensureStatsMapped();
     const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
@@ -1544,12 +1710,21 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     const uint32_t wakeS = armcpu_sleep_wake_after(0, 0u);
     if (depth >= 1 && wakeS > 0u && gPmicAlarm.rc == 0) {
         // SM8650 C4/D4/E3 stops the local CNTV timer; use PMK8550 always-on RTC alarm for timed wake.
+        c.armTicks=qtimerTicks();
         gAlarmRc = spmiAlarmSet(wakeS);
         c.armed=gAlarmRc==0;
+        if (c.armed) {
+            c.rtcNow=c.rtcStart=gCmp.start;
+            c.rtcGoal=gCmp.target;
+        }
         if (__atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)==LostAlarm) {
             c.undo |= LpmRtc; gPoison |= LpmRtc;
         }
     }
+    c.armDone=true;
+    c.armRc=gAlarmRc;
+    // Readers can capture the arm result even while the control lock is held.
+    Journal::publish(Journal::Prepare,true);
     readSocModes(gBefore);
     gHaveDelta = false;
     prepare.hand(LpmPrepared);
@@ -1587,7 +1762,7 @@ static int unwindMasked() {
         c.osi=armcpu_sleep_set_osi(0u)!=0 && armcpu_sleep_set_osi(0u)!=0;
         if (c.osi) c.undo |= LpmCoord;
     }
-    if (gUfsState.parked) {
+    if ((c.ready&StorageParked) && gUfsState.parked && gUfsUnparkRc==1) {
         gUfsUnparkRc=ufsUnpark();
         if (gUfsState.clksGated) gUfsUnparkRc=ufsUnpark();
         if (gUfsUnparkRc) c.undo |= LpmLink;
@@ -1595,13 +1770,89 @@ static int unwindMasked() {
     gPoison |= c.undo;
     return c.undo?1:0;
 }
+extern "C" int tb710fu_lpm_pmic_isolated(void) {
+    return __atomic_load_n(&gPmicStorm,__ATOMIC_ACQUIRE)!=0u;
+}
+
+// The check is read-only with respect to the device. Leave a pending edge
+// for the actual wake handler, including when it arrives during UFS park.
+enum WakeReject : unsigned {
+    NoReject, BadRoute, BadOwner, BadIrq, BadComparator, BadClock, TooLate, ClockDrift
+};
+static bool wakeReady(Cycle &c) {
+    const auto reject=[&](WakeReject reason) {
+        c.reject=reason;
+        c.ready&=~unsigned(reason==BadRoute ? PowerRouted : AlarmVerified);
+        stop(reason==BadRoute ? LpmRoute : LpmAlarm);
+        return false;
+    };
+    const auto &a=gPmicAlarm;
+    if (!gPmicArmed || tb710fu_lpm_pmic_isolated() || !gPmicKey.chn || gPmicKey.rc ||
+        armcpu_sleep_force_wake_spi(0,0)!=kWakeSpiPmic || gSleepWakeIrq!=1 ||
+        armcpu_sleep_deep[0]!=kSleepStates[c.depth] || !ponRouted() ||
+        rd32(gPmicKey.chn,kSpmiAccEnable)!=1 || rd32(gPmicKey.chn,kSpmiIrqStatus) ||
+        (a.chn && rd32(a.chn,kSpmiIrqStatus)) || foreignPending()) return reject(BadRoute);
+    c.ready|=PowerRouted;
+    const unsigned state=__atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE);
+    if (!c.seconds) return state==FreeAlarm || reject(BadOwner);
+    if (!c.armDone || !c.armed || c.armRc || state!=OwnAlarm || a.rc || !a.chn || !a.obs ||
+        !gPmicClock.obs || !c.rtcStart || c.rtcGoal!=gCmp.target || c.rtcStart!=gCmp.start ||
+        c.rtcGoal-c.rtcStart!=c.seconds) return reject(BadOwner);
+    uint8_t v=0;
+    if (rd32(a.chn,kSpmiAccEnable)!=1u || spmiRead8(a.obs,0x15u,&v) || v!=a.bit ||
+        spmiRead8(a.obs,0x18u,&v) || v || spmiRead8(a.obs,0x48u,&v) || (v&1u))
+        return reject(BadIrq);
+    if (!alarmMatches() || spmiRead8(a.obs,0x46u,&v) || v!=uint8_t(gCmp.ctrl|0x80u) || v==255)
+        return reject(BadComparator);
+    uint32_t now=0;
+    if (spmiRead8(gPmicClock.obs,0x46u,&v) || v==255 || !(v&0x80u) || !clockRead(now))
+        return reject(BadClock);
+    const auto previous=c.rtcNow;
+    c.rtcNow=now;
+    if (now<previous || now<c.rtcStart) return reject(BadClock);
+    // The comparator has whole-second resolution. One remaining count
+    // could expire immediately. Check the independent elapsed count too.
+    const uint64_t ticks=qtimerTicks();
+    constexpr uint64_t hz=TbSleep::Rpmh::Hz;
+    if (ticks<c.armTicks) return reject(BadClock);
+    const auto elapsed=ticks-c.armTicks;
+    if (now>=c.rtcGoal || c.rtcGoal-now<2u || elapsed>=uint64_t(c.seconds-1u)*hz)
+        return reject(TooLate);
+    const uint64_t delta=uint64_t(now-c.rtcStart)*hz;
+    if (elapsed>delta+hz || delta>elapsed+hz) return reject(ClockDrift);
+    c.ready|=AlarmVerified;
+    return true;
+}
+
+// Called once per attempt, including every inline re-entry. ArmCpu owns
+// rollback and checks GIC pending/routing again after these observer reads.
 extern "C" int tb710fu_lpm_entry_ok(void) {
-    return __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmMasked && gCycle.ok && !gCycle.veto && !gPoison;
+    auto &c=gCycle;
+    if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked || !c.ok || c.veto || gPoison) return 0;
+    ++c.checks;
+    c.ready=(c.ready&~kDrivers)|driverReadiness();
+    if (const unsigned veto=driverVeto(c.ready)) stop(veto);
+    else if (!tb710fu_lpm_cpu_safe()) stop(LpmCpuOff);
+    else if (c.depth>=3) {
+        if (const int rc=rpmhVerifyArmed()) {
+            gLastVotesRc=rc;
+            c.ready&=~unsigned(TcsWritten);
+            stop(LpmTcs);
+        }
+    }
+    if (c.ok) (void)wakeReady(c);
+    if (c.ok && c.checks==1) Journal::publish(Journal::Allowed);
+    else Journal::publish(c.checks==1 ? Journal::Entry : Journal::Allowed,true);
+    return c.ok;
 }
 extern "C" int tb710fu_lpm_fallback(void) {
     if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return 0;
     if (gCycle.depth) stop(LpmCpuFallback);
-    return unwindMasked();
+    const auto stage=Journal::get(Journal::Stage)==Journal::Allowed ? Journal::Allowed : Journal::Entry;
+    Journal::publish(stage,true);
+    const int rc=unwindMasked();
+    Journal::publish(stage,true);
+    return rc;
 }
 
 // Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
@@ -1620,30 +1871,10 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     if (!depth) return;
     if (const unsigned veto=driverVeto(c.ready)) { stop(veto); return; }
     if (gPoison) { stop(LpmPoison); return; }
-    if (!c.seconds && __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)!=FreeAlarm) {
-        stop(LpmAlarm); return;
-    }
-    if (!gPmicArmed || gPmicStorm || !gPmicKey.chn || gPmicKey.rc || foreignPending() ||
-        (gPmicAlarm.chn && rd32(gPmicAlarm.chn,kSpmiIrqStatus)) ||
-        armcpu_sleep_force_wake_spi(0,0)!=kWakeSpiPmic || gSleepWakeIrq!=1 ||
-        armcpu_sleep_deep[0]!=kSleepStates[depth] || !ponRouted() ||
-        rd32(gPmicKey.chn,kSpmiAccEnable)!=1 || rd32(gPmicKey.chn,kSpmiIrqStatus)) {
-        stop(LpmRoute); return;
-    }
-    c.ready|=PowerRouted;
-    if (c.seconds) {
-        uint8_t ctrl=0;
-        uint32_t now=0;
-        if (!c.armed || __atomic_load_n(&gAlarmState,__ATOMIC_ACQUIRE)!=OwnAlarm ||
-            !clockRead(now) || now>=gCmp.target || !alarmMatches() || !gPmicAlarm.chn || rd32(gPmicAlarm.chn,kSpmiIrqStatus) ||
-            spmiRead8(gPmicAlarm.obs,0x46u,&ctrl) || !(ctrl&0x80u)) {
-            stop(LpmAlarm); return;
-        }
-        c.ready|=AlarmVerified;
-    }
+    if (!wakeReady(c)) return;
     if (!tb710fu_lpm_cpu_safe()) { stop(LpmCpuOff); return; }
     c.ready|=CoresOff;
-    if (depth>=3 && !gRpmhReady) { stop(LpmMapping); return; }
+    if (depth>=3 && (!gRpmhReady || !gRscVa)) { stop(LpmMapping); return; }
     if (ufsMode >= 1) {
         gUfsParkRc = ufsPark(ufsMode);
         if (gUfsParkRc) { stop(LpmPark); return; }
@@ -1670,8 +1901,13 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
         c.lo=rd32(gRscVa,kRscCtlDataLo);
         c.hi=rd32(gRscVa,kRscCtlDataHi);
-        c.deadline=true;
-        rscWriteNextWake(~0ULL);
+        // Low can legitimately be all ones. High has reserved bits and
+        // cannot be all ones. Keep the old pair for a partial-write undo.
+        c.deadline=c.hi!=UINT32_MAX;
+        if (!c.deadline || !rscWriteNextWake(~0ULL)) {
+            gLastVotesRc=-20;
+            stop(LpmTcs); (void)unwindMasked(); return;
+        }
         // DDR-only can coincide with the ADSP going idle. Waiting for
         // APSS here would deadlock the last running core. Unknown peers
         // remain unknown; wider active votes require positive ADSP proof.
@@ -1683,10 +1919,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
             if ((c.known&2u) && !(c.awake&2u)) c.ready|=AdspRest;
             const bool ufsOk = (rpmhMode < 3) || (ufsMode && gUfsParkRc==0);
             if (adspRest && ufsOk) {
-                SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
-                                    : (rpmhMode == 2 ? gBusTable : gDdrTable);
-                snapshotWakeVotes(tbl);
-                const int rc = tcsSetsWrite(tbl);
+                const int rc = tcsSetsWrite();
                 gLastVotesRc = rc;
                 if (rc > 0) { gVotesActive=1u; c.ready|=TcsWritten; }
             } else {
@@ -1698,30 +1931,41 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     }
     if ((c.ready&c.required)!=c.required) { stop(LpmCohort); (void)unwindMasked(); return; }
     c.ok=true;
-    Journal::publish(Journal::Allowed);
+    // The table is ready. Stage 3 belongs to the final per-attempt gate.
+    Journal::publish(Journal::Entry,true);
+}
+
+// Preserve both children before either is cleared. Bit 2 denotes an
+// unreadable PIC or an additional child on one of these APIDs.
+static unsigned observedChildren() {
+    unsigned bits=0;
+    const auto observe=[&](const PmicSrc &src,unsigned bit) {
+        if (!src.chn || src.rc) return;
+        const uint32_t st=rd32(src.chn,kSpmiIrqStatus);
+        if (st>=0xffu || (st&~uint32_t(src.bit))) bits|=4u;
+        if (st<0xffu && (st&src.bit)) bits|=bit;
+    };
+    observe(gPmicKey,1);
+    observe(gPmicAlarm,2);
+    gCycle.irqBits|=bits;
+    return bits;
 }
 
 // Called from checkStandbyPower(513) on PMIC0 SPMI arbiter wake IRQ.
 // Returns 1=power key, 2=RTC alarm, 0=spurious/foreign.
 extern "C" int tb710fu_lpm_pmic_should_wake(void) {
-    if (!gPmicArmed) return 0;
-    if (gPmicKey.chn) {
-        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus)&gPmicKey.bit;
-        if (st & gPmicKey.bit) {
-            wr32(gPmicKey.chn, kSpmiIrqClear, st);
-            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
-            gPmicWakeReason = 1u;
-            return 1;
-        }
+    if (!gPmicArmed || __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return 0;
+    const unsigned bits=observedChildren();
+    if (bits&1u) {
+        if (!clearChild(gPmicKey)) gCycle.undo|=LpmKey;
+        gPmicWakeReason = 1u;
+        return 1;
     }
-    if (gPmicAlarm.rc == 0 && gPmicAlarm.chn) {
-        const uint32_t st = rd32(gPmicAlarm.chn, kSpmiIrqStatus);
-        if (gCycle.armed && (st & gPmicAlarm.bit) && alarmFired()) {
-            if (!spmiAlarmOff()) gCycle.undo|=LpmRtc;
-            gCycle.armed=false; gAlarmRc=1;
-            gPmicWakeReason = 2u;
-            return 2;
-        }
+    if ((bits&2u) && gCycle.armed && alarmFired()) {
+        if (!spmiAlarmOff()) gCycle.undo|=LpmRtc;
+        gCycle.armed=false; gAlarmRc=1;
+        gPmicWakeReason = 2u;
+        return 2;
     }
     (void)foreignPending();
     return 0;
@@ -1732,6 +1976,7 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return;
     auto &c=gCycle;
     c.wake=gPmicWakeReason;
+    const unsigned pendingBits=gPmicArmed ? observedChildren() : 0u;
     sample(c.last);
     c.end=qtimerTicks();
     Journal::publish(Journal::Returned);
@@ -1739,18 +1984,12 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
         if (!spmiAlarmOff()) c.undo |= LpmRtc;
         c.armed=false; gAlarmRc=1;
     }
-    if (gPmicArmed && gPmicKey.chn) {
-        const uint32_t st = rd32(gPmicKey.chn, kSpmiIrqStatus)&gPmicKey.bit;
-        if (st) {
-            wr32(gPmicKey.chn, kSpmiIrqClear, st);
-            (void)spmiWrite8(gPmicKey.chn, 0x14u, static_cast<uint8_t>(st));
-        }
-    }
+    if ((pendingBits&1u) && !clearChild(gPmicKey)) c.undo|=LpmKey;
     (void)unwindMasked();
     readSocModes(gAfter);
     gHaveDelta=gStatsVa!=nullptr;
     if (c.undo) c.ok=false;
-    Journal::publish(Journal::Restored);
+    Journal::publish(c.undo ? Journal::RestoreFailed : Journal::Restored);
     __atomic_store_n(&gPhase,LpmExited,__ATOMIC_RELEASE);
 }
 
@@ -1769,7 +2008,9 @@ static void complete(bool fromPM) {
         }
     }
     disarm();
-    Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
+    if (gCycle.undo) {
+        if (!gCycle.entered) Journal::publish(Journal::RestoreFailed);
+    } else Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
 }
 extern "C" void tb710fu_lpm_complete(void) { complete(true); }
 extern "C" void tb710fu_lpm_after_wake(void) { complete(false); }

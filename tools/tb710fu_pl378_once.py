@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""One attended PL378 request. The detached observer never arms or sleeps the tablet.
+"""One attended PL379 request, with read-only recovery of historical PL378 records.
 
 recover is offline, including on another machine. A missing snapshot is unknown,
 never a negative reading. Only records flushed before a reboot can survive it.
@@ -99,7 +99,7 @@ def journal(text, seq, stage):
 
 def idle(text, seq):
     s = r.fields(text)
-    r.require(r.n(s, "ready") == 1 and r.n(s, "will") == seq
+    r.require(r.n(s, "v") == r.n(s, "ready") == 1 and r.n(s, "will") == seq
               and r.n(s, "phase") == (5 if seq else 0)
               and not any(r.n(s, k) for k in ("off", "setup_err")),
               "standby busy or unavailable")
@@ -116,25 +116,44 @@ def baseline(b, kernel):
               "pending trial or previous failure")
     idle(raw["standby_status"], seq)
     battery(raw["power"])
-    s = raw["lpm_stats"]
-    r.require("pmic=(rdy=1 att=0 " in s and " st=0 key=533/0 alm=536/0/0 " in s
-              and re.search(r"\bspi513=2\b", s), "PMIC or IRQ 513 unavailable")
+    r.pmic_stats(raw["lpm_stats"])
     r.require((seq or "rpmh=mapped" in raw["sleep_residency"]) and
               not r.report(b, expected_kernel=kernel)["issues"], "invalid baseline")
     return k, session, seq
 
 
+def guarded_baseline(raw):
+    """Additional live gates, also required before promoting an offline record."""
+    j = r.fields(raw[JOURNAL])
+    s = r.fields(raw["standby_status"])
+    trace = r.fields(raw["wake_trace"])
+    r.require(j.get("guard") == "1" and not any(r.n(j, k) for k in
+              ("reject", "failed_at", "parked", "gated")), "missing guard v1 or unsafe baseline")
+    r.require(r.n(trace, "mode") == 7 and r.n(trace, "mask") in (1, 3) and not r.n(s, "keep")
+              and not r.n(s, "failures"), "wake trace or backlight unavailable")
+    scan = r.fields(raw["sleep_scanout"].split(" | ")[-1])
+    r.require(r.n(scan, "ready") == 1 and not r.n(scan, "faults"), "unhealthy scanout")
+    for key, counters in (("touch_status", ("frames", "delivered", "hid_failures")),
+                          ("panel_status", ("direct", "retired", "mapfail"))):
+        sample = r.fields(raw[key])
+        r.require(all(r.n(sample, k) >= 0 for k in counters), "invalid " + key)
+    r.require(raw["sleep_drain"], "missing sleep drain baseline")
+
+
 def recheck(b, pending):
     k, session, seq, _ = r.header(b)
     battery(r.power())
-    idle(ctl("standby_status"), seq)
+    status = ctl("standby_status")
+    idle(status, seq)
+    guarded_baseline(dict(b["raw"], standby_status=status, sleep_scanout=ctl("sleep_scanout")))
+    r.pmic_stats(ctl("lpm_stats"))
     # Legacy depth/timer reflect a pending trial. PSCI itself stays disarmed until Prepare.
     for key, expected in (("cover_closed", 0), ("no_sleep", 0),
                           ("sleep_depth", pending//100000 if pending else 3),
                           ("sleep_psci_raw", 0), ("sleep_wake_after", pending%100000),
-                          ("sleep_wake_irq", 1)):
+                          ("sleep_wake_irq", 1), ("sleep_ufs", 2), ("sleep_rpmh", 1)):
         r.require(int(ctl(key), 0) == expected, "unexpected " + key)
-    r.require((k, session) == r.identity() and r.n(r.fields(ctl("lpm_cycle")), "seq") == seq
+    r.require((k, session) == r.identity() and ctl("lpm_cycle") == b["raw"]["lpm_cycle"]
               and ctl(JOURNAL) == b["raw"][JOURNAL] and int(ctl(TRIAL)) == pending,
               "boot, sleep, cover, fault or trial changed")
 
@@ -150,6 +169,8 @@ def settled(item, b, seq):
     raw = item["raw"]
     r.standby(raw, b["raw"], seq)
     return (r.fields(raw["sleep_residency"])["status"] == "resume" and raw[TRIAL] == "0"
+            and r.progress(raw, b["raw"], "touch_status", ("frames",))["frames"] > 0
+            and min(r.progress(raw, b["raw"], "panel_status", ("direct", "retired")).values()) > 0
             and r.n(r.fields(raw["sleep_drain"]), "ms") == r.n(r.fields(raw["sleep_cpu"]), "asleep_ms")
             and raw["sleep_drain"] != b["raw"]["sleep_drain"])
 
@@ -173,10 +194,13 @@ def observe(out, b, read):
                 time.sleep(.1)
                 continue
             m = re.match(r"seq=(\d+) stage=(\d+)\b", text)
-            if not m or int(m[1]) != prev+1 or int(m[2]) not in range(1, 8):
+            if not m or int(m[1]) != prev+1 or int(m[2]) not in range(1, 9):
                 save(out, "unexpected", record(b, raw={JOURNAL: text}))
                 return
             stage = int(m[2])
+            if stage == 1 and "arm" not in seen and re.search(r"\barm_done=1\b", text):
+                save(out, "journal-armed", record(b, raw={JOURNAL: text}))
+                seen.add("arm")
             if stage not in seen:
                 save(out, f"journal-{stage}", record(b, raw={JOURNAL: text}))
                 raw, missing = {JOURNAL: text}, {}
@@ -187,6 +211,8 @@ def observe(out, b, read):
                         missing[key] = str(exc)
                 save(out, f"core-{stage}", record(b, raw=raw, missing=missing))
                 seen.add(stage)
+            if stage == 8:
+                return  # Failed restore. Preserve the fast snapshot, never wait for a clean stage.
             if stage in (6, 7):
                 item = r.capture()
                 item.update(run=b["run"], utc_ns=time.time_ns())
@@ -246,6 +272,7 @@ def run(args):
     out.mkdir(mode=0o700)  # refuse any existing file, symlink or capture directory
     b = r.capture()
     baseline(b, kernel)
+    guarded_baseline(b["raw"])
     b["run"] = secrets.token_hex(16)
     save(out, "before", b)
     recheck(b, 0)
@@ -292,6 +319,46 @@ def verify_journal(j, c, summary):
               "inconsistent journal and CPU/firmware counters")
 
 
+def verify_capture(raw, old, j, c, summary):
+    """Require the attended trial's exact board profile and a matching recovery."""
+    guarded_baseline(old)
+    r.require(summary["guard"] and summary["cohort"] and j["guard"] == "1" and
+              not r.n(j, "rc"), "missing guard, cohort or PSCI error")
+    r.require((r.n(c, "ufs"), r.n(c, "rpmh")) == (2, 1), "different UFS/RPMh profile")
+    trace = r.fields(raw["wake_trace"])
+    standby = r.fields(raw["standby_status"])
+    prev = r.fields(old["standby_status"])
+    r.require(r.n(trace, "mode") == 7 and r.n(trace, "mask") == r.n(r.fields(old["wake_trace"]), "mask") and
+              not r.n(trace, "lid_closed") and r.n(trace, "entry") == r.n(prev, "entries"),
+              "different ArmCpu transaction or cover state")
+    ev = r.fields(raw["sleep_evidence"])
+    arm = r.n(ev, "arm_start")
+    end = arm + r.n(ev, "arm_ticks")
+    r.require(r.n(j, "prepare") <= arm <= r.n(j, "entry") and
+              arm+r.n(j, "window_ticks") <= r.n(j, "returned") <= r.n(j, "restored") <= end,
+              "journal outside the ArmCpu wait")
+    if r.n(c, "depth"):
+        r.require(summary["cohort"]["admitted"] and r.n(trace, "polls") == 0 and
+                  r.n(j, "checks") == summary["psci"][0], "missing E3 admission or RTC recheck")
+    else:
+        r.require(not r.n(j, "required") and not r.n(j, "checks") and not r.n(c, "votes") and
+                  r.n(c, "park") == r.n(c, "unpark") == 1 and not r.n(c, "ok") and
+                  summary["fallback"] == "psci_disabled", "unexpected WFI operations")
+    recovery = summary["recovery"]
+    scan = recovery["scanout"]
+    r.require(scan["paired"] and scan["tries"] == 1 and not scan["faults"] and
+              not r.n(standby, "keep") and not r.n(standby, "failures") and
+              r.n(standby, "edges") >= r.n(prev, "edges")+2, "unconfirmed panel or backlight cycle")
+    r.require((recovery["touch"] or {}).get("frames", 0) > 0 and
+              (recovery["panel"] or {}).get("direct", 0) > 0 and recovery["panel"]["retired"] > 0,
+              "touch or scanout progress unconfirmed")
+    # Verify the PM edge independently of battery capacity or residency counters.
+    ms = r.n(r.fields(raw["sleep_drain"]), "ms")
+    r.require(raw["sleep_drain"] != old["sleep_drain"] and
+              0 < ms == r.n(ev, "arm_ticks")//19200 == r.n(r.fields(raw["sleep_cpu"]), "asleep_ms"),
+              "missing matching sleep drain")
+
+
 def recover(out, kernel=None):
     """No live fallback, no mixing boots. Partial evidence remains explicitly partial."""
     result = dict(status="insufficient", report=None)
@@ -306,18 +373,29 @@ def recover(out, kernel=None):
                       "different run, kernel or boot: " + name)
             return obj
 
-        trial = same("request")["trial"]
-        r.require(trial in (15, 300015) and same("intent")["trial"] == trial, "invalid request")
+        trial, intent = same("request")["trial"], same("intent")["trial"]
+        r.require(type(trial) is type(intent) is int and trial in (15, 300015) and intent == trial,
+                  "invalid request")
         result["trial"] = trial
         if (out/"return.json").exists():
             result["pmset_rc"] = same("return")["rc"]
-        for stage in range(7, 0, -1):
+        observed = {}
+        for stage in range(8, 0, -1):
             name = f"journal-{stage}"
             if (out/(name + ".json")).exists():
                 j = journal(same(name)["raw"][JOURNAL], prev+1, stage)
                 r.require(r.n(j, "requested") == trial, "different journal request")
-                result["last_observed_stage"] = stage
-                break
+                result.setdefault("last_observed_stage", stage)
+                if stage in (7, 8):
+                    result["terminal"] = j
+                    raise ValueError("cancelled or failed recovery")
+                observed[stage] = j
+        armed = None
+        if (out/"journal-armed.json").exists():
+            armed = journal(same("journal-armed")["raw"][JOURNAL], prev+1, 1)
+            r.require(r.n(armed, "requested") == trial and r.n(armed, "arm_done") == 1,
+                      "different arm observation")
+            result["arm"] = armed
         if (out/"timeout.json").exists():
             result["pending_at_timeout"] = same("timeout")["pending"]
         for name in ("after", "first", "core-6"):
@@ -338,13 +416,29 @@ def recover(out, kernel=None):
         result.update(report=summary, source=name)
         r.require(r.n(cycle, "depth") == trial//100000 and r.n(cycle, "wake_s") == 15,
                   "observed fallback or different wait")
-        r.require(name == "after" and result.get("pmset_rc") == 0 and summary["recovery"]["standby"]
+        r.require(name == "after" and type(result.get("pmset_rc")) is int and result["pmset_rc"] == 0
+                  and summary["recovery"]["standby"]
                   and (summary["recovery"]["scanout"] or {}).get("driver") == "ready"
                   and not summary["issues"] and summary["paired"] and summary["status"] == "resume"
                   and summary["reset"] is not None and item["raw"][TRIAL] == "0"
                   and not any(r.n(j, x) for x in ("fault", "poison", "undo", "veto")),
                   "incomplete or failed transaction")
         verify_journal(j, cycle, summary)
+        verify_capture(item["raw"], b["raw"], j, cycle, summary)
+        for stage, snapshot in observed.items():
+            r.require(r.n(snapshot, "prepare") == r.n(j, "prepare") and
+                      not any(r.n(snapshot, key) for key in ("veto", "poison", "undo")),
+                      "contradictory journal stage")
+            if stage == 6:
+                r.require(snapshot == j, "changed final journal")
+            if stage == 1 and snapshot.get("arm_done") == "1":
+                r.require(snapshot == armed, "inconsistent arm observation")
+        r.require(not any((out/(name+".json")).exists() for name in
+                          ("timeout", "unexpected", "abort", "observer-error")), "observer failed")
+        if armed:
+            r.require(all(r.n(j, key) == r.n(armed, key) for key in
+                      ("guard", "arm_done", "armed_rc", "rtc_start", "rtc_goal")),
+                      "alarm changed after arming")
         r.require((trial == 15 and summary["wake"] == "virtual_timer") or
                   (trial == 300015 and summary["rtc"] is True and summary["final_irq"] == 513),
                   "unconfirmed timed wake")

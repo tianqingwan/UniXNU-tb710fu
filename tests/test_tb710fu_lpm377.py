@@ -49,7 +49,10 @@ uint32_t rsc[16384], hc[3072], gcc[1024], key[128], alarm[128], rtc[128], stats[
 uint32_t smem[8],seconds,spi,blocks,osc,exits,parks,mode;
 bool cpuReady=true, peer=false, failOsiRestore=false, badTcs=false, linkStuck=false;
 uint64_t ticks;
-uint8_t reg[256],clockSec=10;
+uint8_t reg[256],clockSec=10,clockCtrl=128;
+bool invalidateAtPark=false, masked513=false;
+unsigned swallow=0;
+bool rtcFill=false;
 uint32_t intr[32],pdc[2048],observer[32],dsp[8];
 uint8_t ponEnable=128, ponLatch, ponRt;
 bool gpu=true,audio=true,hasDsp=false,audioFault=false;
@@ -65,7 +68,7 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
  if(base==mem(hc)){
    if(off==0x20){data[off/4]&=~val;return;}
    if(off==0x90){
-     if(val==0x17) ++parks;
+     if(val==0x17) {++parks;if(invalidateAtPark)clockSec=25;}
      if(val==0x18) ++exits;
      data[0x20/4]|=1024+(val==0x17?64:32);
      data[0x98/4]=linkStuck&&val==0x18;
@@ -74,13 +77,13 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
  if(base==mem(rsc) && badTcs && off==0xd00+672*3+0x2c && val) return;
  if((base==mem(alarm) || base==mem(rtc)) && off==0){
    uint8_t address=uint8_t(val>>4);
-   if(val&(1u<<27)) data[6]=base==mem(rtc)?(address==0x48?clockSec:address==0x46?128:0):reg[address];
-   else if(address==0x14) reg[0x18]&=~data[4];
-   else reg[address]=uint8_t(data[4]);
+   if(val&(1u<<27)) data[6]=base==mem(rtc)?(rtcFill?255:address==0x48?clockSec:address==0x46?clockCtrl:0):reg[address];
+   else if(address==0x14) {if(swallow!=1) reg[0x18]&=~data[4];}
+   else if(address!=0x48 || swallow!=2) reg[address]=uint8_t(data[4]);
    data[2]=1;
  }
- if(base==mem(alarm)&&off==0x108){assert(val==2);data[0x104/4]&=~val;}
- if(base==mem(key)&&off==0x108){assert(val==128);data[0x104/4]&=~val;}
+ if(base==mem(alarm)&&off==0x108){assert(val==2);if(swallow!=3)data[0x104/4]&=~val;}
+ if(base==mem(key)&&off==0x108){assert(val==128);if(swallow!=4)data[0x104/4]&=~val;}
  if(base==mem(observer)&&off==0){
    assert(val&(1u<<27)); unsigned addr=(val>>4)&255;
    data[2]=1;data[6]=addr==0x15?ponEnable:addr==0x18?ponLatch:ponRt;
@@ -117,7 +120,7 @@ int tb710fu_adsp_smem_peek(uint16_t,uint16_t item,uint32_t *out,uint32_t n){
 int tb710fu_cpu_sleep_votes_ready(){return cpuReady;}
 int tb710fu_lpm_cpu_safe(){return cpuSafe;}
 IOReturn armcpu_spi_attach(uint32_t,bool,void(*)(void*),void*,uint32_t*,uint64_t*){abort();}
-IOReturn armcpu_spi_mask(uint32_t,bool){abort();}
+IOReturn armcpu_spi_mask(uint32_t id,bool mask){assert(id==513 && mask);masked513=true;return 0;}
 uint32_t armcpu_gic_spi_status(uint32_t){abort();}
 }
 static void init(){
@@ -261,6 +264,8 @@ static void trialTests(){
  // A shuffled RPMh table, one valid zero, one unknown, early PSCI evidence.
  stats[18]=0x20524444;stats[26]=0x44535843;stats[34]=0xFFFFFFFF;
  assert(!control(300015));tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ journalCheck("stage=2 ");
+ assert(tb710fu_lpm_entry_ok() && gCycle.checks==1);
  journalCheck("stage=3 ");
  ticks+=15*19200000u;
  stats[27]=1;stats[28]=1;stats[30]=101;stats[32]=100;
@@ -303,6 +308,98 @@ static void trialTests(){
  assert(!gCycle.undo && parks==2 && exits==2);hasDsp=false;parks=exits=0;
  gSleepRpmhMode=1;assert(!control(0,sleepDepthSysctl));
  puts("PL378 trial and journal checked");
+}
+static void guardTests(){
+ constexpr uint64_t hz=19200000;
+ for(unsigned test=0;test<18;++test){
+   assert(!control(300015));tb710fu_lpm_before_sleep();
+   journalCheck("stage=1 steps=1 ");
+   journalCheck("guard=1 arm_done=1 armed_rc=0 rtc_start=10 rtc_now=10 rtc_goal=25 ");
+   switch(test){
+    case 0: reg[0x15]=0;break;
+    case 1: alarm[0x100/4]=0;break;
+    case 2: clockSec=9;break;
+    case 3: clockSec=24;ticks+=14*hz;break;
+    case 4: clockSec=25;break;
+    case 5: reg[0x18]=2;break;
+    case 6: reg[0x48]=1;break;
+    case 7: clockCtrl=0;break;
+    case 8: clockCtrl=255;break;
+    case 9: ticks+=3*hz;break; // frozen RTC
+    case 10: reg[0x46]^=1;break;
+    case 11: alarm[0x104/4]=2;break;
+    case 12: invalidateAtPark=true;break;
+    default: break;
+   }
+   tb710fu_lpm_enter_masked();
+   if(test<12) {
+     assert(!parks && !tb710fu_lpm_entry_ok() && gCycle.reject);
+     assert(gCycle.veto==(test==11 ? LpmRoute : LpmAlarm));
+   } else {
+     assert(gUfsState.parked && gVotesActive && mode);
+     if(test==12) {
+       assert(!tb710fu_lpm_entry_ok() && gCycle.reject==TooLate);
+       journalCheck("stage=2 ");journalCheck("allowed=0 ");
+     }
+     else {
+       clockSec=20;ticks+=10*hz;
+       assert(tb710fu_lpm_entry_ok() && gCycle.checks==1);
+       switch(test){
+        case 13: clockSec=19;break;
+        case 14: reg[0x15]=0;break;
+        case 15: ponLatch=128;break;
+        case 16: gpu=false;break;
+        case 17: intr[1]=1;break;
+       }
+       assert(!tb710fu_lpm_entry_ok() && gCycle.checks==2);
+       assert(gCycle.veto==(test==16 ? LpmGpu : (test==15 || test==17) ? LpmRoute : LpmAlarm));
+       if(test==17) assert(intr[1]==1);
+     }
+   }
+   if(test==10) reg[0x46]^=1; // return ownership for the teardown
+   assert(!tb710fu_lpm_fallback() && !gUfsState.parked && !gVotesActive && !mode);
+   tb710fu_lpm_exit_masked();tb710fu_lpm_complete();
+   assert(gCycle.veto && !gCycle.ok && !gPoison && gAlarmState==FreeAlarm);
+   assert(parks==exits);parks=exits=0;
+   clockCtrl=128;clockSec=10;reg[0x15]=2;alarm[0x100/4]=1;
+   invalidateAtPark=false;gpu=true;ponLatch=0;intr[1]=0;
+ }
+ const unsigned invalid[]={0xffu,UINT32_MAX};
+ for(const unsigned value : invalid){
+   assert(!control(300015));tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+   key[0x104/4]=value;onPmicIrq(nullptr);
+   assert(!tb710fu_lpm_pmic_should_wake() && key[0x104/4]==value && !gPmicKeyHits);
+   assert(gCycle.irqBits==4);
+   tb710fu_lpm_exit_masked();tb710fu_lpm_complete();
+   assert(key[0x104/4]==value);key[0x104/4]=0;
+ }
+ // A simultaneous key and alarm must not count as an isolated RTC wake.
+ assert(!control(300015));tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ key[0x104/4]=128;alarm[0x104/4]=reg[0x18]=2;clockSec=25;
+ assert(tb710fu_lpm_pmic_should_wake()==1 && gCycle.irqBits==3);
+ tb710fu_lpm_exit_masked();tb710fu_lpm_complete();journalCheck("irq_bits=3 ");
+ assert(!gPoison);clockSec=10;
+ for(unsigned fault=1;fault<=4;++fault){
+   assert(!control(300015));tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+   assert(tb710fu_lpm_entry_ok());swallow=fault;
+   if(fault==4) {
+     key[0x104/4]=128;
+     assert(tb710fu_lpm_pmic_should_wake()==1);
+   } else {
+     alarm[0x104/4]=reg[0x18]=2;reg[0x48]=1;clockSec=25;
+     rtcFill=true;assert(!tb710fu_lpm_pmic_should_wake());rtcFill=false;
+     assert(tb710fu_lpm_pmic_should_wake()==2);
+   }
+   tb710fu_lpm_exit_masked();tb710fu_lpm_complete();
+   assert(gPoison==(fault==4?LpmKey:LpmRtc) && gCycle.undo==gPoison);
+   assert(control(300015)==EBUSY);journalCheck("stage=8 ");
+   // Independent simulated boots only. Production never clears the latch.
+   gPoison=0;gAlarmState=FreeAlarm;swallow=0;clockSec=10;
+   key[0x104/4]=alarm[0x104/4]=reg[0x18]=reg[0x48]=0;
+   reg[0x40]=45;reg[0x46]=1;
+ }
+ assert(parks==exits);parks=exits=0;
+ puts("PL379 18 entry guards and two invalid key status patterns checked");
 }
 static void cycle(unsigned target,bool drop=false,bool wfi=false){
  // Inject previously authorized trials, then simulate a fault at PM entry.
@@ -349,7 +446,7 @@ static void cycle(unsigned target,bool drop=false,bool wfi=false){
  assert(!cycleSysctl(nullptr,nullptr,0,&out));puts(out.text);
 }
 int main(){
- init();trialTests();seconds=15; cycle(0);
+ init();trialTests();guardTests();seconds=15; cycle(0);
  assert(gCycle.wake==2 && parks==1 && exits==1 && !gPoison);
  assert(delta(0,gCycle.end-gCycle.begin).ticks==14u*19200000u);
  assert(!delta(1,gCycle.end-gCycle.begin).valid);
@@ -375,6 +472,13 @@ int main(){
  cycle(LpmPoison);assert(parks==prev+1 && exits==parks);
  mode=0;failOsiRestore=false;gPoison=0;linkStuck=true;
  cycle(0);assert((gPoison&LpmLink) && exits==parks+2);
+ journalCheck("stage=8 ");journalCheck("undo=4 poison=4 ");
+ const auto priorExits=exits;
+ cycle(0,false,true);
+ assert(exits==priorExits && !gUfsLinkAfter && gUfsState.parked);
+ gPmicIdleRun=0;
+ for(unsigned i=0;i<32;++i)onPmicIrq(nullptr);
+ assert(masked513 && !gPmicArmed && tb710fu_lpm_pmic_isolated());
  puts("PL377 LPM checked");
 }
 """
@@ -405,6 +509,7 @@ inline uint64_t qtimerTicks(){ticks+=192;return ticks;}
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn("PL377 LPM checked", result.stdout)
             self.assertIn("PL378 trial and journal checked", result.stdout)
+            self.assertIn("PL379 18 entry guards", result.stdout)
             self.check_consumers(result.stdout)
 
     def check_consumers(self, output):

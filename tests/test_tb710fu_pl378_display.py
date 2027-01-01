@@ -96,6 +96,9 @@ def input_source():
         // Cancel from on. Exactly two attempts even if duplicate callbacks follow.
         goodAfter=2;
         notice(kIOMessageSystemWillSleep); assert(!lit && !panelCanLight());
+        assert(!tb710fu_lpm_display_fault());
+        lit=true; assert(tb710fu_lpm_display_fault());
+        lit=false; assert(!tb710fu_lpm_display_fault());
         notice(kIOMessageSystemWillNotSleep);
         notice(kIOMessageSystemWillNotSleep);
         assert(resumes==2 && lit && lights==1 && !tb710fu_lpm_display_fault());
@@ -283,6 +286,42 @@ class Adapter(unittest.TestCase):
 
     def test_input_recovery(self):
         self.check(input_source())
+
+    def test_invalid_wake_samples(self):
+        s=(ROOT/'package/Tb710fuInput/Tb710fuInputProbe.cpp').read_text(encoding='utf-8')
+        callback=s[s.index('int checkStandbyPower(uint32_t intid)\n{'):s.index('void restoreStandby()\n{')]
+        self.check(r"""
+        #include <cassert>
+        #include <cstdint>
+        unsigned gWakeByPower,gWakeByCover,gStandbyCoverOpenCnt;
+        bool gStandbyCoverClosed=true, open=false;
+        struct {unsigned va;} gCoverPin{1};
+        struct {int pon_apid;} gKeys;
+        int gSpmi;
+        uint8_t sample=255;
+        enum {TB710FU_PON_RT_STS=16,TB710FU_PON_GEN3_KPDPWR=128};
+        int tb710fu_spmi_read8(int *,int,int,uint8_t *p){*p=sample;return 0;}
+        int (*tb710fu_lpm_pmic_should_wake)()=[]{return 0;};
+        bool tb710fu_lpm_cover_open(){return open;}
+        namespace BoardTrace {
+        enum {Key=1,Alarm,Cover,PollKey,PollCover};
+        unsigned mode=7;
+        struct {unsigned rejected;} live;
+        void candidate(unsigned){}
+        int confirm(unsigned,int code){return code;}
+        }
+        """ + callback + r"""
+        int main(){
+            assert(!checkStandbyPower(513) && !checkStandbyPower(27) && !checkStandbyPower(240));
+            assert(!gWakeByPower && !gWakeByCover && BoardTrace::live.rejected==1);
+            sample=128;
+            assert(checkStandbyPower(513)==BoardTrace::Key);
+            assert(checkStandbyPower(27)==BoardTrace::PollKey);
+            open=true; sample=0;
+            assert(!checkStandbyPower(27) && checkStandbyPower(27)==BoardTrace::PollCover);
+            assert(checkStandbyPower(240)==BoardTrace::Cover);
+        }
+        """)
 
 
 if __name__ == "__main__":
