@@ -35,6 +35,10 @@ PL384 的模式 2 在 `radio off applied` 后留下 `steps=0 msi=0 park=-5 resto
 
 根桥链路 detail 位 0 表示 link up，位 1 表示 training，4 表示全一。SMR 的低三位依次表示有效、有掩码、SID 匹配。S2CR 低两位是类型，位 2 表示 bank 匹配。FSR、iMSI 掩码与使能、PCI 命令字和 MSI 保留状态位。其他值用于辨别子步骤或全一读数。以 `nw_abi.h` 的 `nw_wifi_pm_issue` 为准。
 
+## PL385 实机预检修正
+
+首版 a61c4ff 首次关联后记录 `boot_pre=2 boot_err=7 boot_detail=1024`，无线仍在线。首版把任意非零 CB_FSR 判作故障。按 [arm-smmu 定义](https://github.com/torvalds/linux/blob/master/drivers/iommu/arm/arm-smmu/arm-smmu.h#L183-L206)，0x400 只有 FORMAT[10:9]=2。与本树 [非零上下文判据](../package/Tb710fuInput/Opd2515TelemetryProto.h#L240-L251)一致。此处只接受精确的 0 或 0x400，仍拒绝 bank 0、未知位、全一及带任何附加位的值。保留完整首错，禁止写 FSR。TTBR、iMSI、BAR、端点与回滚复核全部保留。没有 PL384 的 FSR 实测值，不能据此还原其首错。
+
 ## 验收
 
 1. 默认轮保持模式 0。先核对 `boot_pre=1 boot_err=0`、同次开机的存储、显示、触屏实划、蓝牙、无线双向传输和 RTC 正常，再考虑单独预约模式 2。预检缺失或异常时暂停试验。

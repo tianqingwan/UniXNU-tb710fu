@@ -2012,7 +2012,10 @@ static bool wifiRootRetained(nw_wifi_pm *pm)
     const uint32_t sctlr = smmuRead(ctx, cb);
     if (sctlr == ~0u || !(sctlr & 1u)) return fail(NW_PMI_SCTLR, sctlr == ~0u);
     const uint32_t fsr = smmuRead(ctx, cb + 0x58u);
-    if (fsr) return fail(NW_PMI_FSR, fsr);
+    // Bank zero was rejected above. CB_FSR[10:9] is FORMAT. This board
+    // also reports FORMAT=2 alone on an online, nonzero Wi-Fi context.
+    // Match the two exact clean readings, preserving every other bit on error.
+    if (fsr != 0u && fsr != 0x400u) return fail(NW_PMI_FSR, fsr);
     if (smmuRead(ctx, cb + 0x20u) != (uint32_t)gArena.table) return fail(NW_PMI_TTBR_LO, 0);
     if (smmuRead(ctx, cb + 0x24u) != (uint32_t)(gArena.table >> 32)) return fail(NW_PMI_TTBR_HI, 0);
     if (dbi[kDbiMsiAddrLo >> 2] != (uint32_t)gArena.iova) return fail(NW_PMI_IMSI_LO, 0);

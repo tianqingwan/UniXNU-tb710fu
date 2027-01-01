@@ -80,6 +80,43 @@ int main() {
     initRoot(); edge=1; untouched(NW_PMI_REQUEST);
     initRoot(); edge=2; untouched(NW_PMI_REQUEST);
 
+    // PL385's connected station returned FORMAT=2 on a nonzero context bank.
+    // Only the exact observed value and the existing zero baseline are clean.
+    auto connected=[] {
+        initRoot();
+        assert(gArena.bank!=0);
+        smmu[0x2058/4]=0x400u;
+    };
+    for(unsigned i=0;i<32;++i) {
+        if(i==10)continue;
+        for(unsigned format : {0u,0x400u}) {
+            initRoot();
+            const unsigned bad=format | (1u<<i);
+            smmu[0x2058/4]=bad;
+            untouched(NW_PMI_FSR);
+            assert(gSleepStats.detail==bad && smmu[0x2058/4]==bad);
+        }
+    }
+    initRoot(); smmu[0x2058/4]=~0u; untouched(NW_PMI_FSR);
+    assert(gSleepStats.detail==~0u);
+    connected(); gArena.bank=0; untouched(NW_PMI_MAP);
+    connected(); ++smmu[0x2020/4]; untouched(NW_PMI_TTBR_LO);
+    connected(); ++smmu[0x2024/4]; untouched(NW_PMI_TTBR_HI);
+    connected(); ++dbi[kDbiMsiAddrLo/4]; untouched(NW_PMI_IMSI_LO);
+    connected(); ++dbi[kDbiMsiAddrHi/4]; untouched(NW_PMI_IMSI_HI);
+    connected(); ++dbi[kDbiMsiMask0/4]; untouched(NW_PMI_IMSI_MASK);
+    connected(); --dbi[kDbiMsiEnable0/4]; untouched(NW_PMI_IMSI_ENABLE);
+    connected(); cfg[TB710FU_WIFI_PCI_BAR0/4]=0; untouched(NW_PMI_ROOT_BAR);
+    connected(); failRead=4; untouched(NW_PMI_CMD);
+    connected(); failRead=0x52; untouched(NW_PMI_MSI);
+    connected(); edge=5; run(Normal);
+    assert(gSleepStats.pre==1 && gSleepStats.phase==4 && gSleepStats.steps==1023);
+    assert(!gSleepStats.enter_err && !gSleepStats.exit_err && !gSleepFatal);
+    assert(stops==1 && opens==1 && writes==2 && cmd==6 && smmu[0x2058/4]==0x400u);
+    connected(); edge=6; run(Normal);
+    assert(gSleepStats.steps==31 && gSleepFatal && !opens && writes==1 && cmd==2);
+    assert(gSleepStats.exit_err==NW_PMI_FSR && gSleepStats.exit_detail==0x402u);
+
     // Same PL384 signature, but induced only *after* the successful preflight.
     // No reopen through a broken root, even when no TX step was completed.
     initRoot(); edge=3; run(Normal);
@@ -109,6 +146,11 @@ int main() {
     wifiBootCheck();
     assert(gBootCheck==2 && gBootIssue==NW_PMI_FSR && gBootDetail==8);
     assert(writes==2 && stops==1 && opens==1 && !gSleepFatal && gSleepOnline);
+    connected(); gBootCheck=0;
+    wifiBootCheck();
+    assert(gBootCheck==1 && !gBootIssue && !gBootDetail && cfgReads);
+    assert(!gSleepArmed && !gSleepGeneration && smmu[0x2058/4]==0x400u);
+    assert(writes==2 && stops==1 && opens==1 && !gSleepFatal && gSleepOnline);
 }
 """
 
@@ -132,7 +174,8 @@ class WifiPreflight(unittest.TestCase):
     if(awake && edge==4){++opens;return -EIO;}
     up=awake;""")
         fake = fake[:fake.index("    const bool accepted")] + """
-    const bool accepted = edge==5;
+    const bool accepted = edge==5 || edge==6;
+    if(edge==6)smmu[0x2058/4]|=2;
     if(edge==3){linkState=16; smmu[0x2058/4]=2;}
 """ + fake[fake.index("    assert(bool(tb710fu_wifi_sleep_ready())"):]
         # Simulate a notifier timeout or early wake during a read-only pass.
