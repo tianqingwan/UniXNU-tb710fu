@@ -272,7 +272,7 @@ static int touch_status_sysctl SYSCTL_HANDLER_ARGS
     (void)arg1;
     (void)arg2;
     if (req->newptr) return EPERM;
-    char status[512];
+    char status[768];
     const size_t length = tb710fu_touch_status(status, sizeof(status));
     return SYSCTL_OUT(req, status, length + 1u);
 }

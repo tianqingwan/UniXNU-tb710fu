@@ -8,6 +8,9 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#define TB710FU_LPM_PRIORITY_HOOK 1
 #include "Tb710fuWakeRoutes.h"
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -297,6 +300,7 @@ struct Cycle {
     int armRc;
     bool armDone;
     uint64_t armTicks;
+    uint64_t mapsAt, armedAt, handoffAt, maskedAt;
     uint64_t dispatch, inlineAt, resetAt;
     unsigned calls;
     bool ok, osi, deadline, tables, armed;
@@ -1548,6 +1552,40 @@ void takeTrial(unsigned epoch) {
 // One writer, serialized by the PM state machine. Readers never take a PM,
 // display or UFS lock. Only bounded scalar stores run on the masked path.
 // This is a volatile observation, not a promise of survival across reboots.
+// The board prepares during the general WillSleep pass. A priority client
+// sees the later pass after the initial clients have had a chance to reply.
+// Observe only. Never change the message, ask for an ACK or take a PM lock.
+namespace PrepareNotice {
+constexpr uint64_t pending=1ULL<<63;
+uint64_t mark;
+unsigned installed;
+
+void start(unsigned seq) {
+    __atomic_store_n(&mark,pending|seq,__ATOMIC_RELEASE);
+}
+
+#ifdef TB710FU_LPM_PRIORITY_HOOK
+IOReturn observe(void *, void *, natural_t message, ::IOService *, void *, vm_size_t) {
+    if (message==kIOMessageSystemWillSleep) {
+        uint64_t ticket=__atomic_load_n(&mark,__ATOMIC_ACQUIRE);
+        if ((ticket&pending) && __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmPrepared) {
+            const uint64_t now=qtimerTicks();
+            // A duplicate or a delayed writer from an older cycle cannot
+            // overwrite the first observation of this transaction.
+            if (!(now&pending))
+                (void)__atomic_compare_exchange_n(&mark,&ticket,now,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+        }
+    }
+    return kIOReturnSuccess;
+}
+#endif
+
+uint64_t stamp(uint64_t startAt, uint64_t limit) {
+    const uint64_t at=__atomic_load_n(&mark,__ATOMIC_ACQUIRE);
+    return !(at&pending) && startAt && at>=startAt && at<=limit ? at : 0;
+}
+} // namespace PrepareNotice
+
 namespace Journal {
 using namespace TbSleep::Rpmh;
 enum Step : unsigned { Prepare=1, Entry, Allowed, Returned, Restored, Finished, Cancelled, RestoreFailed };
@@ -1558,7 +1596,8 @@ enum Slot : unsigned {
     Prepared, Required, Ready, Known, Awake, ArmDone, ArmRc, RtcStart, RtcNow, RtcGoal,
     Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains,
     UfsStep=Domains+5*3, UfsLane, UfsReg, UfsValue, UfsExpected, UfsMask,
-    UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, AhbBefore, AhbResume, AhbChecks, Length
+    UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, AhbBefore, AhbResume, AhbChecks,
+    MapsAt, RtcAt, ArmedAt, HandoffAt, PriorityHook, PriorityAt, MaskedAt, Length
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
@@ -1637,6 +1676,15 @@ void publish(Step step, bool refresh=false) {
     put(UfsExpected,u.expected); put(UfsMask,u.mask); put(UfsExits,u.exits); put(UfsStateBits,u.state);
     put(UfsMode,c.ufs); put(UfsParkResult,uint32_t(gUfsParkRc)); put(UfsUnparkResult,uint32_t(gUfsUnparkRc));
     put(AhbBefore,gAhb.before); put(AhbResume,gAhb.resume); put(AhbChecks,gAhb.checks);
+    if (step==Prepare) {
+        put(MapsAt,c.mapsAt); put(RtcAt,c.armTicks); put(ArmedAt,c.armedAt);
+        put(PriorityHook,__atomic_load_n(&PrepareNotice::installed,__ATOMIC_ACQUIRE));
+    } else if (!refresh && (step==Entry || !c.entered)) {
+        // Freeze at masked entry or pre-entry cancellation. The separate
+        // notifier never writes to the journal or the PM owner's cycle.
+        put(HandoffAt,c.handoffAt); put(MaskedAt,c.maskedAt);
+        put(PriorityAt,PrepareNotice::stamp(c.handoffAt,c.entered ? c.maskedAt : now));
+    }
     if (step==Entry && !refresh) capture(baseline);
     if (step==Returned) {
         const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
@@ -1698,7 +1746,11 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         if (k<0 || size_t(k)>=sizeof(buf)-size) return EOVERFLOW;
         size+=size_t(k);
     }
-    return SYSCTL_OUT(req,buf,size+1);
+    const int k=snprintf(buf+size,sizeof(buf)-size,
+        " maps_at=%llu rtc_at=%llu armed_at=%llu handoff_at=%llu priority_hook=%llu priority_at=%llu masked_at=%llu",
+        copy[MapsAt],copy[RtcAt],copy[ArmedAt],copy[HandoffAt],copy[PriorityHook],copy[PriorityAt],copy[MaskedAt]);
+    if (k<0 || size_t(k)>=sizeof(buf)-size) return EOVERFLOW;
+    return SYSCTL_OUT(req,buf,size+size_t(k)+1);
 }
 } // namespace Journal
 
@@ -1985,6 +2037,12 @@ extern "C" void tb710fu_lpm_init_boot(void) {
     token=qtimerTicks(); // host-only fixture
 #endif
     __atomic_store_n(&Journal::epoch,token ? token : 1,__ATOMIC_RELEASE);
+#ifdef TB710FU_LPM_PRIORITY_HOOK
+    // Same lifetime as the built-in board's general notifier. Failure
+    // only makes priority timing unavailable, never gates board sleep.
+    const bool installed=registerPrioritySleepWakeInterest(PrepareNotice::observe,nullptr,nullptr)!=nullptr;
+    __atomic_store_n(&PrepareNotice::installed,unsigned(installed),__ATOMIC_RELEASE);
+#endif
     int depth=3;
     (void)PE_parse_boot_argn("tb710fu-sleep-depth",&depth,sizeof(depth));
     __atomic_store_n(&gControlLock,IOLockAlloc(),__ATOMIC_RELEASE);
@@ -2028,6 +2086,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     if (depth && gSleepUfsMode>=1 && !gPoison) {
         (void)ensureUfsMapped();
     }
+    c.mapsAt=qtimerTicks();
     gAlarmRc = 1;
     const uint32_t wakeS = armcpu_sleep_wake_after(0, 0u);
     if (depth >= 1 && wakeS > 0u && gPmicAlarm.rc == 0) {
@@ -2045,10 +2104,14 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     }
     c.armDone=true;
     c.armRc=gAlarmRc;
+    c.armedAt=qtimerTicks();
     // Readers can capture the arm result even while the control lock is held.
     Journal::publish(Journal::Prepare,true);
-    readSocModes(gBefore);
+    // Only masked entry owns the baseline for gAfter. A cancelled prepare
+    // never publishes a delta. Avoid nine redundant stats MMIO reads here.
     gHaveDelta = false;
+    PrepareNotice::start(seq);
+    c.handoffAt=qtimerTicks();
     prepare.hand(LpmPrepared);
 }
 
@@ -2194,6 +2257,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     if (!enter.owns) return;
     enter.hand(LpmMasked);
     auto &c=gCycle;
+    c.maskedAt=qtimerTicks();
     c.entered=1;
     const int depth=int(c.depth), rpmhMode=int(c.tier), ufsMode=int(c.ufs);
     readSocModes(gBefore);

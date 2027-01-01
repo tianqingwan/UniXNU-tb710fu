@@ -25,8 +25,14 @@ def input_source():
     using vm_size_t=unsigned long;
     using IOReturn=int;
     #define TB710FU_LOG(...) do {if (false) std::printf(__VA_ARGS__);} while(0)
-    struct IOLock { bool held; } lock;
-    void IOLockLock(IOLock *p) { assert(p && !p->held); p->held=true; }
+    struct IOLock { bool held; } lock, fwLock;
+    IOLock *gTouchFwLock=&fwLock;
+    unsigned fwDrains;
+    void IOLockLock(IOLock *p) {
+        assert(p && !p->held && !lock.held && !fwLock.held);
+        if (p==gTouchFwLock) ++fwDrains;
+        p->held=true;
+    }
     void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
     bool lit=true, closing=false, failed=false;
     unsigned hall=1, ready=1, resumes=0, lights=0, activity=0, goodAfter=1, finalReady=1;
@@ -48,7 +54,6 @@ def input_source():
         return true;
     }
     bool tb710fu_backlight_unpark(uint32_t g) {return !lit && g==powerGen && tb710fu_backlight_power(true);}
-    void (*tb710fu_gop_sleep_suspend)()=[](){ready=0;resumes=0;};
     bool (*tb710fu_gop_sleep_resume)()=[](){assert(lock.held); ++resumes; if(resumes>=goodAfter)ready=finalReady; return ready!=0;};
     struct IOService {
         static IOService *getPMRootDomain(){static IOService root;return &root;}
@@ -64,9 +69,14 @@ def input_source():
     Tb710fuWakeCycle gWakeCycle;
     Tb710fuEntryKey gEntryKey;
     Tb710fuTouchResume gTouchResume;
+    void (*tb710fu_gop_sleep_suspend)()=[](){
+        assert(!fwLock.held && fwDrains==gStandbyWill);
+        assert(Tb710fuTouchResume::parked(gTouchResume.ticket()));
+        ready=0;resumes=0;
+    };
     unsigned gStandbyRestored, gTouchCancelResume;
     using event_t = void *;
-    void thread_wakeup(event_t t){assert(t==&gTouchResume && ready && !lock.held);}
+    void thread_wakeup(event_t t){assert(t==&gTouchResume && ready && !lock.held && !fwLock.held);}
     struct Tb710fuPenSleep {enum End {Waking,Cancelled};};
     void beginPenSleep(){} void endPenSleep(Tb710fuPenSleep::End){}
     void (*tb710fu_lpm_after_wake)();
@@ -144,6 +154,7 @@ def input_source():
         notice(kIOMessageSystemWillSleep);++gStandbyRestored;notice(kIOMessageSystemHasPoweredOn);
         assert(!lit && activity==before && resumes==2 && !panelCanLight());
         assert(Tb710fuTouchResume::parked(gTouchResume.ticket()));
+        assert(fwDrains && fwDrains==gStandbyWill && !fwLock.held);
         std::puts("PL378 InputProbe real PM handlers + promotion/cover tests passed");
     }
     """

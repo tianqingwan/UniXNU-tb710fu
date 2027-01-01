@@ -104,6 +104,9 @@ int tb710fu_nvt_read(void *, int, uint8_t *, unsigned) {
     if (frame == 3 && kind == 7) fail = true;
     return 0;
 }
+bool readTouchPacket(uint32_t, uint8_t *p, unsigned n) {
+    return tb710fu_nvt_read(&gChip, gChip.event_buf, p, n) == TB710FU_NVT_OK;
+}
 bool tb710fu_nvt_pen_notification(const uint8_t *, unsigned) { return false; }
 int tb710fu_nvt_decode_points(uint8_t *, unsigned, int, int, tb710fu_nvt_point *p, int) {
     p[0] = {80, 100};
@@ -127,6 +130,7 @@ void taps(unsigned scenario) {
     auto pollSleep = [](int) {};
     struct { unsigned ticket() const { return 0; } } gTouchResume;
     const auto touchTicket = gTouchResume.ticket();
+    const bool fwBlocked = false;
     (void)touchTicket;
 """, extract(touch, "    bool dtwDown = false;", "    nanoseconds_to_absolutetime(250000000ull"),
             r"""
@@ -139,7 +143,7 @@ void taps(unsigned scenario) {
             assert(tb710fu_backlight_power(true) && tb710fu_backlight_power(false));
         }
 """, extract(touch, "        const uint32_t panelTicket =", "        if (penDetectNs && !tb710fu_pen_get())"),
-            extract(touch, "            if (!touch_dark_gesture_valid(darkTicket))",
+            extract(touch, "            if (fwBlocked || !touch_dark_gesture_valid(darkTicket))",
                     "        if (displayOff) __atomic_store_n(&gPenDirty"), r"""
     assert(requested == (kind == 0 || kind == 7) && gDtwWakes == (kind == 0));
     if (kind == 7) { assert(tb710fu_backlight_is_off()); fail = false; }

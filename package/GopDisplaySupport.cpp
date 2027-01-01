@@ -2472,6 +2472,14 @@ extern "C" int tb710fu_gop_sleep_ready(void)
     return static_cast<int>(__atomic_load_n(&gDisplayReady, __ATOMIC_ACQUIRE));
 }
 
+// The input worker can span multiple dark wakes. Count verified timing
+// engine stops, independent of whether the system subsequently slept.
+static uint32_t gScanoutStops;
+extern "C" uint32_t tb710fu_gop_scanout_stops(void)
+{
+    return __atomic_load_n(&gScanoutStops, __ATOMIC_ACQUIRE);
+}
+
 extern "C" int tb710fu_gop_sleep_prepared(void)
 {
     return static_cast<int>(__atomic_load_n(&gDisplayPrepared, __ATOMIC_ACQUIRE));
@@ -2498,6 +2506,10 @@ extern "C" void tb710fu_gop_sleep_suspend(void)
         SleepDisplayIo io = {fw ? scanoutCtl() : nullptr};
         gPanelPower.sleeping = gPanelPower.pendingOn = true;
         gDisplayCycle.suspend(io, fw);
+        // Cycle::suspend clears prepared on reentry. Success requires DCS
+        // acknowledgement, both INTFs stopped and both frame counters still.
+        if (gDisplayCycle.prepared)
+            __atomic_add_fetch(&gScanoutStops, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gDisplayPrepared, unsigned(gDisplayCycle.prepared), __ATOMIC_RELEASE);
     }
     IOLockUnlock(lock);
