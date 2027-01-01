@@ -24,6 +24,8 @@ MIN_PERCENT = 40
 SUDO = ("/usr/bin/sudo", "-n")
 JOURNAL = "lpm_journal"
 TRIAL = "lpm_trial"
+AHB = ("ahb_before", "ahb_resume", "ahb_checks")
+UFS_FIRST = ("ufs_step", "ufs_lane", "ufs_reg", "ufs_value", "ufs_expected", "ufs_mask")
 # None of these string nodes require a display-driver lock.
 FAST = ("lpm_cycle", "sleep_residency", "sleep_evidence", "sleep_cpu",
         "lpm_stats", "wake_trace", "wake_routes", "wake_spmi")
@@ -175,34 +177,75 @@ def settled(item, b, seq):
             and raw["sleep_drain"] != b["raw"]["sleep_drain"])
 
 
+def display_transition(text, prev):
+    """Only recoveryFaults() bit 0 can differ while the old cycle is still published."""
+    j = journal(text, prev, 6 if prev else 0)
+    epoch = j.get("epoch")
+    if epoch is None:
+        return None, None  # legacy journals still require byte-identical polling
+    r.require(re.fullmatch(r"[1-9][0-9]{0,19}", epoch) and int(epoch) < 1 << 64,
+              "invalid observer epoch")
+    r.require(j.get("guard") == "1" and clean_live(j) and
+              all(j.get(key) == "0" for key in ("reject", "parked", "gated", "failed_at")),
+              "unsafe observer baseline")
+    return epoch, re.sub(r"(?<!\S)fault=0(?=\s|$)", "fault=1", text, count=1)
+
+
+def same_epoch(text, epoch):
+    return epoch is None or re.findall(r"(?<!\S)epoch=(\S*)", text) == [epoch]
+
+
+def clean_live(j):
+    if any(k in j for k in AHB):
+        if not all(k in j for k in AHB) or any(j.get(k) != "0" for k in UFS_FIRST):
+            return False
+    return j.get("open") == "1" and all(j.get(k) == "0" for k in ("fault", "poison", "undo", "veto"))
+
+
 def observe(out, b, read):
     """Run in an independent session. No sudo, PM requests or writes to sysctls."""
     k, session, prev, _ = r.header(b)
-    r.require((k, session) == r.identity() and read(JOURNAL) == b["raw"][JOURNAL],
+    initial = b["raw"][JOURNAL]
+    r.require((k, session) == r.identity() and read(JOURNAL) == initial,
               "observer baseline mismatch")
+    epoch, display = display_transition(initial, prev)
     save(out, "ready", record(b, pid=os.getpid()))
     deadline = time.monotonic() + 125
     seen = set()
     captures = 0
     last_error = None
+    last_stage = 0
+    pending = {}
     while time.monotonic() < deadline:
         if (out / "abort.json").exists():
             return
         try:
             text = read(JOURNAL)
-            if text == b["raw"][JOURNAL]:
+            if not last_stage and (text == initial or (display is not None and text == display)):
+                # PL382: the display may turn off before LPM increments seq.
+                # Preserve one sample in RAM until the next normal record.
+                # No extra disk writes or deadline extension during this gap.
+                if text == display and not pending:
+                    pending["display_before"] = dict(utc_ns=time.time_ns(), journal=text)
                 time.sleep(.1)
                 continue
             m = re.match(r"seq=(\d+) stage=(\d+)\b", text)
-            if not m or int(m[1]) != prev+1 or int(m[2]) not in range(1, 9):
-                save(out, "unexpected", record(b, raw={JOURNAL: text}))
+            if (not m or int(m[1]) != prev+1 or int(m[2]) not in range(1, 9)
+                    or int(m[2]) < last_stage or not same_epoch(text, epoch)):
+                save(out, "unexpected", record(b, raw={JOURNAL: text}, **pending))
                 return
-            stage = int(m[2])
+            stage = last_stage = int(m[2])
+            # A repeated poll can catch a fault absent from the first and
+            # last records. Keep it once, without losing a later stage 8.
+            if stage in seen and "fault" not in seen and not clean_live(r.fields(text)):
+                save(out, "journal-fault", record(b, raw={JOURNAL: text}))
+                seen.add("fault")
             if stage == 1 and "arm" not in seen and re.search(r"\barm_done=1\b", text):
                 save(out, "journal-armed", record(b, raw={JOURNAL: text}))
                 seen.add("arm")
             if stage not in seen:
-                save(out, f"journal-{stage}", record(b, raw={JOURNAL: text}))
+                save(out, f"journal-{stage}", record(b, raw={JOURNAL: text}, **pending))
+                pending.clear()
                 raw, missing = {JOURNAL: text}, {}
                 for key in FAST:
                     try:
@@ -221,17 +264,22 @@ def observe(out, b, read):
                 # record with a later PM cycle. Preserve even malformed snapshots.
                 if captures == 1:
                     save(out, "first", item)
-                if r.header(item)[:3] != (k, session, prev+1):
+                if (r.header(item)[:3] != (k, session, prev+1)
+                        or not same_epoch(item["raw"][JOURNAL], epoch)):
                     save(out, "unexpected", item)
                     return
-                journal(item["raw"][JOURNAL], prev+1, stage)
+                captured = journal(item["raw"][JOURNAL], prev+1, stage)
+                if stage == 6 and not clean_live(captured):
+                    save(out, "unexpected", item)
+                    return
                 save(out, "after", item)
                 if stage == 7 or captures >= 8 or settled(item, b, prev+1):
                     return
         except ERRORS as exc:
             last_error = str(exc)
         time.sleep(.3)
-    save(out, "timeout", record(b, error=last_error, pending=ctl(TRIAL), journal=ctl(JOURNAL)))
+    save(out, "timeout", record(b, error=last_error, pending=ctl(TRIAL), journal=ctl(JOURNAL),
+                                **pending))
 
 
 def watch(out):
@@ -319,12 +367,44 @@ def verify_journal(j, c, summary):
               "inconsistent journal and CPU/firmware counters")
 
 
+def verify_pl383_ufs(j, c):
+    """A completed attended PL383 run must also prove clean storage recovery."""
+    before, resume, checks = (r.n(j, k) for k in AHB)
+    state, exits, hcs = (r.n(j, k) for k in ("ufs_state", "ufs_exits", "hcs"))
+    deep = bool(r.n(c, "depth"))
+    r.require(r.n(j, "ufs_mode") == r.n(c, "ufs") == 2 and
+              all(r.n(j, "ufs_"+k) == r.n(c, k) == (0 if deep else 1) for k in ("park", "unpark")) and
+              not any(r.n(j, k) for k in (*UFS_FIRST, "parked", "gated", "undo", "poison")),
+              "UFS fault, retry, different mode or incomplete restore")
+    if not deep:
+        r.require(not any((before, resume, checks, state, exits, hcs)), "unexpected UFS activity in WFI")
+        return
+    # Only bits 28 (HWCG) and 29 (FSM) are optional. AHB is never written.
+    gated = state & 255
+    r.require(exits == 1 and 0 < hcs < r.MASK and hcs & 11 == 11 and
+              (state >> 16) & ~0x3000 == 0x1ff and gated < 128 and (state >> 8 & 255) == gated,
+              "incomplete UFS gates, EXIT or HCS")
+    r.require(0 <= before < r.MASK and 0 <= resume < r.MASK and before & 3 == resume & 3,
+              "AHB control mismatch")
+    if before & 3 == 3:
+        # Both AXI feeds are required in this mode. CLK_OFF may still be set.
+        r.require(checks == 3 and gated & 0x60 == 0x60 and state & (1 << 28),
+                  "incomplete AHB automatic clock or controller checks")
+    else:
+        r.require(checks == 0 and (not (resume >> 31) or
+                  ((resume >> 28) & 7) == 2 and state & (1 << 29)), "AHB did not resume")
+
+
 def verify_capture(raw, old, j, c, summary):
     """Require the attended trial's exact board profile and a matching recovery."""
     guarded_baseline(old)
     r.require(summary["guard"] and summary["cohort"] and j["guard"] == "1" and
               not r.n(j, "rc"), "missing guard, cohort or PSCI error")
     r.require((r.n(c, "ufs"), r.n(c, "rpmh")) == (2, 1), "different UFS/RPMh profile")
+    prior = r.fields(old[JOURNAL])
+    if any(key in prior or key in j for key in AHB):
+        r.require(all(key in prior for key in AHB), "missing AHB baseline")
+        verify_pl383_ufs(j, c)
     trace = r.fields(raw["wake_trace"])
     standby = r.fields(raw["standby_status"])
     prev = r.fields(old["standby_status"])
@@ -365,12 +445,16 @@ def recover(out, kernel=None):
     try:
         b = load(out, "before")
         k, session, prev = baseline(b, r.uuid_text(kernel or b["kernel"]))
+        epoch, _ = display_transition(b["raw"][JOURNAL], prev)
         r.require(re.fullmatch("[0-9a-f]{32}", b["run"]), "bad run ID")
 
         def same(name):
             obj = load(out, name)
             r.require(all(obj[key] == b[key] for key in ("run", "kernel", "session")),
                       "different run, kernel or boot: " + name)
+            if JOURNAL in obj.get("raw", {}):
+                r.require(same_epoch(obj["raw"][JOURNAL], epoch),
+                          "different or missing journal epoch: " + name)
             return obj
 
         trial, intent = same("request")["trial"], same("intent")["trial"]
@@ -425,19 +509,24 @@ def recover(out, kernel=None):
                   "incomplete or failed transaction")
         verify_journal(j, cycle, summary)
         verify_capture(item["raw"], b["raw"], j, cycle, summary)
+        if (out/"first.json").exists():
+            first = same("first")
+            r.require(journal(first["raw"][JOURNAL], prev+1, 6) == j,
+                      "changed first terminal journal")
         for stage, snapshot in observed.items():
-            r.require(r.n(snapshot, "prepare") == r.n(j, "prepare") and
-                      not any(r.n(snapshot, key) for key in ("veto", "poison", "undo")),
+            r.require(r.n(snapshot, "prepare") == r.n(j, "prepare") and clean_live(snapshot)
+                      and all((key in snapshot) == (key in j) for key in AHB),
                       "contradictory journal stage")
             if stage == 6:
                 r.require(snapshot == j, "changed final journal")
             if stage == 1 and snapshot.get("arm_done") == "1":
                 r.require(snapshot == armed, "inconsistent arm observation")
         r.require(not any((out/(name+".json")).exists() for name in
-                          ("timeout", "unexpected", "abort", "observer-error")), "observer failed")
+                          ("timeout", "unexpected", "abort", "observer-error", "journal-fault")), "observer failed")
         if armed:
-            r.require(all(r.n(j, key) == r.n(armed, key) for key in
-                      ("guard", "arm_done", "armed_rc", "rtc_start", "rtc_goal")),
+            r.require(clean_live(armed) and all((key in armed) == (key in j) for key in AHB)
+                      and all(r.n(j, key) == r.n(armed, key) for key in
+                      ("prepare", "guard", "arm_done", "armed_rc", "rtc_start", "rtc_goal")),
                       "alarm changed after arming")
         r.require((trial == 15 and summary["wake"] == "virtual_timer") or
                   (trial == 300015 and summary["rtc"] is True and summary["final_irq"] == 513),

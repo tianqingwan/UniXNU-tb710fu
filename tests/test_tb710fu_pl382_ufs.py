@@ -58,14 +58,12 @@ inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
         if (parks && off==b.cbcr && inject("gate_read_fail")) return ~0u;
         if (off==b.cbcr && inject("bad_snapshot")) return ~0u;
         if (off==b.cbcr && afterGate && inject("late_bad")) return ~0u;
-        if (off==0x24 && afterGate && inject("ahb_down")) return 0x80000003u;
+        if (off==0x24 && afterGate && inject("ahb_down")) return 0x80000001u;
         if (off==0x24 && afterGate && inject("stale_ahb")) {
-            // Make pass one restore the enable, then fail readiness. On pass
-            // two lose the vote readback while NoC independently reads ON.
+            // AHB stays voted throughout. Fail the first readiness poll,
+            // then lose the vote while the NoC independently reads ON.
             ++ahbReads;
-            if (ahbReads==1) return 0;
-            if (ahbReads==2) return 1;
-            if (ahbReads<103) return 0x80000001u;
+            if (ahbReads<=101) return 0x80000001u;
             return 0xa0000000u;
         }
     }
@@ -73,6 +71,7 @@ inline uint32_t rd32(volatile uint8_t *base, uint32_t off) {
 }
 inline void wr32(volatile uint8_t *base, uint32_t off, uint32_t val) {
     if (base==mem(gcc)) {
+        assert(off!=0x24); // PL383 retains AHB, even on unwind.
         ++writes;
         const auto b=kSm8650UfsBranches[lane];
         if ((off==b.cbcr && (inject("external_cbcr") || inject("gate_read_fail"))) ||
@@ -109,7 +108,7 @@ int main(int argc,char **argv) {
     if (inject("fsm")) cb=0xa0000001;
     if (inject("halted")) cb=0x80000001;
     if (inject("skip")) cb=2;
-    if (inject("ahb_down")) gcc[0x24/4]=3;
+    if (inject("ahb_down")) gcc[0x24/4]=1;
     if (inject("late_fail")) linkStuck=true;
     if (inject("gate_mux") || inject("restore_mux")) assert(b.mux);
     hc[0x18/4]=0x123;
@@ -156,7 +155,7 @@ int main(int argc,char **argv) {
     if (inject("recover_ref") || inject("retry") || inject("normal") || inject("hwcg") || inject("skip") || inject("fsm")) {
         assert(!gPoison && !gCycle.undo && !gUfsUnparkRc && !gUfsState.parked);
         assert((e.state&0x1ff0000u)==0x1ff0000u);
-        const unsigned mask=inject("skip") ? 255u^(1u<<lane) : 255u;
+        const unsigned mask=0x7fu & ~(inject("skip") ? (1u<<lane) : 0u);
         assert((e.state&65535)==mask*257);
         if (inject("retry")) {
             assert(e.step==UfsResult && e.reg==0x98 && e.value==7 && e.exits==2 && (e.state&UfsRetry));
@@ -216,7 +215,9 @@ class UfsRecovery(unittest.TestCase):
                                   "both_enter", "wrong_enter", "late_opposite", "enter_pre_ack",
                                   "enter_post_ack", "residual_enter", "miss_enter", "both_exit",
                                   "wrong_exit", "exit_pre_ack", "exit_post_ack", "residual_exit")}
-        for key in ("gate_vote", "restore_vote", "bad_snapshot", "skip", "late_bad"):
+        for key in ("gate_vote", "restore_vote"):
+            cases[key] = range(7)  # AHB is no longer a writable branch
+        for key in ("bad_snapshot", "skip", "late_bad"):
             cases[key] = range(8)
         cases["gate_read_fail"] = cases["external_cbcr"] = (0, 1)
         cases["external_mux"] = (1,)

@@ -164,7 +164,7 @@ uint32_t gWakeTemplateCount = 0u;
 volatile int gSleepDepth = 0;       // actual setting while the PM transaction is active
 volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
 volatile int gSleepRpmhMode = 1;    // 0=off, 1=DDR (MC0/SH0/ACV, verified), 2=all buses, 3=buses+rails
-volatile int gSleepUfsMode = 2;     // 0=off, 1=Hibern8, 2=Hibern8 + SM8650 GCC UFS clock gate (verified)
+volatile int gSleepUfsMode = 2;     // 0=off, 1=Hibern8, 2=Hibern8 + SM8650 GCC UFS clock gate, retaining AHB
 volatile int32_t gLastOsiRc = 0;
 volatile int32_t gLastVotesRc = 0;
 volatile uint32_t gVotesActive = 0u;
@@ -184,9 +184,14 @@ constexpr UfsBranch kSm8650UfsBranches[] = {
     {0x074u, 0u},      // gcc_ufs_phy_ice_core_clk
     {0x018u, 0u},      // gcc_ufs_phy_axi_clk
     {0x0e4u, 0u},      // gcc_aggre_ufs_phy_axi_clk
-    {0x024u, 0u},      // gcc_ufs_phy_ahb_clk (last off, first on)
+    {0x024u, 0u},      // gcc_ufs_phy_ahb_clk (shared, read-only)
 };
 constexpr uint32_t kUfsBranchCount = sizeof(kSm8650UfsBranches) / sizeof(kSm8650UfsBranches[0]);
+
+constexpr unsigned kUfsAxi=5u, kUfsAggre=6u, kUfsAhb=7u;
+static_assert(kUfsBranchCount==8u && kSm8650UfsBranches[kUfsAxi].cbcr==0x018u &&
+    kSm8650UfsBranches[kUfsAggre].cbcr==0x0e4u && kSm8650UfsBranches[kUfsAhb].cbcr==0x024u,
+    "SM8650 UFS interconnect order");
 
 IOMemoryMap *gUfsHcMap = nullptr;
 volatile uint8_t *gUfsHcVa = nullptr;
@@ -197,6 +202,7 @@ struct UfsParkState {
     uint32_t cbcr[kUfsBranchCount];
     uint32_t mux[kUfsBranchCount];
     uint32_t touchedCbcr, touchedMux;  // only registers actually issued writes
+    uint32_t listLow, listHigh;  // never export DMA addresses
     bool parked;
     bool clksGated;
 } gUfsState = {};
@@ -207,6 +213,8 @@ struct UfsEvidence {
 };
 static_assert(sizeof(UfsEvidence)==32, "UFS first failure format");
 UfsEvidence gUfsEvidence{};
+// Separate from the fixed-size PL382 wire frame. Last pass, never a permission cache.
+struct AhbSample { uint32_t before, resume, checks; } gAhb{};
 enum UfsStep : unsigned {
     UfsNone, UfsPrecheck, UfsQueue, UfsHcsBefore, UfsSave, UfsDisable,
     UfsUcrdy, UfsStaleIs, UfsUccs, UfsResult, UfsDone, UfsUpmcrs,
@@ -1040,7 +1048,10 @@ bool ufsBranchOn(unsigned i, bool ahb) {
     uint32_t val;
     do {
         val=rd32(gUfsGccVa,off);
-        if (val==~0u) break;
+        if (ahb) gAhb.resume=val;
+        // A branch can lose its vote between readback and the readiness poll.
+        if (!ufsCheck(ahb ? UfsAhbReady : UfsBranchReady,off,val,gUfsState.cbcr[i],3u,i+1))
+            return false;
         if (!(val>>31)) return true;
         if (((val>>28)&7u)==2u) { gUfsEvidence.state|=UfsFsmOn; return true; }
     } while (qtimerTicks()-start<19200ull);
@@ -1051,6 +1062,7 @@ bool ufsClockSnapshot() {
     for (unsigned i=0; i<kUfsBranchCount; ++i) {
         const auto &b=kSm8650UfsBranches[i];
         const uint32_t val=gUfsState.cbcr[i]=rd32(gUfsGccVa,b.cbcr);
+        if (i==kUfsAhb) gAhb.before=val;
         if (val==~0u) return ufsFail(UfsSave,b.cbcr,val,0,0,i+1);
         if (!b.mux && (val&2u)) gUfsEvidence.state|=UfsHwcg;
         if (b.mux) {
@@ -1061,7 +1073,61 @@ bool ufsClockSnapshot() {
     return true;
 }
 
+// For HWCG, CLK_OFF is an idle observation, not a software acknowledgement.
+// Require both AHB votes in the original snapshot and a live dependency chain
+// before attempting the first HCI read. Never synthesize a missing vote.
+bool ufsAutoBus(bool resume) {
+    const auto &s=gUfsState;
+    const UfsStep step=resume ? UfsAhbReady : UfsSave;
+    constexpr uint32_t on=1u<<31;
+    // Non-votable UFS_PHY_GDSC. Reject a pending SW_COLLAPSE even while PWR_ON is high.
+    if (!ufsCheck(step,0x004u,rd32(gUfsGccVa,0x004u),on,on|1u,kUfsAhb+1)) return false;
+    for (unsigned i=kUfsAxi; i<=kUfsAggre; ++i) {
+        const uint32_t off=kSm8650UfsBranches[i].cbcr;
+        const uint32_t original=s.cbcr[i];
+        if (!(original&1u)) return ufsFail(step,off,original,1u,1u,i+1);
+        const uint32_t v=rd32(gUfsGccVa,off);
+        if (!ufsCheck(step,off,v,original,3u,i+1)) return false;
+        if (!(v&2u) && (v&on) && ((v>>28)&7u)!=2u)
+            return ufsFail(step,off,v,0,on,i+1);
+    }
+    const uint32_t off=kSm8650UfsBranches[kUfsAhb].cbcr;
+    const uint32_t ahb=rd32(gUfsGccVa,off);
+    if (resume) gAhb.resume=ahb;
+    return ufsCheck(step,off,ahb,3u,3u,kUfsAhb+1);
+}
+
+// Same retention witnesses as RootPower.h. Never restart a stopped list,
+// rewrite DMA addresses or issue an EXIT into a reset controller.
+bool ufsAutoWitness(bool resume) {
+    auto &s=gUfsState;
+    const UfsStep step=resume ? UfsAhbReady : UfsSave;
+    if (!ufsAutoBus(resume)) return false;
+    if (resume) gAhb.checks=2u;
+    if (!ufsCheck(step,0x34u,rd32(gUfsHcVa,0x34u),1u,1u) ||
+        !ufsCheck(step,0x60u,rd32(gUfsHcVa,0x60u),1u,1u)) return false;
+    const uint32_t lo=rd32(gUfsHcVa,0x50u), hi=rd32(gUfsHcVa,0x54u);
+    if (lo==~0u || !(lo|hi) || (resume && lo!=s.listLow))
+        return ufsFail(step,0x50u,0,1,1);
+    if (hi==~0u || (resume && hi!=s.listHigh))
+        return ufsFail(step,0x54u,0,1,1);
+    if (!resume) {
+        s.listLow=lo; s.listHigh=hi;
+        gAhb.checks=1u;
+    } else {
+        if (!ufsAutoBus(true)) return false;
+        gAhb.checks=3u;
+    }
+    return true;
+}
+
 bool ufsBranchWrite(unsigned i, bool restore, bool mux) {
+    if (i==kUfsAhb) { // Never enter the read-modify-write path for this shared clock.
+        const uint32_t off=kSm8650UfsBranches[i].cbcr;
+        const uint32_t v=rd32(gUfsGccVa,off);
+        if (restore) gAhb.resume=v;
+        return ufsCheck(restore ? UfsRestoreCbcr : UfsGateCbcr,off,v,gUfsState.cbcr[i],3u,i+1);
+    }
     const auto &b=kSm8650UfsBranches[i];
     const uint32_t off=mux ? b.mux : b.cbcr;
     const uint32_t old=mux ? gUfsState.mux[i] : gUfsState.cbcr[i];
@@ -1090,6 +1156,10 @@ bool ufsGate() {
     if (!ufsCheck(UfsRefOff,0xdcu,rd32(gUfsHcVa,0xdcu),0,kUfsRefBit)) return false;
     gUfsEvidence.state|=UfsRefDropped;
     for (unsigned i=0; i<kUfsBranchCount; ++i) {
+        if (i==kUfsAhb) {
+            if (!ufsBranchWrite(i,false,false)) return false;
+            continue;
+        }
         if (!(gUfsState.cbcr[i]&1u)) continue;
         if (kSm8650UfsBranches[i].mux && !ufsBranchWrite(i,false,true)) return false;
         if (!ufsBranchWrite(i,false,false)) return false;
@@ -1107,6 +1177,7 @@ int ufsUnpark() {
     }
     auto &e=gUfsEvidence;
     if (gUfsState.clksGated) {
+        gAhb.checks=0;
         bool clocksOk=true;
         for (unsigned i=kUfsBranchCount; i-- > 0u;) {
             bool ok=ufsBranchWrite(i,true,false);
@@ -1117,14 +1188,14 @@ int ufsUnpark() {
             if (!ok) clocksOk=false;
             else if ((gUfsState.touchedCbcr|gUfsState.touchedMux)&(1u<<i)) e.state|=1u<<(8+i);
         }
-        // Even an HWCG or externally held AHB must be live for HCI access.
-        constexpr unsigned ahb=kUfsBranchCount-1u;
-        static_assert(kSm8650UfsBranches[ahb].cbcr==0x024u,"independent AHB");
-        // Use only this pass. A prior attempt can have restored a CBCR
-        // successfully and then failed the independent AHB readiness check.
-        if (!ufsBranchOn(ahb,true) || !clocksOk) return -7;
-        e.state|=UfsAhbOk;
+        if (!clocksOk) return -7;
         spinUs(5u);
+        // Both unwind passes must prove access anew. Voted HWCG tolerates
+        // CLK_OFF only with a retained controller. Otherwise demand physical ON.
+        if ((gUfsState.cbcr[kUfsAhb]&3u)==3u) {
+            if (!ufsAutoWitness(true)) return -7;
+        } else if (!ufsBranchOn(kUfsAhb,true)) return -7;
+        e.state|=UfsAhbOk;
         gUfsState.clksGated=false;
         for (unsigned n=0; n<2; ++n) {
             wr32(gUfsHcVa,0xdcu,gUfsState.cfg);
@@ -1170,6 +1241,7 @@ int ufsPark(int mode) {
     s.ahit=rd32(gUfsHcVa,0x18u);
     if (!ufsCheck(UfsSave,0xdc,s.cfg,kUfsRefBit,mode>=2 ? kUfsRefBit : 0u) || !ufsCheck(UfsSave,0x24,s.ie,0,0) ||
         !ufsCheck(UfsSave,0x18,s.ahit,0,0) || (mode>=2 && !ufsClockSnapshot())) return -14;
+    if (mode>=2 && (s.cbcr[kUfsAhb]&3u)==3u && !ufsAutoWitness(false)) return -14;
     wr32(gUfsHcVa,0x24u,0u);
     if (s.ahit) {
         wr32(gUfsHcVa,0x18u,0u);
@@ -1486,7 +1558,7 @@ enum Slot : unsigned {
     Prepared, Required, Ready, Known, Awake, ArmDone, ArmRc, RtcStart, RtcNow, RtcGoal,
     Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains,
     UfsStep=Domains+5*3, UfsLane, UfsReg, UfsValue, UfsExpected, UfsMask,
-    UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, Length
+    UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, AhbBefore, AhbResume, AhbChecks, Length
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
@@ -1564,6 +1636,7 @@ void publish(Step step, bool refresh=false) {
     put(UfsStep,u.step); put(UfsLane,u.lane); put(UfsReg,u.reg); put(UfsValue,u.value);
     put(UfsExpected,u.expected); put(UfsMask,u.mask); put(UfsExits,u.exits); put(UfsStateBits,u.state);
     put(UfsMode,c.ufs); put(UfsParkResult,uint32_t(gUfsParkRc)); put(UfsUnparkResult,uint32_t(gUfsUnparkRc));
+    put(AhbBefore,gAhb.before); put(AhbResume,gAhb.resume); put(AhbChecks,gAhb.checks);
     if (step==Entry && !refresh) capture(baseline);
     if (step==Returned) {
         const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
@@ -1601,7 +1674,8 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         "failed_at=%llu hcs=%llu parked=%llu gated=%llu irq_bits=%llu "
         "epoch=%llu dispatch=%llu inline_at=%llu reset_at=%llu calls=%llu "
         "ufs_mode=%llu ufs_park=%d ufs_unpark=%d ufs_step=%llu ufs_lane=%llu ufs_reg=%llu "
-        "ufs_value=%llu ufs_expected=%llu ufs_mask=%llu ufs_exits=%llu ufs_state=%llu",
+        "ufs_value=%llu ufs_expected=%llu ufs_mask=%llu ufs_exits=%llu ufs_state=%llu "
+        "ahb_before=%llu ahb_resume=%llu ahb_checks=%llu",
         copy[Seq],copy[Stage],copy[Steps],copy[Request],copy[Depth],copy[Veto],copy[Undo],copy[Poison],copy[Wake],
         copy[Start],copy[Enter],copy[Pass],copy[Back],copy[Unwind],copy[End],copy[Cancel],copy[Span],
         copy[Attempts],copy[Powerdowns],copy[Inlines],copy[Errors],copy[Rc],
@@ -1612,7 +1686,7 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         static_cast<unsigned long long>(bootEpoch()),copy[Dispatch],copy[InlineAt],copy[ResetAt],copy[Calls],
         copy[UfsMode],int32_t(copy[UfsParkResult]),int32_t(copy[UfsUnparkResult]),
         copy[UfsStep],copy[UfsLane],copy[UfsReg],copy[UfsValue],copy[UfsExpected],
-        copy[UfsMask],copy[UfsExits],copy[UfsStateBits]);
+        copy[UfsMask],copy[UfsExits],copy[UfsStateBits],copy[AhbBefore],copy[AhbResume],copy[AhbChecks]);
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
     size_t size=size_t(n);
     static const char *const names[]={"apss","adsp","cxsd","ddr","aosd"};
@@ -1937,6 +2011,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     if (guard.lock) takeTrial(epoch);
     else { disarm(); stop(LpmContext); }
     gUfsEvidence={};
+    gAhb={};
     gUfsParkRc=1; gUfsUnparkRc=1; gUfsLinkAfter=0; gLastVotesRc=0; gLastOsiRc=0;
     c.armRc=1;
     Journal::publish(Journal::Prepare);
