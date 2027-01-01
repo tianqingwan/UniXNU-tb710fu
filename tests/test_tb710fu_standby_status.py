@@ -280,7 +280,7 @@ void tb710fu_pen_dock_suspend(int) {}
 struct Tb710fuPenSleep { enum End { Waking, Cancelled }; };
 void beginPenSleep() {}
 void endPenSleep(Tb710fuPenSleep::End) {}
-void sleepDrainBegin() { gSleepDrain.pending = 1; }
+void sleepDrainCdc() {} void sleepDrainBegin() { gSleepDrain.pending = 1; }
 void reportStandbyResume(bool, bool) { ++reports; gSleepDrain.pending = 0; }
 #define TB710FU_LOG(...) ((void)0)
 """

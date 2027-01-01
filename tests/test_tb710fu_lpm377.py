@@ -23,7 +23,7 @@ IOLock *IOLockAlloc(){static IOLock gate{};return &gate;}
 void IOLockLock(IOLock *p){assert(!p->held);p->held=true;}
 void IOLockUnlock(IOLock *p){assert(p->held);p->held=false;}
 #define SYSCTL_PROC(...)
-struct sysctl_req { int *newptr; size_t newlen; char text[2048]; };
+struct sysctl_req { int *newptr; size_t newlen; char text[2560]; };
 struct sysctl_oid {};
 int readValue;
 int sysctl_handle_int(sysctl_oid *,void *v,int,sysctl_req *r){

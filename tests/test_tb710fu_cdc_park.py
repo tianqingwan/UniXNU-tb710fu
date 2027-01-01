@@ -93,13 +93,19 @@ static void replace_sleep_with_host(void) {
 static void retain_sleep(void) {
     assert(limit == 0 && cdc_park_status(kCdcHost) == 1);
     tb710fu_cdc_sleep_suspend();
+    assert(tb710fu_cdc_sleep_observation(0) == 3 && !tb710fu_cdc_sleep_observation(1));
     tb710fu_cdc_reclaim_from_host();
+    assert(tb710fu_cdc_sleep_observation(0) == 3);
     assert(cdc_park_status(kCdcSleep) == 1);
     during_wait = tb710fu_cdc_sleep_resume;
 }
 static void revoke_hint(void) { tb710fu_cdc_detached_hint(0); }
 static void cable_bounce(void) { revoke_hint(); tb710fu_cdc_detached_hint(1); }
 int main(void) {
+    assert(tb710fu_cdc_sleep_observation(0) == -1 && tb710fu_cdc_sleep_observation(1) == 1);
+    assert(tb710fu_cdc_sleep_observation(2) == -1);
+    tb710fu_cdc_sleep_suspend();
+    assert(tb710fu_cdc_sleep_observation(0) == 2 && !gCdcPark && !poll_wakes && !waits);
     assert(tb710fu_cdc_poll_status() == kCdcPollStarting);
     cdc_poll_phase(kCdcPollNeedProof);
     assert(tb710fu_cdc_poll_status() == kCdcPollNeedProof);
@@ -152,7 +158,12 @@ int main(void) {
     tb710fu_cdc_reclaim_from_host();
     tb710fu_cdc_sleep_suspend();
     assert(now == 1220 && gCdcPark == kCdcSleep);
+    assert(tb710fu_cdc_sleep_observation(0) == 3 && !tb710fu_cdc_sleep_observation(1));
+    parked(); // A late ACK cannot turn the timeout into a success.
+    assert(tb710fu_cdc_sleep_observation(0) == 3);
     tb710fu_cdc_sleep_resume();
+    assert(tb710fu_cdc_sleep_observation(1) == 1);
+    cdc_wait_for_reclaim();
     on_block = stop;
     assert(!tb710fu_cdc_yield_to_host() && now == 1220);
     tb710fu_cdc_reclaim_from_host();
@@ -189,6 +200,26 @@ int main(void) {
     on_block = revoke_hint;
     cdc_wait_poll(40, gCdcCableEpoch);
     assert(poll_wakes == old + 3 && tb710fu_cdc_dark_waits() == 2);
+    // A successful PM request and a subsequent host borrow are distinct.
+    assert(!gCdcPark && gCdcNeedsPark && !gCdcWorkerStopped);
+    during_wait = parked;
+    tb710fu_cdc_sleep_suspend();
+    assert(tb710fu_cdc_sleep_observation(0) == 1 && !tb710fu_cdc_sleep_observation(1));
+    assert(tb710fu_cdc_yield_to_host());
+    tb710fu_cdc_sleep_resume();
+    assert(tb710fu_cdc_sleep_observation(0) == 1 && tb710fu_cdc_sleep_observation(1));
+    assert(gCdcPark == (kCdcHost | kCdcParked));
+    tb710fu_cdc_reclaim_from_host();
+    cdc_wait_for_reclaim();
+    // Stopping during the wait fails the request. Already stopped skips it.
+    on_block = stop;
+    tb710fu_cdc_sleep_suspend();
+    assert(tb710fu_cdc_sleep_observation(0) == 3 && !tb710fu_cdc_sleep_observation(1));
+    tb710fu_cdc_sleep_resume();
+    const unsigned beforeStop = poll_wakes;
+    tb710fu_cdc_sleep_suspend();
+    assert(tb710fu_cdc_sleep_observation(0) == 2 && tb710fu_cdc_sleep_observation(1));
+    assert(!gCdcPark && poll_wakes == beforeStop);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

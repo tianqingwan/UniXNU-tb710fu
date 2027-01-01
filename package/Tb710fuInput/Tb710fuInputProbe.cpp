@@ -59,6 +59,8 @@ extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)
                                       uint32_t *state, uint64_t *count) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
+extern "C" int tb710fu_cdc_sleep_observation(int) __attribute__((weak_import));
+extern "C" int tb710fu_battery_sleep_sample(uint32_t *, int32_t *) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_cdc_usb_session(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
@@ -4387,39 +4389,95 @@ void restoreStandby()
 }
 
 volatile int32_t gCdcKeepInSleep = 2; // 0=suspend, 1=keep, 2=auto (keep only when USB host enumerated)
+struct DrainPower {
+    int32_t value[4];
+    uint32_t cycle;
+    int ok;
+};
+struct DrainStart {
+    DrainPower power;
+    long long session;
+    uint32_t seq;
+    int mode, keep, park;
+};
 struct {
-    int32_t soc0, mv0, ma0, ext0;
-    uint32_t pending;
-    char text[128];
-} gSleepDrain = {0, 0, 0, 0, 0, "none"};
+    DrainStart staging, start;
+    uint32_t pending, busy, generation;
+    char text[384];
+} gSleepDrain = {{}, {}, 0, 0, 0, "none"};
+
+static DrainPower sleepDrainPower()
+{
+    DrainPower p = {{-1, 0, 0, -1}, 0, 0};
+    if (tb710fu_battery_sleep_sample)
+        p.ok = tb710fu_battery_sleep_sample(&p.cycle, p.value);
+    return p;
+}
+
+static long long sleepDrainSession()
+{
+    return tb710fu_cdc_usb_session ? static_cast<long long>(tb710fu_cdc_usb_session()) : -1LL;
+}
 
 void sleepDrainBegin()
 {
-    if (native_battery_stats) {
-        gSleepDrain.soc0 = native_battery_stats[1];
-        gSleepDrain.mv0 = native_battery_stats[2];
-        gSleepDrain.ma0 = native_battery_stats[3];
-        gSleepDrain.ext0 = (native_battery_stats[5] >> 1) & 1;
+    __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
+    gSleepDrain.staging.power = sleepDrainPower();
+    gSleepDrain.staging.seq = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
+}
+
+void sleepDrainCdc()
+{
+    auto &s = gSleepDrain.staging;
+    s.mode = __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE);
+    s.session = sleepDrainSession();
+    s.keep = s.mode == 1 || (s.mode == 2 && s.session > 0);
+    s.park = s.keep ? 0 : -1;
+    if (!s.keep && tb710fu_cdc_sleep_suspend) {
+        tb710fu_cdc_sleep_suspend();
+        if (tb710fu_cdc_sleep_observation) s.park = tb710fu_cdc_sleep_observation(0);
     }
+    // The notifier owns staging. Only hand off complete records to the
+    // notifier/poller race. Contention drops telemetry, never delays PM.
+    if (__atomic_exchange_n(&gSleepDrain.busy, 1u, __ATOMIC_ACQ_REL)) return;
+    gSleepDrain.start = s;
     __atomic_store_n(&gSleepDrain.pending, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepDrain.busy, 0u, __ATOMIC_RELEASE);
 }
 
 void sleepDrainEnd()
 {
-    if (!__atomic_exchange_n(&gSleepDrain.pending, 0u, __ATOMIC_ACQ_REL)) return;
+    if (!__atomic_load_n(&gSleepDrain.pending, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&gSleepDrain.busy, 1u, __ATOMIC_ACQ_REL)) return;
+    const bool pending = __atomic_exchange_n(&gSleepDrain.pending, 0u, __ATOMIC_ACQ_REL);
+    const auto s = gSleepDrain.start;
+    __atomic_store_n(&gSleepDrain.busy, 0u, __ATOMIC_RELEASE);
+    if (!pending) return;
+    const auto p = sleepDrainPower();
+    const int released = tb710fu_cdc_sleep_observation ? tb710fu_cdc_sleep_observation(1) : -1;
     uint64_t hz = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
     const uint64_t ms = hz ? ((armcpu_sleep_stats.asleep_ticks * 1000ull) / hz) : 0ull;
-    const int32_t soc1 = native_battery_stats ? native_battery_stats[1] : -1;
-    const int32_t mv1 = native_battery_stats ? native_battery_stats[2] : 0;
-    const int32_t ma1 = native_battery_stats ? native_battery_stats[3] : 0;
-    const int32_t ext1 = native_battery_stats ? ((native_battery_stats[5] >> 1) & 1) : -1;
-    snprintf(gSleepDrain.text, sizeof(gSleepDrain.text),
-             "ms=%llu cdc=%d soc=%d->%d mv=%d->%d ma=%d->%d ext=%d->%d",
-             (unsigned long long)ms, __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_RELAXED),
-             gSleepDrain.soc0, soc1, gSleepDrain.mv0, mv1, gSleepDrain.ma0, ma1,
-             gSleepDrain.ext0, ext1);
-    TB710FU_LOG("drain: %s\n", gSleepDrain.text);
+    const auto a = s.power.value;
+    const auto b = p.value;
+    char text[sizeof(gSleepDrain.text)];
+    const int n = snprintf(text, sizeof(text),
+             "ms=%llu cdc=%d soc=%d->%d mv=%d->%d ma=%d->%d ext=%d->%d"
+             " usb_v=1 seq=%u session=%lld->%lld keep=%d park=%d resumed=%d batt_seq=%u->%u batt_ok=%d->%d",
+             (unsigned long long)ms, s.mode, a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3],
+             s.seq, s.session, sleepDrainSession(), s.keep, s.park, released,
+             s.power.cycle, p.cycle, s.power.ok, p.ok);
+    if (n <= 0 || size_t(n) >= sizeof(text) ||
+        __atomic_exchange_n(&gSleepDrain.busy, 1u, __ATOMIC_ACQ_REL)) return;
+    if (s.seq != __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gSleepDrain.busy, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_add_fetch(&gSleepDrain.generation, 1u, __ATOMIC_ACQ_REL);
+    for (int i = 0; i <= n; ++i) __atomic_store_n(&gSleepDrain.text[i], text[i], __ATOMIC_RELAXED);
+    __atomic_add_fetch(&gSleepDrain.generation, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSleepDrain.busy, 0u, __ATOMIC_RELEASE);
+    TB710FU_LOG("drain: %s\n", text);
 }
 
 static void reportStandbyResume(bool power, bool cover)
@@ -4567,14 +4625,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
             __atomic_store_n(&gDisplayFault, 1u, __ATOMIC_RELEASE);
         sleepDrainBegin();
         if (tb710fu_gop_sleep_suspend) tb710fu_gop_sleep_suspend();
-        {
-            const int cdcMode = __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE);
-            const bool keepCdc = (cdcMode == 1) ||
-                                 (cdcMode == 2 && tb710fu_cdc_usb_session &&
-                                  tb710fu_cdc_usb_session() != 0u);
-            if (tb710fu_cdc_sleep_suspend && !keepCdc)
-                tb710fu_cdc_sleep_suspend();
-        }
+        sleepDrainCdc();
         if (tb710fu_a750_sleep_prepare) tb710fu_a750_sleep_prepare();
         if (tb710fu_audio_sleep_suspend) tb710fu_audio_sleep_suspend();
         if (tb710fu_cpu_sleep_prepare) tb710fu_cpu_sleep_prepare();
@@ -5873,8 +5924,16 @@ extern "C" void tb710fu_cdc_keep_in_sleep_set(int enabled)
 extern "C" size_t tb710fu_sleep_drain_status(char *dst, size_t capacity)
 {
     if (!dst || !capacity) return 0u;
-    int n = snprintf(dst, capacity, "%s", gSleepDrain.text);
-    return n > 0 ? ((size_t)n < capacity ? (size_t)n : capacity - 1u) : 0u;
+    const uint32_t gen = __atomic_load_n(&gSleepDrain.generation, __ATOMIC_ACQUIRE);
+    if (gen & 1u) return 0u;
+    for (size_t i = 0; i < capacity && i < sizeof(gSleepDrain.text); ++i) {
+        dst[i] = __atomic_load_n(&gSleepDrain.text[i], __ATOMIC_RELAXED);
+        if (!dst[i]) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            return gen == __atomic_load_n(&gSleepDrain.generation, __ATOMIC_RELAXED) ? i : 0u;
+        }
+    }
+    return 0u;
 }
 
 extern "C" uint32_t tb710fu_pen_activity(void)

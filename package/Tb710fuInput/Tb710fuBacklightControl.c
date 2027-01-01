@@ -198,8 +198,9 @@ static int sleep_drain_sysctl SYSCTL_HANDLER_ARGS
     (void)arg1;
     (void)arg2;
     if (req->newptr) return EPERM;
-    char buf[128];
+    char buf[384];
     const size_t len = tb710fu_sleep_drain_status(buf, sizeof(buf));
+    if (!len) return EAGAIN;
     return SYSCTL_OUT(req, buf, len + 1u);
 }
 

@@ -1803,6 +1803,7 @@ static int cdc_queue_display_thread(const char *reason)
 enum { kCdcHost = 1u, kCdcSleep = 2u, kCdcParked = 4u };
 static uint32_t gCdcPark;
 static uint32_t gCdcNeedsPark;
+static uint32_t gCdcSleepResult; // zero until the first completed suspend request
 static unsigned gCdcPollChannel;
 static volatile uint32_t gCdcWorkerStopped = 0;
 static uint32_t gUsbSession;
@@ -2384,14 +2385,31 @@ void tb710fu_cdc_reclaim_from_host(void)
 
 void tb710fu_cdc_sleep_suspend(void)
 {
-    if (!__atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return;
-    (void)cdc_request_park(kCdcSleep, 200u);
+    uint32_t result = 2u; // No active worker to park.
+    if (__atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) {
+        const int ok = cdc_request_park(kCdcSleep, 200u);
+        // Neither a late ACK after timeout nor a shared host handoff is
+        // evidence of an exclusive sleep park. Do not change ownership.
+        result = ok && cdc_park_state() == (kCdcSleep | kCdcParked) &&
+                 __atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE) ? 1u : 3u;
+    }
+    __atomic_store_n(&gCdcSleepResult, result, __ATOMIC_RELEASE);
 }
 
 void tb710fu_cdc_sleep_resume(void)
 {
     cdc_release_park(kCdcSleep);
+}
+
+int tb710fu_cdc_sleep_observation(int resumed)
+{
+    if (resumed == 1) return !(cdc_park_state() & kCdcSleep);
+    if (resumed != 0) return -1;
+    // The PM caller knows whether this cycle opted to keep CDC running.
+    const uint32_t result = __atomic_load_n(&gCdcSleepResult, __ATOMIC_ACQUIRE);
+    return result ? (int)result : -1;
 }
 
 int tb710fu_cdc_smmu_settled(void)

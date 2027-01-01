@@ -82,7 +82,7 @@ def input_source():
     void (*tb710fu_lpm_after_wake)();
     void reportStandbyResume(bool,bool){}
     void kbd_set_sleeping(bool){} void torchPark(bool){} void torchResume(){} void tb710fu_pen_pairing_set(int){}
-    void tb710fu_pen_dock_suspend(int){} void sleepDrainBegin(){} void sleepDrainEnd(){}
+    void tb710fu_pen_dock_suspend(int){} void sleepDrainCdc() {} void sleepDrainBegin(){} void sleepDrainEnd(){}
     void tb710fu_cpu_sleep_cancel(){} void tb710fu_lpm_complete(){}
     unsigned (*tb710fu_cdc_usb_session)();
     void (*tb710fu_cdc_sleep_suspend)(), (*tb710fu_a750_sleep_prepare)(), (*tb710fu_audio_sleep_suspend)(),

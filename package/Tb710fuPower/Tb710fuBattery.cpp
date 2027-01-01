@@ -991,6 +991,26 @@ extern "C" size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap)
     return b->usbProbeStatus(buf, cap);
 }
 
+// Blocking PM paths only. Reuse a coherent GLINK observation without
+// requesting a refresh, racing the per-field legacy stats or waiting on I/O.
+extern "C" int tb710fu_battery_sleep_sample(uint32_t *cycle, int32_t *values)
+{
+    IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);
+    if (!cycle || !values || !lock || !IOSimpleLockTryLock(lock)) return 0;
+    const PowerSample sample = gPowerSample;
+    IOSimpleLockUnlock(lock);
+    const auto &s = sample.readings;
+    constexpr uint32_t needed = (1u << BmCapacity) | (1u << BmUsbOnline) | (1u << BmPresent);
+    if (!sample.continuous || !hasSampleFields(sample.valid, needed) || !s.present ||
+        !s.external_known || !s.battery_power_valid || native_battery_stats[0] != 4) return 0;
+    *cycle = sample.cycle;
+    values[0] = s.percent;
+    values[1] = s.voltage_mv;
+    values[2] = s.current_ma;
+    values[3] = s.external;
+    return 1;
+}
+
 extern "C" void tb710fu_battery_report(void)
 {
     IOSimpleLock *lock = __atomic_load_n(&gPowerSampleLock, __ATOMIC_ACQUIRE);

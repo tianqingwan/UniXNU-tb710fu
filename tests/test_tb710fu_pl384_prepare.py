@@ -139,11 +139,11 @@ class Prepare(unittest.TestCase):
         self.assertTrue(all(0 < a < b for a, b in zip(stamps, stamps[1:])))
         self.assertEqual(stamps[-2] - stamps[-4], 19200000 * 10 + 9600000 + 384)
         # Even with full-width counters and signed 32-bit errors the
-        # exported decimal text (including NUL) fits the legacy buffer.
+        # exported decimal text (including NUL) fits the journal buffer.
         wide = set(keys + "allowed returned restored finished cancel window_ticks "
                           "epoch dispatch inline_at reset_at failed_at".split())
         self.assertLessEqual(1 + sum(len(k)+2+(20 if k in wide or k.endswith("_ticks") else 11)
-                                     for k in words), 2048)
+                                     for k in words), 2560)
 
     def test_optional(self):
         self.assertIn("optional notifier checked", self.run_board(False, missing))

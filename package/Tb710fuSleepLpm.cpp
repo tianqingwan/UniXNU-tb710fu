@@ -306,6 +306,10 @@ struct Cycle {
     bool ok, osi, deadline, tables, armed;
     uint32_t lo, hi;
     uint64_t begin, end;
+    // Observe existing checks only. A verified command is not proof of
+    // firmware execution, aggregate votes, or physical residency.
+    unsigned rscSnap, rscActive[3], rscSeen, rscClear;
+    unsigned rscEn[4], rscWait[4], rscPayload, rscArmed, rscUnwind, rscRestored;
     SubSample first[2], last[2];
 } gCycle{};
 unsigned gPoison;
@@ -820,6 +824,7 @@ int snapshotWakeVotes(const SleepVoteTable &tbl, WakeVotes &wake) {
     for (uint32_t t = 0u; t < kActiveSets; ++t) {
         const uint32_t at = kRscTcs + l.tcs_stride * t;
         const uint32_t enabled = rd32(gRscVa, at + l.cmd_enable);
+        gCycle.rscActive[t] = enabled;
         if (!enabled) continue;
         if ((enabled >> kPerSet) || rd32(gRscVa, at + l.status) != 1u) return -16;
         for (uint32_t c = 0u; c < kPerSet; ++c) {
@@ -862,6 +867,9 @@ int snapshotWakeVotes(const SleepVoteTable &tbl, WakeVotes &wake) {
     }
     wake.seq = gCycle.seq;
     wake.mask = seen;
+    gCycle.rscSeen = seen;
+    gCycle.rscClear = cleared;
+    gCycle.rscSnap = 1;
     return 0;
 }
 
@@ -1320,6 +1328,7 @@ int rpmhVerifyPayload(const SleepVoteTable &table) {
                 return -19;
         }
     }
+    ++gCycle.rscPayload;
     return 0;
 }
 
@@ -1335,10 +1344,15 @@ int rpmhVerifyArmed() {
         const auto at = kRscTcs + l.tcs_stride * t;
         const bool wake = t >= kWakeSet;
         const auto mask = tcsMask(table.count, t - (wake ? kWakeSet : kSleepSet));
-        if (rd32(gRscVa, at + l.cmd_enable) != mask ||
-            rd32(gRscVa, at + l.wait_for_cmpl) != (wake ? mask : 0u)) return -17;
+        const auto j = t - kSleepSet;
+        gCycle.rscEn[j] = rd32(gRscVa, at + l.cmd_enable);
+        if (gCycle.rscEn[j] != mask) return -17;
+        gCycle.rscWait[j] = rd32(gRscVa, at + l.wait_for_cmpl);
+        if (gCycle.rscWait[j] != (wake ? mask : 0u)) return -17;
     }
-    return rpmhVerifyPayload(table);
+    const int rc = rpmhVerifyPayload(table);
+    if (!rc) ++gCycle.rscArmed;
+    return rc;
 }
 
 int tcsSetsWrite() {
@@ -1597,7 +1611,9 @@ enum Slot : unsigned {
     Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains,
     UfsStep=Domains+5*3, UfsLane, UfsReg, UfsValue, UfsExpected, UfsMask,
     UfsExits, UfsStateBits, UfsMode, UfsParkResult, UfsUnparkResult, AhbBefore, AhbResume, AhbChecks,
-    MapsAt, RtcAt, ArmedAt, HandoffAt, PriorityHook, PriorityAt, MaskedAt, Length
+    MapsAt, RtcAt, ArmedAt, HandoffAt, PriorityHook, PriorityAt, MaskedAt,
+    RscSnap, RscActive, RscSeen=RscActive+3, RscClear, RscEn, RscWait=RscEn+4,
+    RscPayload=RscWait+4, RscArmed, RscUnwind, RscRestored, Length
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
@@ -1676,6 +1692,15 @@ void publish(Step step, bool refresh=false) {
     put(UfsExpected,u.expected); put(UfsMask,u.mask); put(UfsExits,u.exits); put(UfsStateBits,u.state);
     put(UfsMode,c.ufs); put(UfsParkResult,uint32_t(gUfsParkRc)); put(UfsUnparkResult,uint32_t(gUfsUnparkRc));
     put(AhbBefore,gAhb.before); put(AhbResume,gAhb.resume); put(AhbChecks,gAhb.checks);
+    if (step!=Prepare && (!refresh || c.reject)) {
+        put(RscSnap,c.rscSnap); put(RscSeen,c.rscSeen); put(RscClear,c.rscClear);
+        for (unsigned i=0;i<3;++i) put(RscActive+i,c.rscActive[i]);
+        for (unsigned i=0;i<4;++i) {
+            put(RscEn+i,c.rscEn[i]); put(RscWait+i,c.rscWait[i]);
+        }
+        put(RscPayload,c.rscPayload); put(RscArmed,c.rscArmed);
+        put(RscUnwind,c.rscUnwind); put(RscRestored,c.rscRestored);
+    }
     if (step==Prepare) {
         put(MapsAt,c.mapsAt); put(RtcAt,c.armTicks); put(ArmedAt,c.armedAt);
         put(PriorityHook,__atomic_load_n(&PrepareNotice::installed,__ATOMIC_ACQUIRE));
@@ -1712,7 +1737,7 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     for (unsigned i=0;i<Length;++i) copy[i]=get(i);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (before!=__atomic_load_n(&generation,__ATOMIC_RELAXED)) return EBUSY;
-    char buf[2048];
+    char buf[2560];
     const int n=snprintf(buf,sizeof(buf),
         "seq=%llu stage=%llu steps=%llu requested=%llu depth=%llu veto=%llu undo=%llu poison=%llu wake=%llu "
         "prepare=%llu entry=%llu allowed=%llu returned=%llu restored=%llu finished=%llu cancel=%llu window_ticks=%llu "
@@ -1750,7 +1775,18 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
         " maps_at=%llu rtc_at=%llu armed_at=%llu handoff_at=%llu priority_hook=%llu priority_at=%llu masked_at=%llu",
         copy[MapsAt],copy[RtcAt],copy[ArmedAt],copy[HandoffAt],copy[PriorityHook],copy[PriorityAt],copy[MaskedAt]);
     if (k<0 || size_t(k)>=sizeof(buf)-size) return EOVERFLOW;
-    return SYSCTL_OUT(req,buf,size+size_t(k)+1);
+    size+=size_t(k);
+    const int r=snprintf(buf+size,sizeof(buf)-size,
+        " rsc_v=1 rsc_snap=%u rsc_a0=%u rsc_a1=%u rsc_a2=%u rsc_seen=%u rsc_clear=%u"
+        " rsc_en0=%u rsc_en1=%u rsc_en2=%u rsc_en3=%u rsc_wait0=%u rsc_wait1=%u rsc_wait2=%u rsc_wait3=%u"
+        " rsc_payload=%u rsc_armed=%u rsc_unwind=%u rsc_restored=%u",
+        unsigned(copy[RscSnap]),unsigned(copy[RscActive]),unsigned(copy[RscActive+1]),unsigned(copy[RscActive+2]),
+        unsigned(copy[RscSeen]),unsigned(copy[RscClear]),unsigned(copy[RscEn]),unsigned(copy[RscEn+1]),
+        unsigned(copy[RscEn+2]),unsigned(copy[RscEn+3]),unsigned(copy[RscWait]),unsigned(copy[RscWait+1]),
+        unsigned(copy[RscWait+2]),unsigned(copy[RscWait+3]),unsigned(copy[RscPayload]),unsigned(copy[RscArmed]),
+        unsigned(copy[RscUnwind]),unsigned(copy[RscRestored]));
+    if (r<0 || size_t(r)>=sizeof(buf)-size) return EOVERFLOW;
+    return SYSCTL_OUT(req,buf,size+size_t(r)+1);
 }
 } // namespace Journal
 
@@ -2124,12 +2160,15 @@ static int unwindMasked() {
         bool bad=false;
         for (unsigned n=0;n<2;++n) {
             tcsSetsOff();
+            c.rscUnwind=n+1;
+            c.rscRestored=0;
             bad=false;
             for (unsigned j=0;j<4;++j) {
                 const auto at=kRscTcs+l.tcs_stride*(kSleepSet+j);
                 if (rd32(gRscVa,at+l.cmd_enable)) { bad=true; continue; }
                 wr32(gRscVa,at+l.wait_for_cmpl,gWaitSaved[j]);
                 if (rd32(gRscVa,at+l.wait_for_cmpl)!=gWaitSaved[j]) bad=true;
+                else c.rscRestored |= 1u << j;
             }
             if (!bad) break;
         }
