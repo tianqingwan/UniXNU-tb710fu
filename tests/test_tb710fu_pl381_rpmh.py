@@ -108,6 +108,7 @@ static void bootAndDatabase(){
 }
 static void entries() {
     sysctl_req out={};
+    assert(!tb710fu_rpmh_extra(out) && !tb710fu_rpmh_db(out));
     assert(tb710fu_rpmh_trace(out)==0);
     out.newptr=&out; assert(tb710fu_rpmh_votes(out)==EPERM); out.newptr=nullptr;
     failAlloc=true; assert(tb710fu_rpmh_boot(out)==ENOMEM); failAlloc=false;

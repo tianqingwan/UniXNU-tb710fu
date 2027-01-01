@@ -191,7 +191,10 @@ def boot_candidates(sample):
         check(set(sample) == {"version", "seq", "serial", "sample", *LOSS},
               "unexpected first sample payload")
         return None
-    check(sample["sample"] == "1" and sample["source"] in SOURCES, "bad first sample")
+    # PL387 may observe the GPU, video or camera writer before USB. These
+    # live in the extended ledger, never in the legacy vote rows above.
+    check(sample["sample"] == "1" and sample["source"] in
+          SOURCES + ("gpu", "iris", "irisboot", "camera"), "bad first sample")
     sets = entries(sample, "t", 7, 7)
     controls = []
     for t in sets:

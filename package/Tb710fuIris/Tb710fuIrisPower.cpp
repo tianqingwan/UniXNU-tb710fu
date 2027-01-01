@@ -7,6 +7,9 @@
 #include <sys/errno.h>
 
 #include "../Tb710fuA750/QcomRpmh.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 #include "../Tb710fuA750/Tb710fuQualcommScm.h"
 #include "../Tb710fuAdsp/QcomScm.h"
 #include "Tb710fuIrisClock.h"
@@ -98,6 +101,7 @@ int issueVote(uintptr_t rsc, const uint32_t addresses[kRails], const uint32_t va
     IOLock *lock = tb710fu_rpmh_tcs2_lock();
     if (!lock) return ENOMEM;
     IOLockLock(lock);
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhIrisBoot,rsc);
     QcomRpmhWrite command[16];
     const unsigned count = qcom_rpmh_active_request(&layout, kTcs, addresses, values,
                                                    kRails, command, sizeof(command) / sizeof(command[0]));
@@ -107,10 +111,15 @@ int issueVote(uintptr_t rsc, const uint32_t addresses[kRails], const uint32_t va
         read(tcs, slot + layout.status) == 1u && read(tcs, slot + layout.cmd_enable) == 0u) {
         const uint32_t irqBefore = tb710fu_rpmh_irq_update(tcs, kIrqBit, kIrqBit);
         if (irqBefore != UINT32_MAX) {
+            const unsigned ticket=tb710fu_rpmh_begin ?
+                tb710fu_rpmh_begin(TbRpmhIrisBoot,addresses,values,kRails) : 0;
+            bool invalid=false;
             for (unsigned i = 0; i < count; ++i) write(tcs, command[i].offset, command[i].value);
             result = ETIMEDOUT;
             for (unsigned us = 0; us < 20000; us += 10) {
-                if ((read(tcs, layout.irq_status) & kIrqBit) && read(tcs, slot + layout.status) == 1u) {
+                const uint32_t irq=read(tcs, layout.irq_status);
+                invalid |= irq==UINT32_MAX;
+                if ((irq & kIrqBit) && read(tcs, slot + layout.status) == 1u) {
                     result = 0;
                     break;
                 }
@@ -120,6 +129,7 @@ int issueVote(uintptr_t rsc, const uint32_t addresses[kRails], const uint32_t va
                 for (unsigned rail = 0; rail < kRails; ++rail) {
                     const uint32_t offset = slot + rail * layout.cmd_stride + layout.cmd_data + 4u;
                     const uint32_t response = read(tcs, offset);
+                    invalid |= response==UINT32_MAX;
                     if (response == UINT32_MAX || (response & kCmdResponseComplete) != kCmdResponseComplete)
                         result = EIO;
                 }
@@ -128,7 +138,10 @@ int issueVote(uintptr_t rsc, const uint32_t addresses[kRails], const uint32_t va
             const unsigned fin = qcom_rpmh_finish(&layout, kTcs, command, sizeof(command) / sizeof(command[0]));
             for (unsigned i = 0; i < fin; ++i) write(tcs, command[i].offset, command[i].value);
             write(tcs, slot + layout.wait_for_cmpl, waitMask);
-            (void)tb710fu_rpmh_irq_update(tcs, kIrqBit, irqBefore);
+            const uint32_t restored=tb710fu_rpmh_irq_update(tcs, kIrqBit, irqBefore);
+            if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,
+                invalid ? TbRpmhInvalidIrq : result==ETIMEDOUT ? TbRpmhTimeout :
+                result || !fin || restored==UINT32_MAX ? TbRpmhCleanup : TbRpmhIrqIdleCmd);
         } else {
             result = EIO;
         }

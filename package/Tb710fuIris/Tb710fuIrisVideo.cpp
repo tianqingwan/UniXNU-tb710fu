@@ -17,6 +17,9 @@
 #include "PadIrisHfi.h"
 #include "PadQualcommScm.h"
 #include "QcomIrisDevice.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 
 extern "C" {
 #include "QcomMdt.h"
@@ -275,6 +278,7 @@ bool vote()
     IOLock *rpmhLock = tb710fu_rpmh_tcs2_lock();
     if (!rpmhLock) return false;
     IOLockLock(rpmhLock);
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhIris,reinterpret_cast<uintptr_t>(v.rsc.va));
     const uint32_t waitMask = rd(v.rsc, own + layout.wait_for_cmpl);
     bool complete = false;
     if (waitMask != UINT32_MAX && !(rd(v.rsc, tcs + layout.irq_status) & bit) &&
@@ -285,10 +289,15 @@ bool vote()
         unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addresses, values, 3, ops, 24);
         const uint32_t irqBefore = n ? tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(v.rsc.va + tcs), bit, bit) : UINT32_MAX;
         if (n && irqBefore != UINT32_MAX) {
+            const unsigned ticket=tb710fu_rpmh_begin ?
+                tb710fu_rpmh_begin(TbRpmhIris,addresses,values,3u) : 0;
+            bool invalid=false;
             for (unsigned i = 0; i < n; ++i) wr(v.rsc, tcs + ops[i].offset, ops[i].value);
             bool donePoll = false;
             for (unsigned i = 0; i < 2000; ++i) {
-                if ((rd(v.rsc, tcs + layout.irq_status) & bit) && rd(v.rsc, own + layout.status) == 1) {
+                const uint32_t irq=rd(v.rsc, tcs + layout.irq_status);
+                invalid |= irq==UINT32_MAX;
+                if ((irq & bit) && rd(v.rsc, own + layout.status) == 1) {
                     donePoll = true;
                     break;
                 }
@@ -298,14 +307,19 @@ bool vote()
                 complete = true;
                 for (unsigned i = 0; i < 3; ++i) {
                     constexpr uint32_t done = (1u << 16) | (1u << 8);
-                    if ((rd(v.rsc, own + 0x40 + i * layout.cmd_stride) & done) != done) complete = false;
+                    const uint32_t response=rd(v.rsc, own + 0x40 + i * layout.cmd_stride);
+                    invalid |= response==UINT32_MAX;
+                    if ((response & done) != done) complete = false;
                 }
             }
             wr(v.rsc, own + layout.control, 1u << 16);
             n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 24);
             for (unsigned i = 0; i < n; ++i) wr(v.rsc, tcs + ops[i].offset, ops[i].value);
             wr(v.rsc, own + layout.wait_for_cmpl, waitMask);
-            (void)tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(v.rsc.va + tcs), bit, irqBefore);
+            const uint32_t restored=tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(v.rsc.va + tcs), bit, irqBefore);
+            if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,
+                invalid ? TbRpmhInvalidIrq : !donePoll ? TbRpmhTimeout :
+                !complete || !n || restored==UINT32_MAX ? TbRpmhCleanup : TbRpmhIrqIdleCmd);
         }
     }
     IOLockUnlock(rpmhLock);

@@ -48,6 +48,14 @@ struct Counter {
     uint64_t enter, exit, ticks;
 };
 
+// Optional copy of the *same* stable physical rows, before sorting by tag.
+// In particular, do not reread MMIO to obtain names for the journal.
+struct Physical {
+    State state;
+    unsigned attempts;
+    uint32_t words[Rows * Words];
+};
+
 struct Snapshot {
     Counter record[Rows];
     uint64_t clock;
@@ -56,11 +64,16 @@ struct Snapshot {
     // AOSS updates the pairs of 32-bit words asynchronously. Reject a
     // torn table after three bounded attempts. No sleeping or retry timer.
     template<class Read32>
-    void read(State source, Read32 load) {
+    void read(State source, Read32 load, Physical *raw = nullptr) {
+        if (raw) {
+            raw->state = source == State::Ok ? State::Unstable : source;
+            raw->attempts = 0;
+        }
         for (auto &c : record) c = {source == State::Ok ? State::Missing : source, 0, 0, 0, 0};
         if (source != State::Ok) return;
         uint32_t data[Rows * Words];
         for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            if (raw) raw->attempts = attempt + 1;
             for (unsigned i = 0; i < Rows * Words; ++i)
                 data[i] = load(Offset + 4 * i);
             bool stable = true;
@@ -68,6 +81,10 @@ struct Snapshot {
                 if (data[i] != load(Offset + 4 * i)) { stable = false; break; }
             }
             if (!stable) continue;
+            if (raw) {
+                for (unsigned i = 0; i < Rows * Words; ++i) raw->words[i] = data[i];
+                raw->state = State::Ok;
+            }
             for (unsigned i = 0; i < Rows; ++i) {
                 const auto *row = &data[i * Words];
                 const Domain d = domain(row[0]);

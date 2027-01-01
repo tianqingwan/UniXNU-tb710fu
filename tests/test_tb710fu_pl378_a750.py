@@ -19,7 +19,8 @@ def code():
         start = s.index(a)
         return s[start:s.index(b, start)]
 
-    return (IO + between("bool hfiHealthy(uint32_t &cm3)", "const NativeAdrenoRingClock kRingClock")
+    return (IO + (DRIVER.parent/"Tb710fuA750Sleep.h").read_text().replace("#pragma once","")
+            + "TbGpu::Published<TbGpu::Proxy> gGpuProxy{};\n" + between("bool hfiHealthy(uint32_t &cm3,", "const NativeAdrenoRingClock kRingClock")
             + between("static volatile uint32_t gGpuResetting", "IOReturn gpuRestartHandler(")
             + between("struct ResetGuard {", "} resetGuard;") + "};\n"
             + between("bool sendDcvsVote(", 'extern "C" bool sheng_sched_has_active_gpu_render')
@@ -29,6 +30,9 @@ def code():
 IO = r"""
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+struct { struct { uint32_t pending_header, poisoned; } hfi; uint32_t poisoned; } gGmuDevice{};
 volatile uint32_t gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault;
 uint32_t gDcvsState=3, gDcvsPeakMHz;
 volatile uint32_t native_gpu_dcvs[15]={0,1};
@@ -36,13 +40,23 @@ constexpr uint32_t kTbGpuMHz[]={0,100};
 enum { REG_GMU_CM3_SYSRESET, REG_GMU_HFI_CTRL_STATUS, REG_GMU_AO_HOST_INTERRUPT_STATUS,
        REG_GMU_GMU2HOST_INTR_INFO, SHENG_GMU_AO_FATAL_MASK=4, SHENG_GMU_CM3_FATAL_MASK=8,
        AdrenoHfiSuccess=0 };
+unsigned busyTicks, sub, ret, changes, locked, quiet, newJob;
 unsigned regs[]={0,1,0,0}, polls, failedRead, sends, signals, waits, runAt, level;
 uint64_t receipt;
 int result;
 uint32_t response;
 void (*inFlight)();
 unsigned ShengGmuPerfVote(unsigned l, unsigned *bw) { *bw=1; return l; }
-int hfiCoreRead32(unsigned key, uint32_t &out) { out=regs[key]; return ++polls==failedRead; }
+int hfiCoreRead32(unsigned key, uint32_t &out) {
+    if (key==0x1f844u) { out=busyTicks; return 0; }
+    out=regs[key]; return ++polls==failedRead;
+}
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns){ *ns=t; }
+bool native_adreno_fences(uint32_t *a, uint32_t *b) {
+    *a=sub; *b=ret;
+    return !locked;
+}
+
 int hfiExchange(unsigned id, const uint32_t *v, unsigned n, uint32_t &, uint32_t &err) {
     assert(id==30 && n==3 && v[0]==1 && v[1]==1 && v[2]);
     ++sends;
@@ -57,6 +71,12 @@ void IOSleep(unsigned);
 
 TEST = r"""
 void IOSleep(unsigned ms) {
+    if (ms==1) {
+        ++quiet;
+        if (changes) ++busyTicks;
+        if (newJob) ++gGpuJobs;
+        return;
+    }
     assert(ms==2);
     if (++waits==runAt) assert(gpuSleepGovernor(level,receipt));
 }
@@ -64,6 +84,9 @@ void reset(unsigned from=1) {
     tb710fu_a750_sleep_resume();
     assert(!tb710fu_a750_sleep_ready());
     assert(!gpuSleepGovernor(level,receipt));
+    gGpuRelease=gGpuWakeDone=gGpuTimedOut=0;
+    gGpuWakeFault=gGpuJobs=gGpuQuietJobs=0;
+    busyTicks=sub=ret=changes=locked=quiet=newJob=0;
     level=from; receipt=UINT64_MAX; waits=polls=signals=sends=failedRead=0;
     result=response=0; inFlight=nullptr; runAt=1;
     regs[0]=regs[2]=regs[3]=0; regs[1]=1;
@@ -76,16 +99,18 @@ int main() {
     unsigned n=polls;
     assert(ready() && polls==n);  // masked check never reads HFI
     tb710fu_a750_sleep_resume();
+    uint32_t prev=0;
+    assert(gpuWakeGovernor(level,prev));
     waits=0; prepare();
-    assert(ready() && sends==1);  // last real vote is still good
+    assert(ready() && sends==2);  // a fresh receipt for each round
     { ResetGuard restart; assert(!ready()); }
     assert(!ready());
     waits=0; prepare();
-    assert(ready() && sends==2);
+    assert(ready() && sends==3);
     reset(7); prepare();
     assert(ready() && level==1 && sends==1);
     reset(); receipt=gGpuSleepEpoch; prepare();
-    assert(ready() && sends==0);
+    assert(ready() && sends==1);  // epoch alone cannot replace a receipt
     reset(); gDcvsState=4; prepare();
     assert(!ready() && !sends); gDcvsState=3;
     volatile uint32_t *faults[]={&gSmmuGlobalFault,&gSmmuGpuFault,&gSmmuGmuFault,&gGpuResetting};

@@ -52,6 +52,7 @@ void tb710fu_cdc_log_tap_append(const char *, size_t) __attribute__((weak_import
 
 #include "Tb710fuSleepWire.h"
 #include "Tb710fuSleepUfsWire.h"
+#include "Tb710fuSleepStats.h"
 
 namespace {
 
@@ -291,6 +292,7 @@ struct SubSample {
     uint64_t enter, leave, ticks;
     uint32_t count, type;
     bool valid;
+    const char *failure;
     bool empty() const { return !count && !enter && !leave && !ticks; }
 };
 struct Cycle {
@@ -318,33 +320,48 @@ void stop(unsigned why) {
     gCycle.ok=false;
 }
 void sample(SubSample (&dst)[2]) {
-    if (!tb710fu_adsp_smem_peek) return;
     for (unsigned i=0;i<2;++i) {
+        auto &row=dst[i];
+        row={};
+        if (!tb710fu_adsp_smem_peek) { row.failure="no_source"; continue; }
         const uint16_t host=i?2:0xffff, item=i?606:631;
         uint32_t a[8]={}, b[8]={};
-        if (tb710fu_adsp_smem_peek(host,item,a,8)!=8 ||
-            tb710fu_adsp_smem_peek(host,item,b,8)!=8 || memcmp(a,b,sizeof(a)) ||
-            a[0]==UINT32_MAX || a[1]==UINT32_MAX) continue;
+        const int first=tb710fu_adsp_smem_peek(host,item,a,8);
+        const int second=first==8 ? tb710fu_adsp_smem_peek(host,item,b,8) : first;
+        if (second!=8) {
+            row.failure=second==-2 ? "partition" : second==-3 ? "not_found" :
+                        second==-22 ? "size_or_map" : "read_error";
+            continue;
+        }
+        if (memcmp(a,b,sizeof(a))) { row.failure="unstable"; continue; }
+        if (a[0]==UINT32_MAX || a[1]==UINT32_MAX) { row.failure="sentinel"; continue; }
         auto join=[&](unsigned n){return a[n] | (uint64_t(a[n+1])<<32);};
         // A complete, stable all-zero initial row can precede the first
         // actual APSS/ADSP exit. Two empty rows are still inconclusive.
-        dst[i]={join(2),join(4),join(6),a[1],a[0],true};
+        row={join(2),join(4),join(6),a[1],a[0],true,nullptr};
     }
 }
 struct Change {
     unsigned valid, count;
     uint64_t ticks;
 };
-Change delta(unsigned n,uint64_t span) {
+const char *subFailure(unsigned n,uint64_t span) {
     const auto &a=gCycle.first[n], &b=gCycle.last[n];
-    if (!span || !a.valid || !b.valid || b.empty() ||
-        (a.type!=b.type && (!a.empty() || a.type)) ||
-        a.enter>a.leave || b.enter>b.leave ||
-        b.enter<a.enter || b.leave<a.leave || b.count<a.count || b.ticks<a.ticks ||
-        b.ticks-a.ticks>span || (b.count==a.count && (b.ticks!=a.ticks ||
-        a.enter!=b.enter || a.leave!=b.leave))) return {};
+    if (!span) return "clock";
+    if (!a.valid || !b.valid) return "read";
+    if (b.empty()) return "empty";
+    if (a.type!=b.type && (!a.empty() || a.type)) return "type";
+    if (a.enter>a.leave || b.enter>b.leave) return "active_boundary";
+    if (b.enter<a.enter || b.leave<a.leave || b.count<a.count || b.ticks<a.ticks) return "regressed";
+    if (b.ticks-a.ticks>span) return "out_of_range";
+    if (b.count==a.count && (b.ticks!=a.ticks || a.enter!=b.enter || a.leave!=b.leave)) return "stale";
     if (b.count!=a.count && (!b.enter || b.enter<a.leave || b.leave<=b.enter ||
-                            b.leave-b.enter>b.ticks-a.ticks)) return {};
+                            b.leave-b.enter>b.ticks-a.ticks)) return "interval";
+    return nullptr;
+}
+Change delta(unsigned n,uint64_t span) {
+    if (subFailure(n,span)) return {};
+    const auto &a=gCycle.first[n], &b=gCycle.last[n];
     return {1,b.count-a.count,b.ticks-a.ticks};
 }
 
@@ -1620,7 +1637,12 @@ unsigned generation;
 uint64_t words[Length];
 uint64_t epoch; // randomized at boot, not a hardware identifier
 uint64_t bootEpoch() { return __atomic_load_n(&epoch,__ATOMIC_ACQUIRE); }
-Snapshot baseline;
+// These buffers belong to the same exclusive cycle as gCycle. Sysctl
+// readers take the idle reservation, never the lockless journal path.
+struct StatsCycle {
+    TbSleep::StatsRaw::Edge p,e,r,f;
+    TbSleep::StatsRaw::DdrTable ddrP,ddrF;
+} statsCycle{};
 uint32_t deep[4];
 void put(unsigned n, uint64_t value) { __atomic_store_n(&words[n],value,__ATOMIC_RELAXED); }
 uint64_t get(unsigned n) { return __atomic_load_n(&words[n],__ATOMIC_RELAXED); }
@@ -1629,9 +1651,9 @@ void saveDomain(unsigned n, Change d) {
     put(Domains+3*n+1, d.count);
     put(Domains+3*n+2, d.ticks);
 }
-void capture(Snapshot &s) {
-    s.read(gStatsVa ? State::Ok : State::MapFailed,
-           [](unsigned off) { return rd32(gStatsVa,off); });
+template<class Sample>
+void capture(Sample &s,uint64_t now) {
+    s.read(now,gStatsVa!=nullptr,[](unsigned off) { return rd32(gStatsVa,off); });
 }
 // Preserve only stage edges, including the two distinct preparation
 // snapshots. Repeated inline veto/readback checks never flood the ring.
@@ -1710,15 +1732,15 @@ void publish(Step step, bool refresh=false) {
         put(HandoffAt,c.handoffAt); put(MaskedAt,c.maskedAt);
         put(PriorityAt,PrepareNotice::stamp(c.handoffAt,c.entered ? c.maskedAt : now));
     }
-    if (step==Entry && !refresh) capture(baseline);
+    if (step==Entry && !refresh) capture(statsCycle.e,now);
     if (step==Returned) {
         const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
         put(Span,span);
         for (unsigned i=0;i<4;++i) put(Attempts+i,uint32_t(armcpu_sleep_deep[i+1]-deep[i]));
         if (get(Attempts)) put(Rc,armcpu_sleep_deep[5]);
         for (unsigned i=0;i<2;++i) saveDomain(i,delta(i,span));
-        Snapshot after{};
-        capture(after);
+        capture(statsCycle.r,now);
+        const auto &baseline=statsCycle.e.value, &after=statsCycle.r.value;
         for (unsigned i=0;i<Rows;++i) {
             const auto d=Delta::between(baseline.record[i],after.record[i],micros(span,Hz));
             if (d.state==State::Ok && d.ticks<=span && bool(d.count)==bool(d.ticks))
@@ -1961,18 +1983,25 @@ int lpmStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 
 int ddrStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (req->newptr) return EPERM;
-    if (!ensureStatsMapped()) return ENODEV;
-    char buf[512];
+    // Preserve the legacy MHz text. Never interpret arbitrary +0x100
+    // words, LPM names or an unstable table as frequency records.
+    TbSleep::StatsRaw::DdrTable table{};
+    {
+        ControlLock guard;
+        if (!guard.lock) return ENODEV;
+        LpmExclusive view;
+        if (!view.owns) return EBUSY;
+        if (!ensureStatsMapped()) return ENODEV;
+        Journal::capture(table,qtimerTicks());
+    }
+    char buf[1024];
     size_t pos = 0u;
-    for (uint32_t off = 0x100u; off < 0x200u && pos + 36u < sizeof(buf); off += 0x10u) {
-        const uint32_t w0 = rd32(gStatsVa, off);
-        const uint32_t cnt = rd32(gStatsVa, off + 4u);
-        if (w0 == 0u && cnt == 0u) continue;
-        const uint64_t acc = static_cast<uint64_t>(rd32(gStatsVa, off + 8u)) |
-                             (static_cast<uint64_t>(rd32(gStatsVa, off + 12u)) << 32);
+    for (unsigned i=0;!table.error && i<table.count;++i) {
+        const auto &r=table.rows[i];
+        if (!(r.name>>16)) continue;
         const int n = snprintf(buf + pos, sizeof(buf) - pos, "%uMHz:%u(%llums) ",
-                               w0 >> 16, cnt, static_cast<unsigned long long>(acc / 19200ull));
-        if (n <= 0) break;
+                               r.name>>16, r.count, static_cast<unsigned long long>(r.ticks / 19200ull));
+        if (n<=0 || size_t(n)>=sizeof(buf)-pos) return EOVERFLOW;
         pos += static_cast<size_t>(n);
     }
     if (pos == 0u) {
@@ -2004,6 +2033,69 @@ int cycleSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req,buf,size_t(n)+1);
 }
+
+void formatSub(TbSleep::StatsRaw::Text &s,unsigned i,const char *key,uint64_t span) {
+    const char *why=subFailure(i,span);
+    s.add(" %s=%s",key,why ? why : "ok");
+    for (unsigned end=0;end<2;++end) {
+        const auto &r=end ? gCycle.last[i] : gCycle.first[i];
+        if (!r.valid) {
+            s.add(" %s%u=%s",key,end,r.failure ? r.failure : "none");
+            continue;
+        }
+        s.add(" %s%u=%s,%x,%x,%llx,%llx,%llx",key,end,
+              r.empty() ? "empty" : r.enter>r.leave ? "active" : "ok",r.type,r.count,
+              (unsigned long long)r.enter,(unsigned long long)r.leave,(unsigned long long)r.ticks);
+    }
+}
+
+// Late samples are demand reads. No timer, PM acknowledgement or extra
+// masked MMIO. Reject in-flight cycles and release ownership before copyout.
+int rawStatsSysctl(struct sysctl_oid *, void *, int ddr, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    ControlLock guard;
+    if (!guard.lock) return ENODEV;
+    LpmExclusive view;
+    if (!view.owns) return EBUSY;
+    const auto &c=gCycle;
+    const auto &s=Journal::statsCycle;
+    const auto stage=unsigned(Journal::get(Journal::Stage));
+    const uint64_t now=qtimerTicks(), finish=Journal::get(Journal::End);
+    const bool eligible=stage==Journal::Finished && c.ok && !c.veto && !c.undo &&
+                        finish && s.f.value.clock && c.seq==Journal::get(Journal::Seq);
+    const bool late=eligible && now>finish && now-finish>=TbSleep::Rpmh::Hz/2;
+    char buf[2560];
+    TbSleep::StatsRaw::Text out{buf,sizeof(buf),0};
+    out.add("v=1 seq=%u epoch=%llu prepare=%llu stage=%u hz=%u late=%s",c.seq,
+            (unsigned long long)Journal::bootEpoch(),(unsigned long long)Journal::get(Journal::Start),
+            stage,TbSleep::Rpmh::Hz,late ? "ok" : eligible ? "early" : "none");
+    if (ddr) {
+        TbSleep::StatsRaw::DdrTable last{};
+        if (late) Journal::capture(last,now);
+        out.add(" synced=0 pm=%s delayed=%s",s.ddrP.compare(s.ddrF),s.ddrF.compare(last));
+        out.ddr('p',s.ddrP); out.ddr('f',s.ddrF); out.ddr('l',last);
+    } else {
+        TbSleep::StatsRaw::Edge last{};
+        if (late) Journal::capture(last,now);
+        const uint64_t span=c.end>c.begin ? c.end-c.begin : 0;
+        out.difference("pm",s.p,s.f,s.f.value.clock-s.p.value.clock);
+        out.difference("inner",s.e,s.r,span);
+        out.difference("delayed",s.f,last,late ? now-s.f.value.clock : 0);
+        out.edge('p',s.p); out.edge('e',s.e); out.edge('r',s.r);
+        out.edge('f',s.f); out.edge('l',last);
+        formatSub(out,0,"apss",span); formatSub(out,1,"adsp",span);
+    }
+    view.hand(LpmIdle);
+    guard.release();
+    if (out.used>=out.cap) return EOVERFLOW;
+    return SYSCTL_OUT(req,buf,out.used+1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_stats_raw,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, rawStatsSysctl, "A", "Sleep SRAM slots and SMEM boundary validity");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ddr_raw,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 1, rawStatsSysctl, "A", "Auxiliary DDR images without QMP synchronization");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_trial,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -2057,7 +2149,11 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_stats,
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    nullptr, 0, ddrStatsSysctl, "A", "SM8650 live DDR frequency residency from rpmh-stats");
+    nullptr, 0, ddrStatsSysctl, "A", "SM8650 validated DDR frequency entries (unsynchronized)");
+
+#ifdef TB710FU_RPMH_TRACE
+#include "Tb710fuFastPathXnu.h"
+#endif
 
 } // namespace
 
@@ -2101,6 +2197,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     c.seq=seq; c.tier=gSleepRpmhMode; c.ufs=gSleepUfsMode;
 #ifdef TB710FU_RPMH_TRACE
     tb710fu_rpmh_prepare(seq);
+    tb710fu_a750_sleep_bind(seq);
 #endif
     if (guard.lock) takeTrial(epoch);
     else { disarm(); stop(LpmContext); }
@@ -2112,6 +2209,12 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     gWakeKnownCount=0; gWakeTemplateCount=0; gAdspWaitMs=0; gAdspAwakeMask=0;
     gPmicWakeReason=0;
     (void)ensureStatsMapped();
+#ifdef TB710FU_RPMH_TRACE
+    FastPath::begin(c.seq);
+#endif
+    Journal::statsCycle={};
+    Journal::capture(Journal::statsCycle.p,qtimerTicks());
+    Journal::capture(Journal::statsCycle.ddrP,qtimerTicks());
     const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
     if (depth >= 1 || __atomic_load_n(&gSleepWakeIrq, __ATOMIC_ACQUIRE) == 1) {
         (void)ensurePmicIrqInited();
@@ -2335,6 +2438,9 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     }
     if (depth >= 3 && gRpmhReady) {
         // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
+#ifdef TB710FU_RPMH_TRACE
+        FastPath::sampleAt(0u);
+#endif
         c.lo=rd32(gRscVa,kRscCtlDataLo);
         c.hi=rd32(gRscVa,kRscCtlDataHi);
         // Low can legitimately be all ones. High has reserved bits and
@@ -2368,6 +2474,9 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     if ((c.ready&c.required)!=c.required) { stop(LpmCohort); (void)unwindMasked(); return; }
     c.ok=true;
     // The table is ready. Stage 3 belongs to the final per-attempt gate.
+#ifdef TB710FU_RPMH_TRACE
+    FastPath::sampleAt(1u);
+#endif
     Journal::publish(Journal::Entry,true);
 }
 
@@ -2416,6 +2525,9 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     sample(c.last);
     c.end=qtimerTicks();
     Journal::publish(Journal::Returned);
+#ifdef TB710FU_RPMH_TRACE
+    if (c.tables) FastPath::sampleAt(2u);
+#endif
     if (c.armed) {
         if (!spmiAlarmOff()) c.undo |= LpmRtc;
         c.armed=false; gAlarmRc=1;
@@ -2429,6 +2541,9 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     }
     readSocModes(gAfter);
     gHaveDelta=gStatsVa!=nullptr;
+#ifdef TB710FU_RPMH_TRACE
+    if (!c.undo) FastPath::sampleAt(3u);
+#endif
     if (!c.undo) Journal::publish(Journal::Restored);
     __atomic_store_n(&gPhase,LpmExited,__ATOMIC_RELEASE);
 }
@@ -2450,7 +2565,13 @@ static void complete(bool fromPM) {
     disarm();
     if (gCycle.undo) {
         if (!gCycle.entered) Journal::publish(Journal::RestoreFailed);
-    } else Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
+    } else {
+        if (gCycle.entered && gCycle.ok && !gCycle.veto) {
+            Journal::capture(Journal::statsCycle.f,qtimerTicks());
+            Journal::capture(Journal::statsCycle.ddrF,qtimerTicks());
+        }
+        Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
+    }
 }
 extern "C" void tb710fu_lpm_complete(void) {
     complete(true);

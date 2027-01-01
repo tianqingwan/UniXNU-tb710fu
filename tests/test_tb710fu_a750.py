@@ -52,11 +52,13 @@ class A750WaitTests(unittest.TestCase):
 #include <cstdio>
 #include "Tb710fuPowerPolicy.h"
 #include "Tb710fuA750/Tb710fuA750DcvsSource.h"
+#include "Tb710fuA750/Tb710fuA750Sleep.h"
 using wait_result_t = int;
 using event_t = void *;
 enum { AdrenoHfiSuccess, THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWAKENED,
        THREAD_CONTINUE_NULL };
 uint32_t native_gpu_dcvs[4];
+struct { struct { uint32_t pending_header, poisoned; } hfi; uint32_t poisoned; } gGmuDevice{};
 bool gGraphicsLive = true;
 """, stamps, section("volatile uint32_t gSmmuGlobalFault =", "volatile uint32_t gGmuDmaPhase"),
             section("uint32_t gDcvsState =", "struct GpuLlccSliceState"),
@@ -78,6 +80,7 @@ int current_thread() { return 1; }
 void thread_terminate(int) { assert(false); }
 void IOSleep(unsigned);
 bool hfiHealthy() { return true; }
+bool hfiHealthy(unsigned &, TbGpu::Health *) { return true; }
 int hfiCoreRead32(unsigned reg, uint32_t &v) {
     v = reg == 0x1f844u && s.test == Busy ? uint32_t((s.now / 1000) * 19) : 1;
     return 0;
@@ -86,7 +89,11 @@ int hfiCoreWrite32(unsigned, uint32_t) { assert(false); return 1; }
 unsigned hfiExchange(unsigned, const uint32_t *, unsigned, uint32_t &, uint32_t &) {
     assert(false); return 1;
 }
-bool sendDcvsVote(unsigned level) { ++s.votes; assert(level <= 12); return true; }
+bool sendDcvsVote(unsigned level, TbGpu::Park *park=nullptr) {
+    ++s.votes; assert(level <= 12);
+    if (park) { assert(level == 1); park->voted=1; }
+    return true;
+}
 void PE_parse_boot_argn(const char *, unsigned *out, unsigned) { *out = 1; }
 int tb710fu_power_mode() { return s.mode; }
 bool readGpuTemperature(uintptr_t, int &t) { t = s.test == Hot ? 940 : 500; return true; }
@@ -197,6 +204,7 @@ void thread_block(int) {
     s.now += s.waits[s.step - 1] * 1000000ull;
 }
 void IOSleep(unsigned ms) {
+    if (ms == 1) { assert(s.test == Standby); s.now += 1000000ull; return; }
     assert(ms == 6);
     if (s.step == 3) throw Stop{};
     s.waits[s.step++] = ms;
@@ -328,6 +336,7 @@ int main() {
     def test_hfi_and_oob_interrupt_snapshot(self):
         registers = (GPU / "ShengGmuSource.h").read_text(encoding="utf-8")
         run(r"""
+#include "Tb710fuA750/Tb710fuA750Sleep.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>

@@ -24,6 +24,9 @@
 #include <sys/errno.h>
 #include <string.h>
 #include "QcomRpmh.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 #include "Tb710fuCamera.h"
 #include "Tb710fuCameraState.h"
 #include "Tb710fuCameraTables.h"
@@ -420,6 +423,7 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
     if (tb710fu_rpmh_tcs2_lock && !rpmhLock) return false;
     if (rpmhLock) IOLockLock(rpmhLock);
 
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhCamera,reinterpret_cast<uintptr_t>(gCam.rsc.va));
     const uint32_t irqEn = rd(gCam.rsc, tcs);
     if (irqEn == UINT32_MAX || (rd(gCam.rsc, tcs + layout.irq_status) & bit) ||
         rd(gCam.rsc, own + layout.status) != 1) {
@@ -434,10 +438,15 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
         return false;
     }
     wr(gCam.rsc, tcs, irqEn | bit);
+    const unsigned ticket=tb710fu_rpmh_begin ?
+        tb710fu_rpmh_begin(TbRpmhCamera,addrs,vals,count) : 0;
+    bool invalid=false;
     for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
     bool done = false;
     for (unsigned i = 0; i < 3000; ++i) {
-        if ((rd(gCam.rsc, tcs + layout.irq_status) & bit) && rd(gCam.rsc, own + layout.status) == 1) {
+        const uint32_t irq=rd(gCam.rsc, tcs + layout.irq_status);
+        invalid |= irq==UINT32_MAX;
+        if ((irq & bit) && rd(gCam.rsc, own + layout.status) == 1) {
             done = true;
             break;
         }
@@ -447,7 +456,11 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32);
     for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);
     wr(gCam.rsc, own + layout.wait_for_cmpl, 0);
-    wr(gCam.rsc, tcs, (rd(gCam.rsc, tcs) & ~bit) | (irqEn & bit));
+    const uint32_t irqNow=rd(gCam.rsc, tcs);
+    wr(gCam.rsc, tcs, (irqNow & ~bit) | (irqEn & bit));
+    if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,
+        invalid ? TbRpmhInvalidIrq : !done ? TbRpmhTimeout :
+        !n || irqNow==UINT32_MAX ? TbRpmhCleanup : TbRpmhIrqIdle);
     if (rpmhLock) IOLockUnlock(rpmhLock);
     return done;
 }

@@ -69,6 +69,10 @@
 - **L0 Clean Baseline & Probe Hygiene**: Rebuild `manifests/baseline.lock.json` from a non-checkpoint signed build; migrate `pl325h/i/j` diagnostic controls off `dev` or gate as telemetry.
 - **Minor Polish**: cold-login dynamic wallpaper delay; BlueTool ~5 s vendor query on BT power toggle.
 
+## PL387 local sleep candidate
+
+- [PL387](docs/PL387.md) extends DRV2 evidence, checks A750 quiescence and exposes raw residency. Hardware sleep and power validation pending.
+
 ## Branch Baseline
 
 - **`main` & `dev`**: Synced at hardware-verified `d661a7b` (`pl319`–`pl367` + 15 cloud PRs, UEFI extraction `unixnu-tb710uefi`, and L1/L1.5 clean-room governance).

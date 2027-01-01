@@ -11,8 +11,22 @@ namespace TbRpmh {
 constexpr unsigned MaxRows=64, MaxCatalog=256, MaxPlan=32, MaxSlots=48;
 constexpr unsigned Unknown=256;
 struct Resource { uint32_t addr, unit; uint16_t width, vcd; char name[9]; };
+// Positive identification is stricter than showing a reverse-lookup candidate.
+// A malformed entry with the requested name must not let a later duplicate win.
+struct Watched { const char *name; unsigned type; bool mask; };
+constexpr Watched Watch[]={
+    {"MC4",5,false},{"SH5",5,false},{"cx.lvl",3,false},{"mx.lvl",3,false},
+    {"xo.lvl",3,false},{"mxc.lvl",3,false},{"mmcx.lvl",3,false},{"MC0",5,false},
+    {"SH0",5,false},{"ACV",5,true},{"CN0",5,true},{"SN2",5,false},
+    {"MM0",5,false},{"MM1",5,true},{"ldob15",4,false},{"ldoi3",4,false}
+};
+constexpr unsigned Targets=sizeof(Watch)/sizeof(*Watch);
+enum Match : unsigned { Missing, Unique, Alias, BadName, BadAux, Incomplete };
+struct Target { unsigned hits, index, aliases, state; };
 struct Catalog {
     unsigned count, corrupt, overflow;
+    unsigned bounds, wrongType, alignment, badAux;
+    Target target[Targets];
     Resource resources[MaxCatalog];
 
     static uint16_t word(const uint8_t *b) { return uint16_t(b[0] | b[1]<<8); }
@@ -28,12 +42,25 @@ struct Catalog {
             if (type<3 || type>5) continue;
             const size_t pos=144u+word(s+2), data=144u+word(s+4);
             const unsigned n=word(s+6);
-            if (pos>size || n>(size-pos)/24u) { ++corrupt; continue; }
+            if (pos>size || n>(size-pos)/24u) { ++corrupt; ++bounds; continue; }
             for (unsigned j=0; j<n; ++j) {
                 const auto *e=b+pos+24*j;
+                Target *match=nullptr;
+                for (unsigned k=0; k<Targets; ++k) {
+                    const auto *key=Watch[k].name;
+                    const size_t len=strlen(key);
+                    if (len>=8 || memcmp(e,key,len) || e[len]) continue;
+                    match=&target[k];
+                    ++match->hits;
+                    for (unsigned q=unsigned(len)+1;q<8;++q)
+                        if (e[q]) match->state=BadName;
+                    break;
+                }
                 const uint32_t addr=dword(e+16);
-                if ((addr>>16)!=type || (addr&3u)) { ++corrupt; continue; }
+                if ((addr>>16)!=type) { ++corrupt; ++wrongType; continue; }
+                if (addr&3u) { ++corrupt; ++alignment; continue; }
                 if (count>=MaxCatalog) { ++overflow; continue; }
+                if (match) match->index=count+1;
                 auto &r=resources[count++];
                 r.addr=addr; r.vcd=Unknown;
                 for (unsigned k=0; k<8 && e[k]; ++k) {
@@ -42,11 +69,31 @@ struct Catalog {
                 }
                 if (type!=5) continue;
                 const size_t at=data+word(e+22);
-                if (word(e+20)!=8 || at>size || size-at<8) { ++corrupt; continue; }
+                if (word(e+20)!=8 || at>size || size-at<8) { ++corrupt; ++badAux; continue; }
                 r.unit=dword(b+at); r.width=word(b+at+4); r.vcd=b[at+6];
             }
         }
+        for (unsigned k=0;k<Targets;++k) {
+            auto &m=target[k];
+            if (overflow || bounds) { m.state=Incomplete; continue; }
+            if (!m.hits) continue;
+            if (m.hits!=1 || !m.index || m.state==BadName) { m.state=BadName; continue; }
+            const auto &r=resources[m.index-1];
+            const unsigned type=r.addr>>16;
+            if (type!=Watch[k].type) { m.state=BadName; continue; }
+            for (unsigned i=0;i<count;++i) {
+                const auto a=resources[i].addr;
+                if (a==r.addr || (type==4 && (a>>16)==4 &&
+                    (a>r.addr ? a-r.addr : r.addr-a)<=8u)) ++m.aliases;
+            }
+            m.state=m.aliases>1 ? Alias :
+                (type==5 && (!r.unit || (!r.width && !Watch[k].mask) || r.vcd>=255)) ? BadAux : Unique;
+        }
         return count!=0;
+    }
+    uint32_t fast(unsigned which) const {
+        if (which>=2 || target[which].state!=Unique) return 0;
+        return resources[target[which].index-1].addr;
     }
     const Resource *find(uint32_t addr) const {
         const Resource *result=nullptr;
@@ -97,6 +144,9 @@ struct First {
 
 struct Cell {
     uint32_t source, addr, ticket, value, receipt, issued, suspect, lastSuspect;
+    // Last positive local transaction check. A later failed attempt does
+    // not erase this history. This is not proof of resource aggregation.
+    uint32_t checkedTicket, checkedValue;
 };
 struct Ledger {
     unsigned rows, serial, overflow, overlap, orphan, phaseMiss;
@@ -120,20 +170,26 @@ struct Ledger {
         }
         return serial;
     }
-    void end(unsigned ticket, unsigned receipt) {
-        if (!ticket || !receipt || receipt>=TbRpmhReceiptCount) { ++orphan; return; }
+    bool resolve(unsigned ticket, unsigned receipt) {
+        if (!ticket || !receipt || receipt>=TbRpmhReceiptCount) return false;
         bool found=false;
         for (unsigned i=0; i<rows; ++i) {
             auto &r=live[i];
             if (r.ticket!=ticket || r.receipt!=TbRpmhPending) continue;
             found=true;
             r.receipt=receipt;
+            if (receipt==TbRpmhIrqIdle || receipt==TbRpmhIrqCmd || receipt==TbRpmhIrqIdleCmd) {
+                r.checkedTicket=ticket; r.checkedValue=r.value;
+            }
             if (receipt==TbRpmhTimeout || receipt==TbRpmhCleanup ||
                 receipt==TbRpmhRefused || receipt==TbRpmhInvalidIrq) {
                 ++r.suspect; r.lastSuspect=ticket;
             }
         }
-        if (!found) ++orphan;
+        return found;
+    }
+    void end(unsigned ticket, unsigned receipt, Ledger *other=nullptr) {
+        if (!resolve(ticket,receipt) && (!other || !other->resolve(ticket,receipt))) ++orphan;
     }
     void prepare(unsigned id) {
         if (prepared && !complete) ++phaseMiss;

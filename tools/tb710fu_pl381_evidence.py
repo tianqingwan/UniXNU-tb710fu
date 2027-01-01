@@ -20,6 +20,8 @@ import tb710fu_pl378_once as once
 import tb710fu_pl378_report as pm
 
 EXTRA = ("wifi_sleep_status", "rpmh_trace", "rpmh_votes", "rpmh_boot")
+# Optional on older kernels. Read the extended ledger after the boot snapshot.
+PL387 = ("rpmh_extra", "rpmh_db", "rpmh_fast", "gpu_sleep_status", "sleep_stats_raw", "sleep_ddr_raw")
 WIRE = ("epoch seq prepare stage steps requested arm_done depth veto ready known awake "
         "att pd inl err undo").split()
 STAGE = ("initial", "prepare", "entry", "allowed", "returned", "restored",
@@ -64,7 +66,7 @@ def capture(field=None):
     """Take one endpoint. The slow optional battery read is inside the PM fences."""
     item = pm.capture()
     kernel, session, _, _, _, _, _ = stamp(item)
-    for key in EXTRA:
+    for key in EXTRA + PL387:
         try:
             item["raw"][key] = once.ctl(key)
         except ERRORS as exc:

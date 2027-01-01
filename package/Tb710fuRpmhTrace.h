@@ -9,11 +9,12 @@
 // Distinguish normal CPU policy from its temporary sleep and recovery writes.
 enum TbRpmhSource {
     TbRpmhCpu, TbRpmhPark, TbRpmhResume, TbRpmhAdsp, TbRpmhHandoff,
-    TbRpmhUsb, TbRpmhWcn, TbRpmhSourceCount
+    TbRpmhUsb, TbRpmhWcn, TbRpmhGpu, TbRpmhIris, TbRpmhIrisBoot, TbRpmhCamera, TbRpmhSourceCount
 };
 enum TbRpmhReceipt {
     TbRpmhPending, TbRpmhDelay, TbRpmhIrqBit, TbRpmhIrqIdle,
-    TbRpmhTimeout, TbRpmhCleanup, TbRpmhRefused, TbRpmhInvalidIrq, TbRpmhReceiptCount
+    TbRpmhTimeout, TbRpmhCleanup, TbRpmhRefused, TbRpmhInvalidIrq,
+    TbRpmhIrqCmd, TbRpmhIrqIdleCmd, TbRpmhReceiptCount
 };
 
 #ifdef __cplusplus
@@ -32,6 +33,8 @@ void tb710fu_rpmh_end(unsigned ticket, unsigned receipt) TB_RPMH_IMPORT;
 #undef TB_RPMH_IMPORT
 
 void tb710fu_rpmh_catalog(const uint8_t *bytes, size_t count);
+// Immutable, validated BCM lookup. 0 selects MC4, 1 selects SH5. Zero address means unknown.
+uint32_t tb710fu_rpmh_fast_addr(unsigned which);
 void tb710fu_rpmh_prepare(unsigned seq);
 void tb710fu_rpmh_complete(unsigned seq, unsigned veto, unsigned undo);
 struct TbRpmhPlan { uint32_t addr, sleep, wake; };

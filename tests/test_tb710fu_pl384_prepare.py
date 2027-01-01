@@ -42,7 +42,10 @@ int main() {
     assert(!control(300015));
     statsReads=0;
     tb710fu_lpm_before_sleep();
-    assert(!statsReads && !gHaveDelta);
+    // PL387 stores the physical PM rows once (24 words read twice) and
+    // rejects this empty DDR header after one word. No legacy baseline.
+    assert(statsReads==2*24+1 && !gHaveDelta);
+    statsReads=0;
     assert(gPhase==LpmPrepared && gCycle.armed);
     const auto oldTicket=PrepareNotice::mark;
     const auto &c=gCycle;
@@ -62,11 +65,13 @@ int main() {
     clockSec=21;
     stats[19]=3;
     tb710fu_lpm_enter_masked();
-    assert(statsReads>=9 && gBefore[0].count==3);
+    assert(statsReads==9+2*24 && gBefore[0].count==3);
+    statsReads=0;
     assert(gCycle.maskedAt>first && gCycle.maskedAt<Journal::get(Journal::Enter));
     assert(tb710fu_lpm_entry_ok() && c.checks==1 && c.rtcGoal==25);
     stats[19]=4;
     finish();
+    assert(statsReads==9+2*24+2*24+1); // returned, legacy and final PM rows
     assert(gHaveDelta && gAfter[0].count-gBefore[0].count==1);
     assert(Journal::get(Journal::PriorityAt)==first);
     assert(Journal::get(Journal::MapsAt)==c.mapsAt && Journal::get(Journal::RtcAt)==c.armTicks);

@@ -53,12 +53,17 @@ extern "C" uint32_t tb710fu_rpmh_irq_update(uintptr_t address, uint32_t mask, ui
 // complete. A sysctl read never touches hardware and cannot delay a writer.
 namespace {
 using namespace TbRpmh;
-Ledger book;
+// Independent capacities and wire formats, one common clock and one writer
+// guard. Old clients still see exactly their own rows and advisory masks.
+Ledger book, extra;
 Catalog catalog;
 First initial;
 unsigned busy, missed, firstState, catalogState, attempts;
-constexpr const char *const sources[]={"cpu","park","restore","adsp","handoff","usb","wcn"};
-constexpr const char *const receipts[]={"pending","delay","irq_bit","irq_idle","timeout","cleanup","refused","invalid_irq"};
+constexpr const char *const sources[]={"cpu","park","restore","adsp","handoff","usb","wcn",
+                                      "gpu","iris","irisboot","camera"};
+constexpr const char *const receipts[]={"pending","delay","irq_bit","irq_idle","timeout","cleanup","refused","invalid_irq",
+                                       "irq_cmd","irq_idle_cmd"};
+constexpr const char *const matches[]={"missing","ok","alias","bad_name","bad_aux","incomplete"};
 static_assert(sizeof(sources)/sizeof(*sources)==TbRpmhSourceCount, "owner names");
 static_assert(sizeof(receipts)/sizeof(*receipts)==TbRpmhReceiptCount, "receipt names");
 
@@ -107,7 +112,7 @@ struct View {
                 p.sleep,p.wake,(l.known&(1u<<i)) ? "active" : "template");
         }
     }
-    void votes(const Catalog *db) {
+    void votes(const Catalog *db, bool extended=false) {
         add("rows=%u pre=%u post=%u",l.rows,l.preSerial,l.postSerial);
         for (unsigned i=0; i<l.rows; ++i) {
             const auto &r=l.live[i];
@@ -123,6 +128,29 @@ struct View {
             point(l.pre[i],l.preRows);
             point(l.post[i],l.postRows);
             point(r,l.rows);
+            if (extended) {
+                // The receipt is encoded by source for these writers. Keep
+                // the full last good word even if a later command timed out.
+                const auto checked=[&](const Cell &c,unsigned n) {
+                    if (i>=n || !c.checkedTicket) add(":%s","-");
+                    else add(":%u/%x",c.checkedTicket,c.checkedValue);
+                };
+                checked(l.pre[i],l.preRows);
+                checked(l.post[i],l.postRows);
+                checked(r,l.rows);
+            }
+        }
+    }
+    void database(const Catalog *db) {
+        if (!db) { add("ready=%u",0u); return; }
+        add("ready=1 db=%u corrupt=%u db_overflow=%u bounds=%u type=%u alignment=%u aux=%u targets=%u",
+            db->count,db->corrupt,db->overflow,db->bounds,db->wrongType,db->alignment,db->badAux,Targets);
+        for (unsigned i=0;i<Targets;++i) {
+            const auto &m=db->target[i];
+            const auto *r=m.index && m.hits==1 ? &db->resources[m.index-1] : nullptr;
+            add(" d%u=%s:%s:%x:%u:%u:%u:%u:%u",i,Watch[i].name,matches[m.state],
+                r ? r->addr : 0,r ? r->unit : 0,r ? unsigned(r->width) : 0,
+                r ? unsigned(r->vcd) : Unknown,m.hits,m.aliases);
         }
     }
     void boot(const Catalog *db) {
@@ -149,7 +177,7 @@ int readLedger(struct sysctl_oid *, void *, int which, struct sysctl_req *req) {
     {
         Access read(false);
         ok=read.ok;
-        if (ok) memcpy(&v->l,&book,sizeof(book));
+        if (ok) memcpy(&v->l,which==3 ? &extra : &book,sizeof(book));
         lost=__atomic_load_n(&missed,__ATOMIC_RELAXED);
     }
     int rc=EBUSY;
@@ -161,6 +189,8 @@ int readLedger(struct sysctl_oid *, void *, int which, struct sysctl_req *req) {
                l.seq,l.serial,lost,l.overflow,l.overlap,l.orphan,l.phaseMiss);
         if (which==1) v->votes(db);
         else if (which==2) v->boot(db);
+        else if (which==3) v->votes(db,true);
+        else if (which==4) v->database(db);
         else v->trace(db);
         rc=v->truncated ? EOVERFLOW : SYSCTL_OUT(req,v->text,v->used+1);
     }
@@ -174,6 +204,10 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_rpmh_votes, CTLTYPE_STRING | CTLFLAG_RD | C
     nullptr, 1, readLedger, "A", "RPMh per-source votes at prepare, completion and now");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_rpmh_boot, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 2, readLedger, "A", "First observed DRV2 slots, including inactive candidates");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_rpmh_extra, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 3, readLedger, "A", "RPMh GPU, Iris and camera requests and last checked values");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_rpmh_db, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 4, readLedger, "A", "RPMh cmd-db target metadata, aliases and parse diagnostics");
 } // namespace
 
 extern "C" void tb710fu_rpmh_first(unsigned source, uintptr_t rsc) {
@@ -193,22 +227,30 @@ extern "C" void tb710fu_rpmh_catalog(const uint8_t *db, size_t bytes) {
     __atomic_store_n(&catalogState,ok ? 2u : 0u,__ATOMIC_RELEASE);
 }
 
+extern "C" uint32_t tb710fu_rpmh_fast_addr(unsigned which) {
+    return __atomic_load_n(&catalogState,__ATOMIC_ACQUIRE)==2 ? catalog.fast(which) : 0u;
+}
+
 extern "C" unsigned tb710fu_rpmh_begin(unsigned source, const uint32_t *addr,
                                        const uint32_t *value, unsigned count) {
     __atomic_fetch_add(&attempts,1u,__ATOMIC_RELEASE);
     Access writer;
-    return writer.ok ? book.begin(source,addr,value,count) : 0;
+    if (!writer.ok) return 0;
+    Ledger &owner=source<TbRpmhGpu ? book : extra;
+    const unsigned ticket=owner.begin(source,addr,value,count);
+    if (ticket) book.serial=extra.serial=ticket;
+    return ticket;
 }
 
 extern "C" void tb710fu_rpmh_end(unsigned ticket, unsigned receipt) {
     if (!ticket) return;
     Access writer;
-    if (writer.ok) book.end(ticket,receipt);
+    if (writer.ok) book.end(ticket,receipt,&extra);
 }
 
 extern "C" void tb710fu_rpmh_prepare(unsigned seq) {
     Access writer;
-    if (writer.ok) book.prepare(seq);
+    if (writer.ok) { book.prepare(seq); extra.prepare(seq); }
 }
 
 extern "C" void tb710fu_rpmh_capture(unsigned seq, const TbRpmhPlan *plan, uint32_t known,
@@ -219,5 +261,5 @@ extern "C" void tb710fu_rpmh_capture(unsigned seq, const TbRpmhPlan *plan, uint3
 
 extern "C" void tb710fu_rpmh_complete(unsigned seq, unsigned veto, unsigned undo) {
     Access writer;
-    if (writer.ok) book.finish(seq,veto,undo);
+    if (writer.ok) { book.finish(seq,veto,undo); extra.finish(seq,veto,undo); }
 }

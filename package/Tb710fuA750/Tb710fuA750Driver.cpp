@@ -19,6 +19,10 @@
 #include "Tb710fuAddon.h"
 #include "GpuPowerBoard.h"
 #include "QcomRpmh.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
+#include "Tb710fuA750Sleep.h"
 #include "ShengGmu.h"
 #include "ShengGmuCommandDb.h"
 #include "ShengGmuCommandDbSource.h"
@@ -358,6 +362,7 @@ volatile uint32_t gGmuDmaPhase = 0;
 void *gGpuKernelCpu[5] = {};
 NativeAdrenoRing gCpRing;
 NativeAdrenoSubmit gSubmit;
+TbGpu::Published<TbGpu::Proxy> gGpuProxy{};
 NativeAdrenoTimer gTimer;
 IOService *gAccelerator = nullptr;
 bool gGraphicsLive = false;
@@ -491,15 +496,18 @@ int hfiCoreWrite32(uint32_t reg, uint32_t value)
 
 // Interpret ACK and CM3 fault bits from one read. A second read could
 // accept an ACK that arrived together with an unchecked fatal interrupt.
-bool hfiHealthy(uint32_t &cm3)
+bool hfiHealthy(uint32_t &cm3, TbGpu::Health *sample = nullptr)
 {
-    uint32_t reset = 0, ready = 0, ao = 0;
-    return !__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE) &&
+    TbGpu::Health v{};
+    const bool ok = !__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE) &&
-           !hfiCoreRead32(REG_GMU_CM3_SYSRESET, reset) && reset == 0 &&
-           !hfiCoreRead32(REG_GMU_HFI_CTRL_STATUS, ready) && (ready & 1u) &&
-           !hfiCoreRead32(REG_GMU_AO_HOST_INTERRUPT_STATUS, ao) && !(ao & SHENG_GMU_AO_FATAL_MASK) &&
-           !hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, cm3) && !(cm3 & SHENG_GMU_CM3_FATAL_MASK);
+           !hfiCoreRead32(REG_GMU_CM3_SYSRESET, v.reset) && v.reset == 0 &&
+           !hfiCoreRead32(REG_GMU_HFI_CTRL_STATUS, v.hfi) && v.hfi != UINT32_MAX && (v.hfi & 1u) &&
+           !hfiCoreRead32(REG_GMU_AO_HOST_INTERRUPT_STATUS, v.ao) && !(v.ao & SHENG_GMU_AO_FATAL_MASK) &&
+           !hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, v.cm3) && !(v.cm3 & SHENG_GMU_CM3_FATAL_MASK);
+    cm3 = v.cm3;
+    if (sample) *sample = v;
+    return ok;
 }
 
 bool hfiHealthy()
@@ -604,6 +612,11 @@ int stageCxActivate(uint32_t &outMemnoc, uint32_t &outDvm)
     const uint32_t levels[2] = {cxIdx, mxIdx};
     QcomRpmhWrite writes[12];
     const unsigned nReq = qcom_rpmh_active_request(&layout, 0, addrs, levels, 2, writes, 12);
+    // Existing DRV2 request only. Do not manufacture a vote from the
+    // later DCVS acknowledgement or from a cached wake template.
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhGpu, rscBase);
+    const unsigned ticket = tb710fu_rpmh_begin ?
+        tb710fu_rpmh_begin(TbRpmhGpu, addrs, levels, nReq ? 2u : 0u) : 0u;
     for (unsigned i = 0; i < nReq; ++i) {
         mmioWrite32(tcsBase, writes[i].offset, writes[i].value);
     }
@@ -625,8 +638,14 @@ int stageCxActivate(uint32_t &outMemnoc, uint32_t &outDvm)
     rsc->release();
 
     constexpr uint32_t kRespOk = (1u << 16) | (1u << 8);
-    if (doneIrq == UINT32_MAX || !(doneIrq & 1u) ||
-        (cmdSt0 & kRespOk) != kRespOk || (cmdSt1 & kRespOk) != kRespOk) {
+    const bool invalid = doneIrq == UINT32_MAX || cmdSt0 == UINT32_MAX || cmdSt1 == UINT32_MAX;
+    const unsigned receipt = invalid ? TbRpmhInvalidIrq : !(doneIrq & 1u) ? TbRpmhTimeout :
+        nReq && nFin && (cmdSt0 & kRespOk) == kRespOk && (cmdSt1 & kRespOk) == kRespOk ?
+        TbRpmhIrqCmd : TbRpmhCleanup;
+    if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket, receipt);
+    gGpuProxy.store({cx.address, mx.address, cxIdx, mxIdx, doneIrq, cmdSt0, cmdSt1,
+                     unsigned(receipt == TbRpmhIrqCmd)});
+    if (receipt != TbRpmhIrqCmd) {
         snprintf(gRepCx, sizeof(gRepCx), "fail rpmh irq=%08x st=%08x,%08x", doneIrq, cmdSt0, cmdSt1);
         cc->release();
         return -6;
@@ -1759,8 +1778,14 @@ static volatile uint32_t gGpuResetting = 0u;
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "masked GPU gate must not block");
 constexpr uint64_t kSleepPending = 1, kSleepReady = 2, kSleepFailed = 3, kSleepStep = 4;
 static uint64_t gGpuSleepEpoch = 0, gGpuSleepAck = 0;
+static uint64_t gGpuRelease = 0, gGpuWakeDone = 0, gGpuTimedOut = 0;
+static uint32_t gGpuJobs = 0, gGpuQuietJobs = 0, gGpuWakeFault = 0;
+static TbGpu::Published<TbGpu::Bind> gGpuBind{};
+static TbGpu::Published<TbGpu::Park> gGpuPark{};
+static TbGpu::Published<TbGpu::Resume> gGpuWake{};
+static constexpr uint32_t kGpuBusyLo = 0x1f844u;
 
-bool gpuSleepHealthy(uint64_t epoch)
+bool gpuHardwareHealthy(uint64_t epoch)
 {
     return __atomic_load_n(&gDcvsState, __ATOMIC_ACQUIRE) == 3u &&
            !__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) &&
@@ -1768,6 +1793,21 @@ bool gpuSleepHealthy(uint64_t epoch)
            !__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gSmmuGpuFault, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE) == epoch;
+}
+
+bool gpuSleepHealthy(uint64_t epoch)
+{
+    return !__atomic_load_n(&gGpuWakeFault, __ATOMIC_ACQUIRE) && gpuHardwareHealthy(epoch);
+}
+
+// Software queue state is private to the DCVS owner. Never sample it
+// from the masked gate or sysctl. Healthy registers alone cannot clear a
+// timed-out HFI transaction or a poisoned queue.
+unsigned gpuProtocolFaults()
+{
+    return (gGmuDevice.hfi.pending_header ? 8u : 0u) |
+           (gGmuDevice.hfi.poisoned ? 16u : 0u) |
+           (gGmuDevice.poisoned ? 32u : 0u);
 }
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
@@ -1823,13 +1863,21 @@ bool readGpuTemperature(uintptr_t base, int &hottest)
     return true;
 }
 
-bool sendDcvsVote(unsigned level)
+bool sendDcvsVote(unsigned level, TbGpu::Park *park = nullptr)
 {
     unsigned bw = 0;
     if (ShengGmuPerfVote(level, &bw) != level || !bw) return false;
     const uint32_t vote[3] = {1u, level, bw};
     uint32_t hdr = 0, err = 0;
-    if (hfiExchange(30u, vote, 3u, hdr, err) != AdrenoHfiSuccess || err != 0u) return false;
+    const auto rc = hfiExchange(30u, vote, 3u, hdr, err);
+    if (park) {
+        park->bw = bw;
+        park->status = static_cast<unsigned>(rc);
+        park->reply = err;
+        park->header = hdr;
+    }
+    if (rc != AdrenoHfiSuccess || err != 0u) return false;
+    if (park) park->voted = 1;
     native_gpu_dcvs[1] = level;
     native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1u;
     if (kTbGpuMHz[level] > __atomic_load_n(&gDcvsPeakMHz, __ATOMIC_RELAXED))
@@ -1837,25 +1885,109 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
-// Worker context only. An initial level of one is not a receipt. Reuse a
-// confirmed worker vote only if there has been no intervening reset or
-// missed transaction. Never turn an HFI error into a successful handoff.
+// Worker only. Use the existing try-lock fence API: never sleep with the
+// submit lock held. The second fence snapshot and the accepted-job counter
+// catch even a submit that retired completely during the quiet interval.
 bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
 {
     uint64_t ticket = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
     if (!ticket) return false;
     if (ticket % kSleepStep != kSleepPending) return true;
     const uint64_t epoch = ticket - kSleepPending;
-    bool ok = gpuSleepHealthy(epoch) && hfiHealthy();
-    if (ok && (level != 1u || voteEpoch + kSleepStep != epoch)) {
-        ok = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ticket &&
-             gpuSleepHealthy(epoch) && sendDcvsVote(1u);
-        if (ok) level = 1u;
-    }
-    ok = ok && level == 1u && gpuSleepHealthy(epoch) && hfiHealthy() && gpuSleepHealthy(epoch);
+    const uint64_t start = mach_absolute_time();
+    TbGpu::Park r{};
+    r.epoch = epoch;
+    r.startLevel = level;
+    auto owned = [&]() {
+        return __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ticket &&
+               gpuSleepHealthy(epoch);
+    };
+    uint32_t intr = 0;
+    auto quiesce = [&]() -> unsigned {
+        if (!owned()) return TbGpu::Unsafe;
+        if (__atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE)) return TbGpu::Unverified;
+        if (gpuProtocolFaults()) return TbGpu::Protocol;
+        if (!hfiHealthy(intr, &r.before)) return TbGpu::Gmu;
+        unsigned last = TbGpu::Locked;
+        for (unsigned pass=0; pass<5; ++pass) {
+            if (!owned()) return TbGpu::Changed;
+            ++r.attempts;
+            r.jobs = __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE);
+            const bool got = native_adreno_fences(&r.sub, &r.ret);
+            if (!got || r.sub != r.ret) {
+                last = got ? TbGpu::Outstanding : TbGpu::Locked;
+                IOSleep(1);
+                continue;
+            }
+            if (!owned() || hfiCoreRead32(kGpuBusyLo, r.busy0)) return TbGpu::Gmu;
+            IOSleep(1);
+            if (!owned()) return TbGpu::Changed;
+            if (hfiCoreRead32(kGpuBusyLo, r.busy1)) return TbGpu::Gmu;
+            uint32_t sub = 0, ret = 0;
+            if (!native_adreno_fences(&sub, &ret)) { last=TbGpu::Locked; continue; }
+            if (sub != ret || sub != r.sub ||
+                r.jobs != __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE)) {
+                last=TbGpu::Activity;
+                continue;
+            }
+            if (r.busy0 != r.busy1 || r.busy1 == UINT32_MAX) { last=TbGpu::Busy; continue; }
+            // Do not inherit a receipt, including one from the previous park.
+            if (!owned()) return TbGpu::Changed;
+            if (!sendDcvsVote(1u, &r)) return TbGpu::Vote;
+            level = 1u;
+            if (!owned()) return TbGpu::Changed;
+            if (gpuProtocolFaults()) return TbGpu::Protocol;
+            if (!hfiHealthy(intr, &r.after)) return TbGpu::Gmu;
+            if (!native_adreno_fences(&sub, &ret)) return TbGpu::Locked;
+            if (sub != ret || sub != r.sub ||
+                r.jobs != __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE)) return TbGpu::Late;
+            return owned() ? TbGpu::Good : TbGpu::Changed;
+        }
+        return last;
+    };
+    r.reason = quiesce();
+    r.level = level;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time()-start, &ns);
+    r.elapsedUs = static_cast<unsigned>(ns/1000u);
+    gGpuPark.store(r);
+    const bool ok = r.reason == TbGpu::Good;
+    if (ok) __atomic_store_n(&gGpuQuietJobs, r.jobs, __ATOMIC_RELEASE);
     const bool published = __atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + (ok ? kSleepReady : kSleepFailed),
                                                         false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     voteEpoch = ok && published ? epoch : UINT64_MAX;
+    return true;
+}
+
+// A resume notification only releases a hold. Verify the previously live
+// GMU on its own thread before starting a new DCVS interval. A compositor
+// may already have submitted frames here, so equality is not required.
+bool gpuWakeGovernor(unsigned level, uint32_t &prev)
+{
+    const uint64_t released = __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE);
+    if (!released || released == __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE)) return false;
+    TbGpu::Resume r{};
+    r.epoch = released - released % kSleepStep;
+    r.level = level;
+    uint32_t intr = 0;
+    r.ok = gpuSleepHealthy(r.epoch) && !gpuProtocolFaults() && hfiHealthy(intr, &r.gmu) &&
+           !hfiCoreRead32(kGpuBusyLo, r.busy) && r.busy != UINT32_MAX;
+    if (r.ok) r.fences = native_adreno_fences(&r.sub, &r.ret);
+    r.faults = gpuProtocolFaults() | unsigned(!!__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE)) |
+               (unsigned(!!__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE)) << 1) |
+               (unsigned(!!__atomic_load_n(&gSmmuGpuFault, __ATOMIC_ACQUIRE)) << 2);
+    // If a new round arrived, its prepare will fail the unfinished-wake
+    // check. A missed sample alone is not a persistent hardware fault.
+    if (released != __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE)) return false;
+    r.ok = r.ok && !r.faults && gpuSleepHealthy(r.epoch);
+    if (r.ok) prev = r.busy;
+    else if (r.faults || __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE) == r.epoch)
+        __atomic_store_n(&gGpuWakeFault, 1u, __ATOMIC_RELEASE);
+    gGpuWake.store(r);
+    __atomic_store_n(&gGpuWakeDone, released, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -1915,19 +2047,47 @@ void dcvsWorker(void *, wait_result_t)
 
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     bool watching = false;
+    // Adapt the upstream fc91a66 restart cursor and activity reset to our
+    // epoch gate. Only this worker writes the sampling window.
+    auto resetActivity = [&]() {
+        quietNs = lastFenceTime = highRateTime = downshiftNs = 0;
+        ewmaPct = highTicks = 0;
+        tempValid = false;
+        litCursor = gDcvsSample.submissions.snapshot();
+        __atomic_store_n(&gDcvsDisplayWaitMach, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDcvsActiveRender, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDcvsBusy, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gDcvsEwmaBusy, 0u, __ATOMIC_RELAXED);
+        gDcvsSample.publish(0, 0, 0, 0, false);
+        gDcvsPeerThermal.update(0, false, false, true);
+    };
     for (;;) {
-        if (idleSleepMs == 1000u)
-            __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
-        tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        const auto hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+        if (hold % kSleepStep != kSleepPending && (hold ||
+            __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) == __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE))) {
+            if (idleSleepMs == 1000u)
+                __atomic_fetch_add(&gDcvsDarkWaits, 1u, __ATOMIC_RELAXED);
+            tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        }
         if (watching) {
             __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
             watching = false;
         }
+        if (gpuWakeGovernor(level, prev)) {
+            resetActivity();
+            prevTime = mach_absolute_time();
+            idleSleepMs = 16u;
+            continue;
+        }
         if (gpuSleepGovernor(level, voteEpoch)) {
+            resetActivity();
             idleSleepMs = 2000u;
             prevTime = mach_absolute_time();
             continue;
         }
+        // A failed post-wake proof vetoes subsequent sleep. The normal
+        // live governor retains its own hardware checks and thermal policy.
+        const uint64_t sampleEpoch = __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
             prevTime = mach_absolute_time();
             continue;
@@ -2114,8 +2274,9 @@ void dcvsWorker(void *, wait_result_t)
             idleSleepMs = 16u;
         }
         target = TbPower::limitGpuVote(mode, target, level, ceiling, ok, cooling, temp);
+        if (__atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) || !gpuHardwareHealthy(sampleEpoch)) continue;
         if (target != level) {
-            voteEpoch = __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE);
+            voteEpoch = sampleEpoch;
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
             downshiftNs = 0;
@@ -2124,7 +2285,8 @@ void dcvsWorker(void *, wait_result_t)
     __atomic_store_n(&gDcvsIdleArmed, 0u, __ATOMIC_RELEASE);
     gDcvsSample.publish(0, 0, 0, 0, false);
     gDcvsPeerThermal.update(0, false, false, true);
-    if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
+    if (!__atomic_load_n(&gGpuWakeFault, __ATOMIC_ACQUIRE) && hfiHealthy() && level > 1u)
+        (void)sendDcvsVote(1u);
     native_gpu_dcvs[0] = 0u;
     __atomic_store_n(&gDcvsState, 4u, __ATOMIC_RELAXED);
     thermal->release();
@@ -2349,8 +2511,9 @@ extern "C" void tb710fu_a750_start(void)
 // the first submission of an idle wait. All HFI access stays on dcvsWorker.
 extern "C" void tb710fu_a750_job_submitted(void)
 {
-    const bool lit = !tb710fu_backlight_is_off() &&
-                     !__atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) &&
+    const uint64_t hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    if (hold) __atomic_add_fetch(&gGpuJobs, 1u, __ATOMIC_RELEASE);
+    const bool lit = !tb710fu_backlight_is_off() && !hold &&
                      !__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE);
     gDcvsSample.submissions.record(lit);
     if (lit && __atomic_load_n(&gDcvsIdleArmed, __ATOMIC_ACQUIRE) &&
@@ -2565,8 +2728,9 @@ extern "C" void tb710fu_a750_sleep_prepare(void)
         if (waited == 10u) tb710fu_interaction_started(mach_absolute_time());
         IOSleep(2);
     }
-    (void)__atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + kSleepFailed,
-                                      false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + kSleepFailed,
+                                    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        __atomic_store_n(&gGpuTimedOut, epoch, __ATOMIC_RELEASE);
 }
 
 extern "C" int tb710fu_a750_sleep_ready(void)
@@ -2574,11 +2738,88 @@ extern "C" int tb710fu_a750_sleep_ready(void)
     // Masked path: no HFI, MMIO, blocking calls, or polling.
     const uint64_t ack = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
     return ack % kSleepStep == kSleepReady && gpuSleepHealthy(ack - kSleepReady) &&
+           __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE) == __atomic_load_n(&gGpuQuietJobs, __ATOMIC_ACQUIRE) &&
            __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ack;
 }
 
 extern "C" void tb710fu_a750_sleep_resume(void)
 {
-    __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
-    tb710fu_interaction_started(mach_absolute_time());
+    // Cancel and powered-on callbacks may both run. Publish only the
+    // release that owns the same hold; do not clear a newer Prepare.
+    uint64_t hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    const uint64_t epoch = hold - hold % kSleepStep;
+    while (hold && hold - hold % kSleepStep == epoch) {
+        // If another callback released a newer ticket, never publish an
+        // obsolete wake on top of it. Pending can only advance to 2 or 3.
+        uint64_t issued = __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE);
+        if (issued > hold) return;
+        if (!__atomic_compare_exchange_n(&gGpuRelease, &issued, hold, false,
+                                         __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+            continue;
+        }
+        if (__atomic_compare_exchange_n(&gGpuSleepAck, &hold, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tb710fu_interaction_started(mach_absolute_time());
+            break;
+        }
+    }
+}
+
+extern "C" void tb710fu_a750_sleep_bind(unsigned seq)
+{
+    // LPM calls this once after the synchronous GPU Prepare and before
+    // admitting the board. A reset increments the epoch but not this ticket.
+    const auto hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    gGpuBind.store({hold - hold % kSleepStep, seq, 0u});
+}
+
+extern "C" size_t tb710fu_a750_sleep_status(char *out, size_t cap)
+{
+    if (!out || !cap) return 0;
+    TbGpu::Bind b{}, again{};
+    TbGpu::Proxy proxy{};
+    TbGpu::Park p{};
+    TbGpu::Resume w{};
+    if (!gGpuBind.read(b)) return 0;
+    const auto ack = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    const auto release = __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE);
+    const auto checked = __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE);
+    const auto jobs = __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE);
+    const unsigned fault = __atomic_load_n(&gGpuWakeFault, __ATOMIC_ACQUIRE);
+    const bool timeout = b.epoch && __atomic_load_n(&gGpuTimedOut, __ATOMIC_ACQUIRE) == b.epoch;
+    if (!gGpuProxy.read(proxy) || !gGpuPark.read(p) || !gGpuWake.read(w) ||
+        !gGpuBind.read(again) || again.epoch != b.epoch || again.sequence != b.sequence ||
+        ack != __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) ||
+        release != __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) ||
+        checked != __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE)) return 0;
+    if ((ack && b.epoch != ack - ack % kSleepStep) ||
+        (!ack && release && b.epoch < release - release % kSleepStep)) return 0; // Prepare not bound yet
+    const bool released = b.epoch && !ack && release - release % kSleepStep == b.epoch;
+    const bool done = released && checked == release && w.epoch == b.epoch;
+    if (!done) w = {};
+    if (p.epoch != b.epoch) p = {};
+    const unsigned phase = !b.sequence ? 0u : !released ? 1u : !done ? 2u : w.ok ? 3u : 4u;
+    const unsigned late = p.epoch && !p.reason ? jobs-p.jobs : unsigned(p.reason == TbGpu::Late);
+    unsigned why = p.reason;
+    if (b.sequence) {
+        if (timeout) why = TbGpu::Timeout;
+        else if (!p.epoch || !b.epoch) why = TbGpu::Unverified;
+        else if (!why && late) why = TbGpu::Late;
+        else if (!why && !released && !gpuSleepHealthy(b.epoch)) why = TbGpu::Changed;
+        else if (!why && ((released ? release : ack) != b.epoch + kSleepReady)) why = TbGpu::Changed;
+    }
+    const unsigned parked = b.sequence && !why && p.voted;
+    const int n = snprintf(out, cap,
+        "v=1 seq=%u epoch=%llu phase=%u park=%u reason=%u late=%u restore=%u fatal=%u"
+        " proxy=%u cx=%u mx=%u cx_addr=%u mx_addr=%u irq=%u st0=%u st1=%u"
+        " vote=%u level=%u bw=%u from=%u rc=%u reply=%u hdr=%u tries=%u us=%u timeout=%u"
+        " fence=%u,%u busy=%u,%u pre=%u,%u,%u,%u post=%u,%u,%u,%u"
+        " resume=%u,%u,%u,%u wake_fence=%u,%u,%u wake_busy=%u wake_level=%u faults=%u slumber=0 rails=0",
+        b.sequence, static_cast<unsigned long long>(b.epoch / kSleepStep), phase, parked, why, late, w.ok, fault,
+        proxy.ok, proxy.cx, proxy.mx, proxy.cxAddr, proxy.mxAddr, proxy.irq, proxy.st0, proxy.st1,
+        p.voted, p.level, p.bw, p.startLevel, p.status, p.reply, p.header, p.attempts, p.elapsedUs, unsigned(timeout),
+        p.sub, p.ret, p.busy0, p.busy1, p.before.reset, p.before.hfi, p.before.ao, p.before.cm3,
+        p.after.reset, p.after.hfi, p.after.ao, p.after.cm3, w.gmu.reset, w.gmu.hfi, w.gmu.ao, w.gmu.cm3,
+        w.fences, w.sub, w.ret, w.busy, w.level, w.faults);
+    return n > 0 && static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : 0;
 }

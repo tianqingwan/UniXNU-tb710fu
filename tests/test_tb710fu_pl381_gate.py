@@ -25,6 +25,11 @@ extern "C" void tb710fu_cdc_log_tap_append(const char *line, size_t n) {
 }
 extern "C" void tb710fu_rpmh_catalog(const uint8_t *,size_t){}
 extern "C" void tb710fu_rpmh_prepare(unsigned seq){prepSeq=seq;}
+extern "C" uint32_t tb710fu_rpmh_fast_addr(unsigned which){return which ? 0x50014 : 0x50010;}
+extern "C" void tb710fu_a750_sleep_bind(unsigned seq){assert(seq==prepSeq && seq);}
+extern "C" size_t tb710fu_a750_sleep_status(char *out,size_t n){
+    return snprintf(out,n,"seq=%u",prepSeq);
+}
 extern "C" void tb710fu_rpmh_capture(unsigned seq,const TbRpmhPlan *plan,uint32_t known,unsigned n) {
     assert(seq==prepSeq && n==3 && known==0 && plan[0].addr==1);
     ++armedCount;
@@ -37,6 +42,11 @@ extern "C" void tb710fu_rpmh_complete(unsigned seq,unsigned veto,unsigned undo) 
 int main(){
     init();
     assert(Journal::bootEpoch());
+    rsc[0]=TbFast::Id;
+    rsc[3]=0x800c8104;
+    rsc[(TbFast::Base+0x28)/4]=1;
+    sysctl_req req{};
+    assert(!FastPath::readFast(nullptr,nullptr,0,&req) && strstr(req.text,"v=1 seq=0 "));
     wifiOk=0;
     tb710fu_lpm_before_sleep();assert(!gCycle.veto);
     tb710fu_lpm_enter_masked();assert(!tb710fu_lpm_entry_ok());
@@ -66,9 +76,17 @@ int main(){
     journalCheck(" calls=2 ");
     journalCheck(" ufs_step=0 ");
     journalCheck(" ufs_exits=1 ");
+    assert(!FastPath::readGpu(nullptr,nullptr,0,&req) && !strcmp(req.text,"seq=3"));
+    assert(!FastPath::readFast(nullptr,nullptr,0,&req) && strstr(req.text,"v=1 seq=3 "));
+    for(auto &f:FastPath::last.frames) assert(f.result==TbFast::Disabled);
+    assert(FastPath::last.frames[0].w.hi==12 && FastPath::last.frames[3].w.lo==86);
+    int bad=1; req.newptr=&bad;
+    assert(FastPath::readFast(nullptr,nullptr,0,&req)==EPERM);
+    assert(FastPath::readGpu(nullptr,nullptr,0,&req)==EPERM);
     frames=0;wifiBad=1;
     ordinary();assert(gCycle.veto==LpmWifi && recoveryFaults()==4);
     assert(completeCount==4);
+    for(auto &f:FastPath::last.frames) assert(!f.result);
     puts("PL381 integrated hooks checked");
 }
 """
