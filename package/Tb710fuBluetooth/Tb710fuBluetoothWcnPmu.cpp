@@ -26,6 +26,9 @@
 #include "Tb710fuBluetoothPower.h"
 #include "Tb710fuWcnPmu.h"
 #include "CdcQcomRpmh.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 
 /* The two devices below are the apps RSC and the command database, both already mapped by the
  * USB CDC transport on this board (CdcHardware.h: 0x17a20000 and 0x81c60000). */
@@ -155,6 +158,7 @@ bool wcnSetPower(void *, bool on)
         return false;
     }
     if (setLock) IOLockLock(setLock);
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhWcn,reinterpret_cast<uintptr_t>(rsc));
     for (unsigned i = 0; i < TB_WCN_RAIL_COUNT; ++i) {
         struct tb710fu_cdc_rpmh_write writes[24];
         unsigned n = tb_wcn_rail_writes(&gWcn.state, i, &layout, kWcnTcs, writes,
@@ -165,12 +169,25 @@ bool wcnSetPower(void *, bool on)
             __atomic_store_n(&gWcn.busy, 0, __ATOMIC_RELEASE);
             return false;
         }
+        // Observe the actual encoded payload, including the three VRM
+        // subaddresses. Never infer a voltage from the enabled flag.
+        uint32_t addrs[3]={}, data[3]={};
+        bool decoded=n==15u;
+        for (unsigned j=0; decoded && j<3; ++j) {
+            const auto at=layout.tcs_stride*kWcnTcs+layout.cmd_stride*j;
+            const auto &a=writes[3+3*j], &v=writes[4+3*j];
+            decoded=a.offset==at+layout.cmd_addr && v.offset==at+layout.cmd_data;
+            addrs[j]=a.value; data[j]=v.value;
+        }
+        const unsigned ticket=tb710fu_rpmh_begin ?
+            tb710fu_rpmh_begin(TbRpmhWcn,addrs,data,decoded ? 3u : 0u) : 0;
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
         /* The active-TCS completion latch is not visible through the CPU on this board, so match
          * the bounded delay CdcXnu.c uses and always return the TCS to idle. */
         IODelay(2000);
         n = tb_wcn_finish_writes(&layout, kWcnTcs, writes, sizeof writes / sizeof writes[0]);
         for (unsigned w = 0; w < n; ++w) rscWrite(rsc, 0xd00u + writes[w].offset, writes[w].value);
+        if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,n ? TbRpmhDelay : TbRpmhCleanup);
         gWcn.state.rail[i].enabled = static_cast<uint32_t>(1u);
     }
     if (setLock) IOLockUnlock(setLock);

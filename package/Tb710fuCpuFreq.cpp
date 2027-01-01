@@ -34,6 +34,7 @@
 #include "Tb710fuPowerPolicy.h"
 #include "Tb710fuSleepVotes.h"
 #include "Tb710fuSleepResidency.h"
+#include "Tb710fuRpmhTrace.h"
 
 extern "C" {
 extern uint64_t tb710fu_cpu_idle_mach(int cpu);
@@ -740,6 +741,9 @@ bool initCpuDdrVoter() {
             const uint32_t w = rd32(dbVa, off);
             memcpy(copy + off, &w, 4u);
         }
+#ifdef TB710FU_RPMH_TRACE
+        tb710fu_rpmh_catalog(copy,kCmdDbSize);
+#endif
         const bool haveSh0 = parseCmdDbBcm(copy, kCmdDbSize, "SH0", true, gDdr.sh0);
         const bool haveMc0 = parseCmdDbBcm(copy, kCmdDbSize, "MC0", true, gDdr.mc0);
         const bool haveAcv = parseCmdDbBcm(copy, kCmdDbSize, "ACV", false, gDdr.acv);
@@ -781,6 +785,9 @@ bool initCpuDdrVoter() {
     gDdr.rscVa = gDdr.rscMap ? static_cast<uintptr_t>(gDdr.rscMap->getVirtualAddress()) : 0;
     if (gDdr.rscVa) {
         gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
+#ifdef TB710FU_RPMH_TRACE
+        tb710fu_rpmh_first(TbRpmhCpu,gDdr.rscVa);
+#endif
         // Only the governor initializes this voter. Publish it after mapping and
         // parsing outside the lock. Sleep hooks never touch an unpublished voter.
         IOLockLock(gLock);
@@ -792,6 +799,10 @@ bool initCpuDdrVoter() {
     return gDdr.ready;
 }
 
+#ifdef TB710FU_RPMH_TRACE
+// Protected by gLock. A temporary park must not replace the normal demand.
+static unsigned gTraceSource=TbRpmhCpu;
+#endif
 // Caller holds gLock across selection, TCS completion and cache update.
 // Lock order is CPUFreq -> shared TCS2 -> shared IRQ enable.
 TbSleep::Vote sendCpuDdrVote(unsigned level) {
@@ -822,6 +833,9 @@ TbSleep::Vote sendCpuDdrVote(unsigned level) {
         IOLockUnlock(lock);
         return Vote::Irq;
     }
+#ifdef TB710FU_RPMH_TRACE
+    const unsigned ticket=tb710fu_rpmh_begin(gTraceSource,gDdr.addrs,gDdr.words[level],gDdr.count);
+#endif
     for (unsigned i = 0; i + 1u < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     wr32(gDdr.rscVa, kRscTcs + ops[n - 1u].offset, ops[n - 1u].value);
     bool done = false;
@@ -843,6 +857,9 @@ TbSleep::Vote sendCpuDdrVote(unsigned level) {
     const bool cleared = tb710fu_rpmh_irq_update(irqReg, bit, 0u) != UINT32_MAX;
     // A timed-out command may still have latched. Do not suppress the next
     // ordinary request just because it matches the last completed level.
+#ifdef TB710FU_RPMH_TRACE
+    tb710fu_rpmh_end(ticket,!done ? TbRpmhTimeout : cleared ? TbRpmhIrqIdle : TbRpmhCleanup);
+#endif
     gDdr.uncertain = !done;
     if (done) gDdr.curLevel = level;
     if (done && cleared) ++gDdr.votesOk;
@@ -1747,10 +1764,16 @@ extern "C" __attribute__((noinline)) void tb710fu_cpu_sleep_event(
     IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
     if (!lock || !stats) return;
     IOLockLock(lock);
+#ifdef TB710FU_RPMH_TRACE
+    gTraceSource=event==Event::Prepare ? TbRpmhPark : TbRpmhResume;
+#endif
     const bool changed = gSleepVotes.transition(
         event, *stats, gL3Levels.index, gL3.va ? gL3Levels.count : 0u, gL3.voted,
         gDdr.ready && !gDdr.uncertain ? static_cast<int>(gDdr.curLevel) : -1,
         setL3Level, sendCpuDdrVote, parkCpuDomains);
+#ifdef TB710FU_RPMH_TRACE
+    gTraceSource=TbRpmhCpu;
+#endif
     if (changed && gMeter)
         gMeter->result.update(gSleepVotes.record, tb710fu_boot_wait_read, captureResidency);
     if (changed) {

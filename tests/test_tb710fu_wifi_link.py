@@ -272,8 +272,10 @@ int main() {
         # idle result. Inject TX before and during XNU wait registration.
         start = worker.index("for (;;) {") + len("for (;;) {")
         wait = worker.index("wifiIdleWait(waitMs")
-        parking = board[board.index("static uint32_t gSleepGeneration;"):
-                        board.index("int stageAth12k(")]
+        parking = (board[board.index("static uint32_t gSleepGeneration;"):
+                         board.index("static int wifi_sleep_mode_sysctl")] +
+                   board[board.index("static void wifiParkUntilResume"):
+                         board.index("static bool wifiRootRetained")])
         self.run_cpp([
             IDLE_HARNESS, helpers, parking,
             "void iteration(bool tx) {",

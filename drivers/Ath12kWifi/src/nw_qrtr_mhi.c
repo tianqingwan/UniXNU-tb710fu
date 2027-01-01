@@ -5,11 +5,11 @@
 #include "nw_qrtr.h"
 #include "lx_plat.h"
 
-struct ep { struct mhi_device *dev; };
+struct ep { struct mhi_device *dev; bool paused; };
 static struct ep g_ep;
 
 static void dl_cb(struct mhi_device *d, struct mhi_result *r) {
-  if (r->transaction_status == -ENOTCONN) { lx_plat->dma_free(0, r->buf_addr, 0); return; }
+  if (g_ep.paused || r->transaction_status == -ENOTCONN) { lx_plat->dma_free(0, r->buf_addr, 0); return; }
   if (r->transaction_status) return;
   nw_qrtr_rx(r->buf_addr, r->bytes_xferd);
   int rc = mhi_queue_buf(d, DMA_FROM_DEVICE, r->buf_addr, d->mhi_cntrl->buffer_len, MHI_EOT);
@@ -22,7 +22,7 @@ static int xmit(void *ctx, const void *pkt, size_t len) {
   int rc = mhi_queue_buf(e->dev, DMA_TO_DEVICE, b, len, MHI_EOT);
   if (rc) lx_plat->dma_free(0, b, 0); return rc; }
 static int probe(struct mhi_device *d, const struct mhi_device_id *id) {
-  (void)id; g_ep.dev = d;
+  (void)id; g_ep.dev = d; g_ep.paused = false;
   int rc = mhi_prepare_for_transfer(d); if (rc) { lx_log(3, "qrtr: cannot start the IPCR channels: %d", rc); return rc; }
   for (int n = mhi_get_free_desc_count(d, DMA_FROM_DEVICE); n > 0; n--) {
     u64 bus; void *b = lx_plat->dma_alloc(d->mhi_cntrl->buffer_len, &bus); if (!b) { lx_log(3, "qrtr: out of memory"); return -ENOMEM; }
@@ -30,7 +30,31 @@ static int probe(struct mhi_device *d, const struct mhi_device_id *id) {
     if (rc) { lx_plat->dma_free(0, b, 0); lx_log(3, "qrtr: cannot queue a receive buffer: %d", rc); return rc; } }
   nw_qrtr_set_endpoint(xmit, &g_ep);
   return 0; }
-static void removed(struct mhi_device *d) { nw_qrtr_endpoint_down(); mhi_unprepare_from_transfer(d); g_ep.dev = 0; }
+/* Mirror the IPCR child PM order in Linux v7.0.14 net/qrtr/mhi.c.
+ * The shim has no device PM dispatcher. KEEP_DEV retains this binding, but
+ * the rings and every posted DL buffer have to be reacquired on resume. */
+int nw_qrtr_mhi_pause(void) {
+  if (!g_ep.dev || g_ep.paused || mhi_get_mhi_state(g_ep.dev->mhi_cntrl) != MHI_STATE_M0)
+    return -EBUSY;
+  g_ep.paused = true;
+  nw_qrtr_set_endpoint(NULL, NULL);
+  mhi_unprepare_from_transfer(g_ep.dev);
+  return 0;
+}
+int nw_qrtr_mhi_restart(void) {
+  if (!g_ep.dev || !g_ep.paused) return -ENODEV;
+  int rc = probe(g_ep.dev, NULL);
+  if (rc) {
+    g_ep.paused = true;
+    mhi_unprepare_from_transfer(g_ep.dev);
+  }
+  return rc;
+}
+static void removed(struct mhi_device *d) {
+  nw_qrtr_endpoint_down();
+  if (!g_ep.paused) mhi_unprepare_from_transfer(d);
+  g_ep.dev = NULL;
+}
 
 static const struct mhi_device_id ids[] = { { .chan = "IPCR" }, {} };
 static struct mhi_driver drv = { .id_table = ids, .probe = probe, .remove = removed, .ul_xfer_cb = ul_cb, .dl_xfer_cb = dl_cb, .driver = { .name = "nw_qrtr_mhi" } };

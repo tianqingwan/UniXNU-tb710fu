@@ -28,6 +28,9 @@
 #include "CdcKernelTap.h"
 #include "CdcQcomRpmh.h"
 #include "CdcTransportGuard.h"
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 
 #if !defined(__arm64__)
 #error The TB710FU USB adapter requires ARM64 cache and MMIO ordering.
@@ -258,6 +261,8 @@ static int cdc_rpmh_issue(struct tb710fu_cdc_xnu *x,
     if (!n) return 0;
     cdc_mark(stage);
     cdc_checkpoint(stage);
+    const unsigned ticket = tb710fu_rpmh_begin ?
+        tb710fu_rpmh_begin(TbRpmhUsb, addresses, values, count) : 0;
     for (unsigned i = 0; i < n; ++i)
         cdc_write(x->rsc, 0xd00u + writes[i].offset, writes[i].value);
     // On this board the active-TCS completion latch is not visible through
@@ -266,9 +271,13 @@ static int cdc_rpmh_issue(struct tb710fu_cdc_xnu *x,
     cdc_delay(NULL, 2000u);
     n = tb710fu_cdc_rpmh_finish(layout, 2u, writes,
                                   sizeof(writes) / sizeof(writes[0]));
-    if (!n) return 0;
+    if (!n) {
+        if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket, TbRpmhCleanup);
+        return 0;
+    }
     for (unsigned i = 0; i < n; ++i)
         cdc_write(x->rsc, 0xd00u + writes[i].offset, writes[i].value);
+    if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket, TbRpmhDelay);
     return 1;
 }
 
@@ -385,6 +394,7 @@ static int cdc_power_rails(struct tb710fu_cdc_xnu *x)
     if (ok) {
         // TCS 2 is shared with the board's other RPMh clients. The active
         // completion IRQ must be enabled before the first request.
+        if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhUsb, x->rsc);
         cdc_step("rpmh-irq", "rpmh-irq");
         const unsigned irq_offset = 0xd00u + layout.irq_enable;
         if (tb710fu_rpmh_irq_update)

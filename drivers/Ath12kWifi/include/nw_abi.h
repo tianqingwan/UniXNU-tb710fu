@@ -118,6 +118,19 @@ int nw_wifi_bss_current(struct nw_bss_info *out); /* 0 only for a matching assoc
 int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
 void nw_wifi_disconnect(void);
 int nw_wifi_disconnect_pending(void); /* Until worker teardown and publication, or a radio reset. */
+/* Worker-only PM interface. An acknowledgement is distinct from each of
+ * these verified steps. The board keeps the root port and mappings alive. */
+enum {
+  NW_PM_TX=1, NW_PM_IPCR_OFF=2, NW_PM_HIF_OFF=4, NW_PM_STOPPED=8,
+  NW_PM_BME_OFF=16, NW_PM_BME_ON=32, NW_PM_HIF_ON=64, NW_PM_IPCR_ON=128,
+  NW_PM_RESTARTED=256, NW_PM_RESTORED=512
+};
+struct nw_wifi_pm {
+  uint32_t steps, command, bar, msi, pending;
+};
+int nw_wifi_radio_applied(int enabled);
+int nw_wifi_pm_suspend(struct nw_wifi_pm *, uint32_t request, int (*current_request)(uint32_t));
+int nw_wifi_pm_resume(struct nw_wifi_pm *);
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
 /* Wireless worker only. A one-shot ordering preference, never a channel restriction. */
 void nw_wifi_prefer_resume_channel(uint32_t mhz);

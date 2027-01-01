@@ -33,6 +33,9 @@
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
+#define TB_RPMH_OPTIONAL
+#include "../Tb710fuRpmhTrace.h"
+#undef TB_RPMH_OPTIONAL
 extern "C" {
 #include "QcomGlink.h"
 #include "QcomMdt.h"
@@ -107,6 +110,7 @@ bool gGlinkStarted;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
+uint32_t gInvalidRscReads;
 volatile uint32_t gRscIrqCount, gRscForeign, gIpccForeign;
 bool gRscSpiAttached;
 
@@ -164,7 +168,9 @@ void ipccIrq(void *) {
 }
 void rscIrq(void *) {
     static uint32_t sForeignStreak = 0;
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
+    const uint32_t raw = rd(gRsc, kRscTcs + gLayout.irq_status);
+    if (raw==UINT32_MAX) __atomic_fetch_add(&gInvalidRscReads,1u,__ATOMIC_RELAXED);
+    const uint32_t status = raw & gRscIrqBits;
     if (!status) {
         __atomic_fetch_add(&gRscForeign, 1u, __ATOMIC_RELAXED);
         if (++sForeignStreak >= 64u && armcpu_spi_mask) {
@@ -273,23 +279,31 @@ int gTcs = -1;
 
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are
 // 0 to 2 (tcs-config lists the active type first); a request whose done interrupt is not seen still counts (bit 15 of [15]).
-int vote(uint32_t lcx, uint32_t lmx) {
+int vote(uint32_t lcx, uint32_t lmx, bool handoff=false) {
+    const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
+    const unsigned ticket=tb710fu_rpmh_begin ?
+        tb710fu_rpmh_begin(handoff ? TbRpmhHandoff : TbRpmhAdsp,addresses,values,2) : 0;
+    const unsigned invalidBefore=__atomic_load_n(&gInvalidRscReads,__ATOMIC_ACQUIRE);
     if (gTcs < 0) {
         constexpr uint32_t bit = 1u << 1;
         if (tb710fu_rpmh_irq_update) {
             if (tb710fu_rpmh_irq_update(reinterpret_cast<uintptr_t>(gRsc.va) + kRscTcs,
-                                       bit, bit) == UINT32_MAX)
+                                       bit, bit) == UINT32_MAX) {
+                if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,TbRpmhRefused);
                 return -EIO;
+            }
         } else {
             wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | bit);
         }
         gTcs = 1;
         gRscIrqBits = bit;
     }
-    const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 2, writes, 16);
-    if (!n) return -22;
+    if (!n) {
+        if (tb710fu_rpmh_end) tb710fu_rpmh_end(ticket,TbRpmhRefused);
+        return -22;
+    }
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
     wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);  // IRQ_ENABLE for our TCS only during active vote
     if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, false);
@@ -298,13 +312,19 @@ int vote(uint32_t lcx, uint32_t lmx) {
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
     while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
     bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0;
-    if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;  // one look in case the line is not ours
+    const uint32_t fallback=done ? 0u : rd(gRsc,kRscTcs+gLayout.irq_status);
+    if (fallback & gRscIrqBits) done=true;  // preserve the existing completion policy
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     // Keep APPS RSC SPI masked when idle so shared-RSC polling clients (e.g. CpuFreq DDR TCS 2)
     // cannot trigger an unhandled level-triggered IRQ storm on cpu0.
     wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) & ~gRscIrqBits);
     if (gRscSpiAttached && armcpu_spi_mask) (void)armcpu_spi_mask(32 + kSpiRsc, true);
+    // A latched bit is weaker evidence than CpuFreq's IRQ + idle check.
+    const bool bad=fallback==UINT32_MAX ||
+                   invalidBefore!=__atomic_load_n(&gInvalidRscReads,__ATOMIC_ACQUIRE);
+    if (tb710fu_rpmh_end)
+        tb710fu_rpmh_end(ticket,bad ? TbRpmhInvalidIrq : done ? TbRpmhIrqBit : TbRpmhTimeout);
     native_tb710fu_adsp_stats[15] = (native_tb710fu_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
     return 0;
 }
@@ -465,7 +485,7 @@ void serviceSmp2p() {
     if ((changed & value & kFatal)) readCrashReason();
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
-        vote(0, 0);  // the DSP holds its own votes now
+        vote(0, 0, true);  // observe the separate handover release request
     }
 }
 
@@ -766,6 +786,7 @@ void adspThread(void *, wait_result_t) {
     }
     gSmem = {gSmemW.va, (uint32_t)kSmemSize};
     gLayout = qcom_rsc_layout(rd(gRsc, 0));
+    if (tb710fu_rpmh_first) tb710fu_rpmh_first(TbRpmhAdsp,reinterpret_cast<uintptr_t>(gRsc.va));
     stage(StMapped);
     survey();
     stage(StSurveyed);

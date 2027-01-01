@@ -17,6 +17,9 @@
 #include <sys/sysctl.h>
 #include "Tb710fuA750/QcomRpmh.h"
 #include "Tb710fuSleepResidency.h"
+#include "Tb710fuRpmhTrace.h"
+#include <sys/random.h>
+#define TB710FU_LPM_BOOT_RANDOM 1
 
 extern "C" {
 int armcpu_sleep_psci_control(int set, uint32_t value);
@@ -39,7 +42,12 @@ int tb710fu_lpm_display_fault(void);
 int tb710fu_a750_sleep_ready(void);
 int tb710fu_audio_sleep_ready(void);
 int tb710fu_audio_sleep_fault(void);
+int tb710fu_wifi_sleep_ready(void) __attribute__((weak_import));
+int tb710fu_wifi_sleep_fault(void) __attribute__((weak_import));
+void tb710fu_cdc_log_tap_append(const char *, size_t) __attribute__((weak_import));
 }
+
+#include "Tb710fuSleepWire.h"
 
 namespace {
 
@@ -131,7 +139,7 @@ struct SleepVoteTable {
 // Per-attempt overlay. Never cache a sampled active command in a boot template.
 struct WakeVotes {
     uint32_t value[SleepVoteTable::kCap];
-    uint32_t known, seq;
+    uint32_t known, seq, mask;
 };
 
 IOMemoryMap *gStatsMap = nullptr;
@@ -245,7 +253,7 @@ struct LpmExclusive {
     ~LpmExclusive() { if (owns) hand(LpmIdle); }
 };
 enum Veto : unsigned { LpmNone, LpmRoute, LpmAlarm, LpmCpuVote, LpmMapping, LpmPark, LpmOsi, LpmTcs, LpmCpuFallback, LpmCancelled, LpmPoison, LpmCpuOff,
-                       LpmDisplay, LpmLid, LpmContext, LpmExpired, LpmGpu, LpmAudio, LpmAdsp, LpmCohort };
+                       LpmDisplay, LpmLid, LpmContext, LpmExpired, LpmGpu, LpmAudio, LpmAdsp, LpmCohort, LpmWifi };
 enum Rollback : unsigned { LpmVotes=1, LpmCoord=2, LpmLink=4, LpmRtc=8, LpmDeadline=16, LpmKey=32 };
 struct SubSample {
     uint64_t enter, leave, ticks;
@@ -260,6 +268,8 @@ struct Cycle {
     int armRc;
     bool armDone;
     uint64_t armTicks;
+    uint64_t dispatch, inlineAt, resetAt;
+    unsigned calls;
     bool ok, osi, deadline, tables, armed;
     uint32_t lo, hi;
     uint64_t begin, end;
@@ -728,6 +738,9 @@ bool ensureRpmhInited() {
         }
     }
     gCmdDbFoundRail = gFullTable.count - gCmdDbFoundBus;
+#ifdef TB710FU_RPMH_TRACE
+    tb710fu_rpmh_catalog(copy,kCmdDbSize);
+#endif
     IOFreeData(copy, kCmdDbSize);
     if (gDdrTable.invalid || gDdrTable.count != 3u) return false;
 
@@ -815,6 +828,7 @@ int snapshotWakeVotes(const SleepVoteTable &tbl, WakeVotes &wake) {
             rd32(gRscVa, at + l.status) != 1u) return -16;
     }
     wake.seq = gCycle.seq;
+    wake.mask = seen;
     return 0;
 }
 
@@ -1125,6 +1139,9 @@ int tcsSetsWrite() {
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.cmd_enable, mask);
     }
     if (const int error = rpmhVerifyArmed()) return error;
+#ifdef TB710FU_RPMH_TRACE
+    tb710fu_rpmh_armed(gCycle.seq,table.v,gArmedWake.value,gArmedWake.mask,table.count);
+#endif
     gWakeKnownCount = gArmedWake.known;
     gWakeTemplateCount = table.count - gArmedWake.known;
     return static_cast<int>(table.count);
@@ -1169,7 +1186,9 @@ void stage(unsigned code, unsigned epoch) {
 }
 
 int recoveryFaults() {
-    return (tb710fu_lpm_display_fault() ? 1 : 0) | (tb710fu_audio_sleep_fault() ? 2 : 0);
+    return (tb710fu_lpm_display_fault() ? 1 : 0) |
+           (tb710fu_audio_sleep_fault() ? 2 : 0) |
+           (tb710fu_wifi_sleep_fault && tb710fu_wifi_sleep_fault() ? 4 : 0);
 }
 
 enum class Control { Trial, Depth, Timer };
@@ -1243,12 +1262,17 @@ unsigned driverReadiness() {
     if (tb710fu_cpu_sleep_votes_ready()) state|=CpuVoted;
     return state;
 }
-unsigned driverVeto(unsigned state) {
+// Sleep interest callbacks have no specified relative order. A pending
+// one-shot can still be consumed after Prepare. Require its ACK at masked
+// entry and on every subsequent attempt, never before the callback can run.
+unsigned driverVeto(unsigned state, bool final=true) {
     if (!(state&LidOpen)) return LpmLid;
     if (!(state&DisplayStopped)) return LpmDisplay;
     if (!(state&GpuParked)) return LpmGpu;
     if (!(state&AudioParked)) return LpmAudio;
     if (!(state&CpuVoted)) return LpmCpuVote;
+    if ((tb710fu_wifi_sleep_fault && tb710fu_wifi_sleep_fault()) ||
+        (final && tb710fu_wifi_sleep_ready && !tb710fu_wifi_sleep_ready())) return LpmWifi;
     return 0;
 }
 void takeTrial(unsigned epoch) {
@@ -1276,7 +1300,7 @@ void takeTrial(unsigned epoch) {
             if (c.tier>=3) c.required|=StorageParked;
         }
         if (gPoison) stop(LpmPoison);
-        else if (const unsigned veto=driverVeto(c.prepared)) stop(veto);
+        else if (const unsigned veto=driverVeto(c.prepared,false)) stop(veto);
         else if (!gPmicArmed || gPmicStorm || gSleepWakeIrq!=1) stop(LpmRoute);
         else if ((c.required&StorageParked) && !c.ufs) stop(LpmPark);
         else if (armcpu_sleep_psci_control(1,kSleepStates[c.depth])<0) stop(LpmContext);
@@ -1300,11 +1324,13 @@ enum Slot : unsigned {
     Start, Enter, Pass, Back, Unwind, End, Cancel, FailedAt, Span,
     Attempts, Powerdowns, Inlines, Errors, Rc,
     Prepared, Required, Ready, Known, Awake, ArmDone, ArmRc, RtcStart, RtcNow, RtcGoal,
-    Checks, Reject, Hcs, Parked, Gated, IrqBits, Domains, Length=Domains+5*3
+    Checks, Reject, Hcs, Parked, Gated, IrqBits, Dispatch, InlineAt, ResetAt, Calls, Domains, Length=Domains+5*3
 };
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "journal must not block");
 unsigned generation;
 uint64_t words[Length];
+uint64_t epoch; // randomized at boot, not a hardware identifier
+uint64_t bootEpoch() { return __atomic_load_n(&epoch,__ATOMIC_ACQUIRE); }
 Snapshot baseline;
 uint32_t deep[4];
 void put(unsigned n, uint64_t value) { __atomic_store_n(&words[n],value,__ATOMIC_RELAXED); }
@@ -1317,6 +1343,30 @@ void saveDomain(unsigned n, Change d) {
 void capture(Snapshot &s) {
     s.read(gStatsVa ? State::Ok : State::MapFailed,
            [](unsigned off) { return rd32(gStatsVa,off); });
+}
+// Preserve only stage edges, including the two distinct preparation
+// snapshots. Repeated inline veto/readback checks never flood the ring.
+void mirror() {
+    if (!tb710fu_cdc_log_tap_append || !bootEpoch()) return;
+    TbSleep::WireLine line;
+    line.field("\nPL381 epoch=",bootEpoch());
+    line.field(" seq=",get(Seq));
+    line.field(" prepare=",get(Start));
+    line.field(" stage=",get(Stage));
+    line.field(" steps=",get(Steps));
+    line.field(" requested=",get(Request));
+    line.field(" arm_done=",get(ArmDone));
+    line.field(" depth=",get(Depth));
+    line.field(" veto=",get(Veto));
+    line.field(" ready=",get(Ready));
+    line.field(" known=",get(Known));
+    line.field(" awake=",get(Awake));
+    line.field(" att=",get(Attempts));
+    line.field(" pd=",get(Powerdowns));
+    line.field(" inl=",get(Inlines));
+    line.field(" err=",get(Errors));
+    line.field(" undo=",get(Undo));
+    if (const size_t n=line.finish()) tb710fu_cdc_log_tap_append(line.bytes,n);
 }
 void publish(Step step, bool refresh=false) {
     const auto &c=gCycle;
@@ -1332,6 +1382,7 @@ void publish(Step step, bool refresh=false) {
     put(Undo,c.undo); put(Poison,gPoison); put(Wake,c.wake);
     put(Prepared,c.prepared); put(Required,c.required); put(Ready,c.ready);
     put(Known,c.known); put(Awake,c.awake);
+    put(Dispatch,c.dispatch); put(InlineAt,c.inlineAt); put(ResetAt,c.resetAt); put(Calls,c.calls);
     put(ArmDone,c.armDone); put(ArmRc,uint32_t(c.armRc));
     put(RtcStart,c.rtcStart); put(RtcNow,c.rtcNow); put(RtcGoal,c.rtcGoal);
     put(Checks,c.checks); put(Reject,c.reject); put(IrqBits,c.irqBits);
@@ -1352,6 +1403,7 @@ void publish(Step step, bool refresh=false) {
         }
     }
     __atomic_add_fetch(&generation,1u,__ATOMIC_RELEASE);
+    if (!refresh || step==Prepare) mirror();
 }
 
 int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
@@ -1362,21 +1414,23 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     for (unsigned i=0;i<Length;++i) copy[i]=get(i);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (before!=__atomic_load_n(&generation,__ATOMIC_RELAXED)) return EBUSY;
-    char buf[1024];
+    char buf[1536];
     const int n=snprintf(buf,sizeof(buf),
         "seq=%llu stage=%llu steps=%llu requested=%llu depth=%llu veto=%llu undo=%llu poison=%llu wake=%llu "
         "prepare=%llu entry=%llu allowed=%llu returned=%llu restored=%llu finished=%llu cancel=%llu window_ticks=%llu "
         "att=%llu pd=%llu inl=%llu err=%llu rc=%llu fault=%d open=%d "
         "prepared=%llu required=%llu ready=%llu known=%llu awake=%llu "
         "guard=1 arm_done=%llu armed_rc=%d rtc_start=%llu rtc_now=%llu rtc_goal=%llu checks=%llu reject=%llu "
-        "failed_at=%llu hcs=%llu parked=%llu gated=%llu irq_bits=%llu",
+        "failed_at=%llu hcs=%llu parked=%llu gated=%llu irq_bits=%llu "
+        "epoch=%llu dispatch=%llu inline_at=%llu reset_at=%llu calls=%llu",
         copy[Seq],copy[Stage],copy[Steps],copy[Request],copy[Depth],copy[Veto],copy[Undo],copy[Poison],copy[Wake],
         copy[Start],copy[Enter],copy[Pass],copy[Back],copy[Unwind],copy[End],copy[Cancel],copy[Span],
         copy[Attempts],copy[Powerdowns],copy[Inlines],copy[Errors],copy[Rc],
         recoveryFaults(),tb710fu_lpm_cover_open(),
         copy[Prepared],copy[Required],copy[Ready],copy[Known],copy[Awake],
         copy[ArmDone],int32_t(copy[ArmRc]),copy[RtcStart],copy[RtcNow],copy[RtcGoal],copy[Checks],copy[Reject],
-        copy[FailedAt],copy[Hcs],copy[Parked],copy[Gated],copy[IrqBits]);
+        copy[FailedAt],copy[Hcs],copy[Parked],copy[Gated],copy[IrqBits],
+        static_cast<unsigned long long>(bootEpoch()),copy[Dispatch],copy[InlineAt],copy[ResetAt],copy[Calls]);
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
     size_t size=size_t(n);
     static const char *const names[]={"apss","adsp","cxsd","ddr","aosd"};
@@ -1668,6 +1722,13 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_ddr_stats,
 // requires a fresh cohort, verified PMIC wake path and reversible changes.
 extern "C" void tb710fu_lpm_init_boot(void) {
     disarm();
+    uint64_t token=0;
+#if defined(TB710FU_LPM_BOOT_RANDOM)
+    read_random(&token, sizeof(token));
+#else
+    token=qtimerTicks(); // host-only fixture
+#endif
+    __atomic_store_n(&Journal::epoch,token ? token : 1,__ATOMIC_RELEASE);
     int depth=3;
     (void)PE_parse_boot_argn("tb710fu-sleep-depth",&depth,sizeof(depth));
     __atomic_store_n(&gControlLock,IOLockAlloc(),__ATOMIC_RELEASE);
@@ -1688,6 +1749,9 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     const unsigned seq=c.seq+1;
     c={};
     c.seq=seq; c.tier=gSleepRpmhMode; c.ufs=gSleepUfsMode;
+#ifdef TB710FU_RPMH_TRACE
+    tb710fu_rpmh_prepare(seq);
+#endif
     if (guard.lock) takeTrial(epoch);
     else { disarm(); stop(LpmContext); }
     gUfsParkRc=1; gUfsUnparkRc=1; gUfsLinkAfter=0; gLastVotesRc=0; gLastOsiRc=0;
@@ -1822,6 +1886,17 @@ static bool wakeReady(Cycle &c) {
     if (elapsed>delta+hz || delta>elapsed+hz) return reject(ClockDrift);
     c.ready|=AlarmVerified;
     return true;
+}
+
+// Boot core only. Stamp the actual invocation boundary separately from
+// board admission. Do not print, append to USB or take locks here.
+extern "C" void tb710fu_lpm_boundary(unsigned event) {
+    if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return;
+    auto &c=gCycle;
+    if (event==1) {
+        if (!c.calls++) c.dispatch=qtimerTicks();
+    } else if (event==2 && !c.inlineAt) c.inlineAt=qtimerTicks();
+    else if (event==3 && !c.resetAt) c.resetAt=qtimerTicks();
 }
 
 // Called once per attempt, including every inline re-entry. ArmCpu owns
@@ -2012,5 +2087,19 @@ static void complete(bool fromPM) {
         if (!gCycle.entered) Journal::publish(Journal::RestoreFailed);
     } else Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
 }
-extern "C" void tb710fu_lpm_complete(void) { complete(true); }
+extern "C" void tb710fu_lpm_complete(void) {
+    complete(true);
+#ifdef TB710FU_RPMH_TRACE
+    // The worker may have published Finished before the PM notification.
+    // Record restored votes here, never while reading a changing cycle.
+    using namespace Journal;
+    const auto before=__atomic_load_n(&generation,__ATOMIC_ACQUIRE);
+    if (before&1u) return;
+    const unsigned seq=get(Seq), step=get(Stage), veto=get(Journal::Veto), undo=get(Undo);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (seq && before==__atomic_load_n(&generation,__ATOMIC_RELAXED) &&
+        (step==Finished || step==Cancelled || step==RestoreFailed))
+        tb710fu_rpmh_complete(seq,veto,undo);
+#endif
+}
 extern "C" void tb710fu_lpm_after_wake(void) { complete(false); }

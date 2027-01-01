@@ -84,6 +84,7 @@ def protect_boot_wait(text):
     replace('#include "ArmCpuSleep.h"', '''#include "ArmCpuSleep.h"
 #include "Tb710fuBootWait.h"
 extern "C" int tb710fu_lpm_entry_ok(void);
+extern "C" void tb710fu_lpm_boundary(unsigned);
 extern "C" int tb710fu_lpm_pmic_isolated(void);
 extern "C" int tb710fu_lpm_fallback(void);''')
     replace('  bool tickSuspended;\n};', '''  bool tickSuspended;
@@ -173,6 +174,12 @@ extern "C" void tb710fu_boot_wait_read(TbSleep::BootWait *out)
     replace('      gSleepDeep->tickSuspended = tickSuspended;', '''      gSleepDeep->tickSuspended = tickSuspended;
       tbWait.trialState = deepState;
       gSleepDeep->mark = tbWait;''')
+    # Admission precedes the last live-GIC checks. Timestamp the actual
+    # dispatch and distinguish a direct return from reset-vector recovery.
+    call = '      const int64_t rc = psciCall (gSleepHvc, ARMCPU_PSCI_FN_CPU_SUSPEND, deepState, gSleepResetEntry, 0);'
+    replace(call, '      tb710fu_lpm_boundary (1u);\n' + call + '\n      tb710fu_lpm_boundary (2u);')
+    reset = '  armcpu_sleep_deep[ArmcpuDeepPowerdowns] = armcpu_sleep_deep[ArmcpuDeepPowerdowns] + 1;'
+    replace(reset, reset + '\n  tb710fu_lpm_boundary (3u);')
     replace('      if (rc < 0) { armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1; }',
             '      if (rc != 0) { armcpu_sleep_deep[ArmcpuDeepErrors] = armcpu_sleep_deep[ArmcpuDeepErrors] + 1; }')
     replace('      deepState = armcpu_sleep_deep_after_inline (deepState, rc);', '''      deepState = armcpu_sleep_deep_after_inline (deepState, rc);

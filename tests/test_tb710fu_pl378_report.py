@@ -198,7 +198,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(x["unconfirmed"], [])
         self.assertIsNone(x["blocker"])
         self.assertNotIn("AdspRest", x["required"])
-        for mask, failed in ((1, ["display"]), (2, ["audio"]), (3, ["display", "audio"])):
+        for mask, failed in ((1, ["display"]), (2, ["audio"]), (3, ["display", "audio"]), (4, ["wifi"]), (7, ["display", "audio", "wifi"])):
             damaged = alter(a, [("prepared=31", f"prepared=31 fault={mask}")])
             decoded = t.report(damaged, b)
             self.assertTrue(decoded["issues"])
@@ -225,7 +225,7 @@ class Evidence(unittest.TestCase):
             "seq=1 stage=6 depth=3 steps=59 allowed=0 veto=0 "
             "prepared=3 required=4095 ready=3 known=0 awake=0")
         for code, name, blocker in ((16, "gpu", "GpuParked"), (17, "audio", "AudioParked"),
-                                    (18, "adsp", "AdspRest"), (19, "cohort", "cohort")):
+                                    (18, "adsp", "AdspRest"), (19, "cohort", "cohort"), (20, "wifi", "WifiEndpoint")):
             r = t.report(alter(a, [("veto=0", f"veto={code}")]), b)
             x = r["cohort"]
             self.assertEqual(r["veto"], name)

@@ -725,6 +725,12 @@ int nw_wifi_disconnect_pending(void) {
   lx_shared_spin_unlock(&boundary_lock);
   return pending;
 }
+int nw_wifi_radio_applied(int enabled) {
+  lx_shared_spin_lock(&boundary_lock);
+  bool ready = radio.applied && !radio.transition && !radio.pending && radio.enabled == !!enabled;
+  lx_shared_spin_unlock(&boundary_lock);
+  return ready;
+}
 void nw_wifi_power(int enabled) {
   lx_shared_spin_lock(&boundary_lock);
   if (!enabled) scan_refresh.active = false;

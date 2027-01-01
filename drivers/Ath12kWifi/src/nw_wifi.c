@@ -20,6 +20,7 @@
 #include "reg.h"
 #include "wmi.h"
 #include "pci.h"
+#include "mhi.h"
 #include "dp_cmn.h"
 #include <linux/mhi.h>
 
@@ -641,6 +642,8 @@ int nw_wifi_step(void) {
   }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
   return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
+#include "nw_endpoint_pm.h"
+
 void nw_wifi_stop(void) {
   region_reset();
   nw_mainline_shutdown(); nw_wifi_control_shutdown();

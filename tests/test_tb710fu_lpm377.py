@@ -485,7 +485,7 @@ int main(){
 
 
 class Lpm(unittest.TestCase):
-    def test_lpm(self):
+    def run_mock(self, prelude, driver):
         s = (ROOT / "package/Tb710fuSleepLpm.cpp").read_text()
         s = s[s.index('extern "C" {'):].replace("weak_import", "weak")
         s = s[:s.index("inline uint32_t rd32")] + """
@@ -497,7 +497,7 @@ inline uint64_t qtimerTicks(){ticks+=192;return ticks;}
 """ + s[s.index("inline void spinUs"):]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lpm.cpp"
-            path.write_text(PRELUDE + s + DRIVER)
+            path.write_text(prelude + s + driver)
             exe = path.with_suffix("")
             pkg = ROOT / "package"
             subprocess.run([os.getenv("CXX","c++"), "-std=c++17", "-O2",
@@ -507,10 +507,14 @@ inline uint64_t qtimerTicks(){ticks+=192;return ticks;}
                            check=True)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertIn("PL377 LPM checked", result.stdout)
-            self.assertIn("PL378 trial and journal checked", result.stdout)
-            self.assertIn("PL379 18 entry guards", result.stdout)
-            self.check_consumers(result.stdout)
+            return result.stdout
+
+    def test_lpm(self):
+        output = self.run_mock(PRELUDE, DRIVER)
+        self.assertIn("PL377 LPM checked", output)
+        self.assertIn("PL378 trial and journal checked", output)
+        self.assertIn("PL379 18 entry guards", output)
+        self.check_consumers(output)
 
     def check_consumers(self, output):
         # Exercise the real text ABI with both consumers. No macOS commands.

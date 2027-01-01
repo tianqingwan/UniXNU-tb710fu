@@ -219,6 +219,7 @@ static void sheng_wifi_wake() { assert(!locked); }
 static void log(int, const char *, ...) {}
 void nw_wifi_power(int enabled) { assert(locked && enabled==(gPower && !gParked)); }
 void nw_wifi_prefer_resume_channel(uint32_t mhz) { assert(locked && gParked); preferredMHz=mhz; }
+int nw_wifi_radio_applied(int enabled) { return !locked && enabled == (gPower && !gParked); }
 int nw_wifi_step() { assert(!locked); return 0; }
 struct PowerReq { unsigned req_len=24; };
 static int copy_in(PowerReq,void *p,size_t len) { memset(p,0,len); return 0; }
@@ -228,7 +229,7 @@ static int power_off() {
 """,
             part(board, "    case kPower: {", "\n    case kScanReq:"),
             "} return -1; }",
-            part(board, 'extern "C" void sheng_wifi_system_power(', "\n}") + "\n}",
+            part(board, 'extern "C" int sheng_wifi_system_power(', "\n}") + "\n}",
             part(driver, "static struct {\n  u64 pending, completed", "static u64 bss_clear_ms;"),
             part(driver, "struct ui_request {", "static u64 join_deadline;"),
             r"""
@@ -317,7 +318,7 @@ int main() {
     assert(cancel_scan_locked()); publish_scan_done(); check(1);
     cached_scan_done(nullptr,ticket); check(0);
     gDriverAvailableScans=0; gScanning=ScanCachedRefresh;
-    sheng_wifi_system_power(false); check(1);
+    assert(!sheng_wifi_system_power(false)); check(1);
     cached_scan_done(nullptr,ticket); check(0);
     sheng_wifi_system_power(true); assert(!preferredMHz && !gParked);
     linkBefore.state=NW_STA_UP; linkBefore.freq_mhz=5785;

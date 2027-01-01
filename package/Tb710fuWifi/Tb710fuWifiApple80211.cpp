@@ -591,7 +591,7 @@ const struct nw_wifi_events gEvents = { [] { on_scan_done(); }, on_connect_done,
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
 void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
 errno_t if_output(ifnet_t, mbuf_t m) {
-  if (!gPower || gLinkSuppressed) { mbuf_freem(m); return 0; }
+  if (!gPower || gLinkSuppressed || radio_parked()) { mbuf_freem(m); return 0; }
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
@@ -836,7 +836,7 @@ int apple80211(bool set, apple80211req &rq) {
       }
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
-      if (!gPower) return ENETDOWN;
+      if (!gPower || radio_parked()) return ENETDOWN;
       // The public state goes idle before the worker consumes DISCONNECT.
       nw_wifi_status current; nw_wifi_status_get(&current);
       if (current.state >= NW_STA_AUTH || nw_wifi_disconnect_pending()) {
@@ -844,7 +844,7 @@ int apple80211(bool set, apple80211req &rq) {
         // Each explicit request must obtain its own authorization result.
         log(6, "wifi-net: switching network: draining state %u", current.state);
         int error = drain_disconnect(current.state >= NW_STA_AUTH); if (error) return error;
-        if (!gPower) return ENETDOWN;
+        if (!gPower || radio_parked()) return ENETDOWN;
       }
       char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
@@ -1342,15 +1342,16 @@ extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]) {
 
 // Called only by the wireless worker. Keep the user's switch separate from
 // the temporary radio shutdown and notify the supplicant via POWER_REQUEST.
-extern "C" void sheng_wifi_system_power(bool awake) {
-  if (!gLock) return; // Interface not yet registered.
+extern "C" int sheng_wifi_system_power(bool awake) {
+  if (!gLock) return -ENXIO; // Interface not yet registered.
   nw_wifi_status before{};
   if (!awake) nw_wifi_status_get(&before);
   lck_mtx_lock(gLock);
   const bool powered = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
   if (!awake) {
-    gParked5GHz = powered && before.state == NW_STA_UP &&
-                  before.freq_mhz >= 5000 && before.freq_mhz < 5925 ? before.freq_mhz : 0;
+    if (!radio_parked())
+      gParked5GHz = powered && before.state == NW_STA_UP &&
+                    before.freq_mhz >= 5000 && before.freq_mhz < 5925 ? before.freq_mhz : 0;
   } else if (radio_parked()) {
     nw_wifi_prefer_resume_channel(powered ? gParked5GHz : 0);
     gParked5GHz = 0;
@@ -1374,9 +1375,10 @@ extern "C" void sheng_wifi_system_power(bool awake) {
     nw_wifi_status_get(&st);
     if (st.state == NW_STA_OFF) {
       log(4, "wifi-net: radio failed to resume");
-      return;
+      return -EIO;
     }
     gDriverAvailableScans = 0;
     post_driver_available(true);
   }
+  return nw_wifi_radio_applied(awake && powered) ? 0 : -EIO;
 }

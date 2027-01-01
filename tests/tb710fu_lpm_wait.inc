@@ -102,6 +102,12 @@ static int64_t psciCall(bool, unsigned, unsigned state, uint64_t entry, unsigned
     }
 }
 // @spi@
+static unsigned dispatched, directReturn, vectorReturn;
+static void tb710fu_lpm_boundary(unsigned event) {
+    if (event==1) ++dispatched;
+    else if (event==2) ++directReturn;
+    else { assert(event==3); ++vectorReturn; }
+}
 // @wait@
 
 static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsigned expectedWaits) {
@@ -113,6 +119,7 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     (void)gSleepEnabled;
     (void)gIdleLatencyNs;
     group1 = prepared = restored = released = calls = waits = 0;
+    dispatched = directReturn = vectorReturn = 0;
     pendingId = 1023;
     std::memset(enabled, 0, sizeof(enabled));
     enabled[11] = 0x1000;
@@ -143,6 +150,7 @@ static void exercise(Mode test, TbSleep::Block why, unsigned expectedCalls, unsi
     assert(deadline == ARMCPU_SLEEP_NEVER && armcpu_sleep_stats.phase == 5 && !group1);
     assert(enabled[11] == 0x1000 && !enabled[16]);
     assert(calls == expectedCalls && calls == d.attempts && d.powerdowns == (test == Mode::Reset));
+    assert(dispatched == calls && vectorReturn == d.powerdowns && directReturn+vectorReturn == calls);
     if (waits != expectedWaits || post.last.wfi != waits || post.last.block != why)
         fprintf(stderr, "mode=%u waits=%u/%u expected=%u block=%u expected=%u\n",
                 unsigned(test), waits, post.last.wfi, expectedWaits, unsigned(post.last.block), unsigned(why));

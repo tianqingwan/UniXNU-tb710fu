@@ -17,7 +17,7 @@ from uuid import UUID
 from tb710fu_pl377_report import (HZ, MASK, NODES as CORE, STATES, VETO as VETO377, domain,
                                  fields, n, read, require, subsystem, totals)
 
-VETO = VETO377 + ("display", "lid", "context", "expired", "gpu", "audio", "adsp", "cohort")
+VETO = VETO377 + ("display", "lid", "context", "expired", "gpu", "audio", "adsp", "cohort", "wifi")
 # Never substitute journal cut-points for the PM or firmware windows.
 NODES = CORE + ("lpm_journal", "lpm_trial", "sleep_scanout", "standby_status",
                 "touch_status", "panel_status", "sleep_drain", "power")
@@ -214,7 +214,7 @@ def restore(c, cpu, r):
 GATES = ("LidOpen", "DisplayStopped", "GpuParked", "AudioParked", "CpuVoted",
          "CoresOff", "PowerRouted", "AlarmVerified", "StorageParked", "OsiEnabled",
          "AdspRest", "TcsWritten")
-CAUSE = {"lid": "LidOpen", "display": "DisplayStopped", "gpu": "GpuParked",
+CAUSE = {"wifi": "WifiEndpoint", "lid": "LidOpen", "display": "DisplayStopped", "gpu": "GpuParked",
          "audio": "AudioParked", "cpu_vote": "CpuVoted", "cpu_off": "CoresOff",
          "route": "PowerRouted", "alarm": "AlarmVerified", "ufs": "StorageParked",
          "osi": "OsiEnabled", "adsp": "AdspRest", "tcs": "TcsWritten"}
@@ -252,8 +252,8 @@ def participation(raw, seq, r):
                        drivers_unprepared=names(required & 31 & ~prepared),
                        admitted=admitted, unconfirmed=names(required & ~ready), smem=smem,
                        veto=VETO[veto], blocker=CAUSE.get(VETO[veto], VETO[veto]) if veto else None)
-    fault = mask("fault", 2) if "fault" in j else 0
-    r["cohort"]["restore_faults"] = [x for bit, x in ((1, "display"), (2, "audio")) if fault & bit]
+    fault = mask("fault", 3) if "fault" in j else 0
+    r["cohort"]["restore_faults"] = [x for bit, x in ((1, "display"), (2, "audio"), (4, "wifi")) if fault & bit]
     require(not fault, "driver recovery failure")
     require(not (awake & ~known), "awake without SMEM sample")
     require(not (ready & 1024) or smem["adsp"] == "asleep", "missing ADSP proof")
