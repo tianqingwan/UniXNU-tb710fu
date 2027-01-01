@@ -116,6 +116,7 @@ static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sy
 // One worker owns endpoint MMIO. XNU PM, sysctl and the masked LPM gate
 // exchange only bounded snapshots and a generation-specific request.
 namespace { uint64_t pBootNs(void); }
+static uint32_t gBootCheck, gBootIssue, gBootDetail;
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
 static uint32_t gSleepArmed, gSleepTimeout, gSleepOnline, gSleepFatal;
@@ -142,6 +143,7 @@ static uint32_t wifiTrialTicket(uint32_t gen, bool consume)
 struct WifiPmState {
     uint32_t request, mode, phase, steps, msi, pending, duration;
     int park, restore;
+    uint32_t pre, off, on, enter_err, detail, exit_err, exit_detail;
 };
 static WifiPmState gSleepStats;
 static uint32_t gSleepVersion;
@@ -152,6 +154,7 @@ static void wifiPublish(const WifiPmState &s)
 #define SAVE(x) __atomic_store_n(&gSleepStats.x, s.x, __ATOMIC_RELAXED)
     SAVE(request); SAVE(mode); SAVE(phase); SAVE(steps); SAVE(msi);
     SAVE(pending); SAVE(duration); SAVE(park); SAVE(restore);
+    SAVE(pre); SAVE(off); SAVE(on); SAVE(enter_err); SAVE(detail); SAVE(exit_err); SAVE(exit_detail);
 #undef SAVE
     __atomic_add_fetch(&gSleepVersion, 1u, __ATOMIC_RELEASE);
 }
@@ -163,6 +166,7 @@ static bool wifiSnapshot(WifiPmState &s)
 #define GET(x) s.x = __atomic_load_n(&gSleepStats.x, __ATOMIC_RELAXED)
     GET(request); GET(mode); GET(phase); GET(steps); GET(msi);
     GET(pending); GET(duration); GET(park); GET(restore);
+    GET(pre); GET(off); GET(on); GET(enter_err); GET(detail); GET(exit_err); GET(exit_detail);
 #undef GET
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return version == __atomic_load_n(&gSleepVersion, __ATOMIC_RELAXED);
@@ -232,16 +236,21 @@ static int wifi_sleep_status(struct sysctl_oid *, void *, int, struct sysctl_req
     WifiPmState s = {};
     if (!wifiSnapshot(s)) return EBUSY;
     const uint32_t gen = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
-    char text[320];
+    const uint32_t boot = __atomic_load_n(&gBootCheck, __ATOMIC_ACQUIRE);
+    char text[512];
     int len = snprintf(text, sizeof(text),
         "v=1 gen=%u ack=%u timeout=%u armed=%u online=%u request=%u mode=%u phase=%u "
-        "steps=%u msi=%u pending=%u park=%d restore=%d ms=%u fatal=%d",
+        "steps=%u msi=%u pending=%u park=%d restore=%d ms=%u fatal=%d "
+        "pre=%u off=%u on=%u enter_err=%u detail=%u exit_err=%u exit_detail=%u "
+        "boot_pre=%u boot_err=%u boot_detail=%u",
         gen, __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gSleepTimeout, __ATOMIC_ACQUIRE),
         wifiTrialTicket(gen, false),
         __atomic_load_n(&gSleepOnline, __ATOMIC_ACQUIRE),
         s.request, s.mode, s.phase, s.steps, s.msi, s.pending,
-        s.park, s.restore, s.duration, tb710fu_wifi_sleep_fault());
+        s.park, s.restore, s.duration, tb710fu_wifi_sleep_fault(),
+        s.pre, s.off, s.on, s.enter_err, s.detail, s.exit_err, s.exit_detail,
+        boot, boot ? gBootIssue : 0u, boot ? gBootDetail : 0u);
     if (len < 0 || size_t(len) >= sizeof(text)) return EOVERFLOW;
     return SYSCTL_OUT(req, text, size_t(len) + 1);
 }
@@ -1895,6 +1904,8 @@ int controlStart(void)
 // The parked worker has already stopped servicing the transport. Only a
 // change of PM generation can release it. Register first, then recheck to
 // cover a cancellation that raced the acknowledgement or wait registration.
+static void wifiBootCheck(void);
+
 static void wifiParkUntilResume(uint32_t request)
 {
     while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request) {
@@ -1905,6 +1916,35 @@ static void wifiParkUntilResume(uint32_t request)
         }
         thread_block(THREAD_CONTINUE_NULL);
     }
+}
+
+// Wait on the generation's published ACK, not on a polling interval.  The
+// worker and cancellation path release their state before signalling.  Enrol,
+// recheck and then block, so the wake just before enrolment is not lost.
+static bool wifiAckComplete(uint32_t request)
+{
+    return __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
+           __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request;
+}
+
+static bool wifiWaitForAck(uint32_t request)
+{
+    if (wifiAckComplete(request)) return true;
+    const uint64_t begin = pBootNs();
+    for (unsigned wake = 0; wake < 64; ++wake) {
+        if (wifiAckComplete(request)) return true;
+        const uint64_t now = pBootNs();
+        if (!begin || now < begin || now - begin >= 2000000000ull) break;
+        const unsigned remaining = (unsigned)((2000000000ull - (now - begin) + 999999ull) / 1000000ull);
+        if (assert_wait_timeout((event_t)&gSleepAck, THREAD_UNINT,
+                                remaining, kMillisecondScale) != THREAD_WAITING) break;
+        if (wifiAckComplete(request)) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return true;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    return wifiAckComplete(request);
 }
 
 IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
@@ -1920,18 +1960,16 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
         if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             wifiIdleWake();
-            if (!sleep) thread_wakeup((event_t)&gSleepGeneration);
+            if (!sleep) {
+                thread_wakeup((event_t)&gSleepGeneration);
+                thread_wakeup((event_t)&gSleepAck);
+            }
             break;
         }
     }
     if (sleep) {
         const uint32_t request = previous | 1u;
-        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
-            if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
-                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
-                return kIOReturnSuccess;
-            IOSleep(10);
-        }
+        if (wifiWaitForAck(request)) return kIOReturnSuccess;
         __atomic_store_n(&gSleepTimeout, request, __ATOMIC_RELEASE);
         printf("TB710FU Wifi: standby worker timeout\n");
     }
@@ -1940,33 +1978,55 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
 
 // Only the wireless worker can call this. The endpoint-only trial does not
 // change LTSSM, PERST, WLAN_EN, the RC masks, BT rails or SMMU mappings.
-static bool wifiRootRetained()
+static bool wifiRootRetained(nw_wifi_pm *pm)
 {
+    auto fail = [pm](uint32_t code, uint32_t detail) {
+        nw_pm_note(pm, code, detail);
+        return false;
+    };
     auto *dbi = gWifi.pci.dbi;
     void *ctx = gArena.smmu;
     const uint32_t cb = gArena.cb;
-    if (!dbi || !gWifi.pci.cfg || !gWifi.pci.bar || !ctx || !cb) return false;
-    // Read the local root port before touching downstream configuration.
-    // Link up, not training. A link in L1 need not already be in L0.
+    if (!dbi || !gWifi.pci.cfg || !gWifi.pci.bar || !ctx || !cb ||
+        !gArena.table || !gArena.iova || !gArena.bank || !gWifi.pci.bar0)
+        return fail(NW_PMI_MAP, 0);
+    // Only local DBI and the owner's SMMU context before touching CFG0.
+    // Do not require L0: a healthy, parked link can be in L1.
     for (unsigned ms = 0; ; ++ms) {
         const uint32_t state = dbi[TB710FU_WIFI_PCI_PORT_DEBUG1 >> 2];
-        if (state == ~0u || ms >= 20u) return false;
-        if ((state & (1u << 4)) && !(state & (1u << 29))) break;
+        if (state == ~0u) return fail(NW_PMI_LINK, 4);
+        const uint32_t link = ((state >> 4) & 1u) | ((state >> 28) & 2u);
+        if (link == 1u) break;
+        if (ms == 20u) return fail(NW_PMI_LINK, link);
         IOSleep(1);
     }
-    return !(smmuRead(ctx, 0) & 1u) &&
-           smmuRead(ctx, 0x800u + 4u * gArena.group) == ((1u << 31) | TB710FU_WIFI_ENDPOINT_SID) &&
-           smmuRead(ctx, 0xc00u + 4u * gArena.group) == gArena.bank &&
-           (smmuRead(ctx, cb) & 1u) && !smmuRead(ctx, cb + 0x58u) &&
-           smmuRead(ctx, cb + 0x20u) == (uint32_t)gArena.table &&
-           smmuRead(ctx, cb + 0x24u) == (uint32_t)(gArena.table >> 32) &&
-           dbi[kDbiMsiAddrLo >> 2] == (uint32_t)gArena.iova &&
-           dbi[kDbiMsiAddrHi >> 2] == (uint32_t)(gArena.iova >> 32) &&
-           dbi[kDbiMsiMask0 >> 2] == 0u && dbi[kDbiMsiEnable0 >> 2] == 0xffffffffu &&
-           (gWifi.pci.cfg[TB710FU_WIFI_PCI_BAR0 >> 2] & ~15u) == (uint32_t)gWifi.pci.bar0;
+    const uint32_t scr = smmuRead(ctx, 0);
+    if (scr & 1u) return fail(NW_PMI_SCR, scr == ~0u);
+    const uint32_t smr = smmuRead(ctx, 0x800u + 4u * gArena.group);
+    if (smr != ((1u << 31) | TB710FU_WIFI_ENDPOINT_SID))
+        return fail(NW_PMI_SMR, ((smr >> 31) & 1u) | ((smr & 0x7fff0000u) ? 2u : 0u) |
+                    ((smr & 0xffffu) == TB710FU_WIFI_ENDPOINT_SID ? 4u : 0u));
+    const uint32_t s2cr = smmuRead(ctx, 0xc00u + 4u * gArena.group);
+    if (s2cr != gArena.bank)
+        return fail(NW_PMI_S2CR, ((s2cr >> 16) & 3u) | ((s2cr & 0xffu) == gArena.bank ? 4u : 0u));
+    const uint32_t sctlr = smmuRead(ctx, cb);
+    if (sctlr == ~0u || !(sctlr & 1u)) return fail(NW_PMI_SCTLR, sctlr == ~0u);
+    const uint32_t fsr = smmuRead(ctx, cb + 0x58u);
+    if (fsr) return fail(NW_PMI_FSR, fsr);
+    if (smmuRead(ctx, cb + 0x20u) != (uint32_t)gArena.table) return fail(NW_PMI_TTBR_LO, 0);
+    if (smmuRead(ctx, cb + 0x24u) != (uint32_t)(gArena.table >> 32)) return fail(NW_PMI_TTBR_HI, 0);
+    if (dbi[kDbiMsiAddrLo >> 2] != (uint32_t)gArena.iova) return fail(NW_PMI_IMSI_LO, 0);
+    if (dbi[kDbiMsiAddrHi >> 2] != (uint32_t)(gArena.iova >> 32)) return fail(NW_PMI_IMSI_HI, 0);
+    const uint32_t mask = dbi[kDbiMsiMask0 >> 2];
+    if (mask) return fail(NW_PMI_IMSI_MASK, mask);
+    const uint32_t enable = dbi[kDbiMsiEnable0 >> 2];
+    if (enable != 0xffffffffu) return fail(NW_PMI_IMSI_ENABLE, enable);
+    const uint32_t bar = gWifi.pci.cfg[TB710FU_WIFI_PCI_BAR0 >> 2];
+    if ((bar & ~15u) != (uint32_t)gWifi.pci.bar0) return fail(NW_PMI_ROOT_BAR, bar == ~0u);
+    return true;
 }
 
-static int wifiDmaRetained(void) { return wifiRootRetained() ? 1 : 0; }
+static int wifiDmaRetained(nw_wifi_pm *pm) { return wifiRootRetained(pm) ? 1 : 0; }
 
 static void wifiWorkerStandby(uint32_t request)
 {
@@ -1977,10 +2037,29 @@ static void wifiWorkerStandby(uint32_t request)
     wifiPublish(s);
     nw_wifi_pm pm = {};
     const uint64_t start = pNow();
-    if (mode != 1) s.park = sheng_wifi_system_power(false);
+    if (trial) {
+        // No power vote, queue drain, PCI write or link-down before admission.
+        // The second pass below rechecks the mapping and saved PCI identity.
+        s.park = nw_wifi_pm_suspend(&pm, request, wifiRequestLive, wifiDmaRetained, 1);
+        if (!s.park && !wifiRequestLive(request)) {
+            nw_pm_note(&pm, NW_PMI_REQUEST, 0);
+            s.park = -ECANCELED;
+        }
+        s.pre = s.park ? 2u : 1u;
+    }
+    if (mode != 1 && !s.park) {
+        s.off = 1u;
+        s.park = sheng_wifi_system_power(false);
+        if (s.park) nw_pm_note(&pm, NW_PMI_RADIO_OFF, 0);
+    }
     if (!s.park && trial)
-        s.park = wifiRootRetained() ? nw_wifi_pm_suspend(&pm, request, wifiRequestLive, wifiDmaRetained) : -EIO;
-    if (!s.park && !wifiRequestLive(request)) s.park = -ECANCELED;
+        s.park = nw_wifi_pm_suspend(&pm, request, wifiRequestLive, wifiDmaRetained, 0);
+    if (!s.park && !wifiRequestLive(request)) {
+        nw_pm_note(&pm, NW_PMI_REQUEST, 0);
+        s.park = -ECANCELED;
+    }
+    s.enter_err = pm.issue; s.detail = pm.detail;
+    pm.issue = pm.detail = 0; // recovery retains its own first error
     s.steps = pm.steps; s.msi = pm.msi; s.pending = pm.pending;
     s.duration = (uint32_t)(pNow() - start);
     // Undo partial work immediately. No register access by the notifier,
@@ -1990,9 +2069,11 @@ static void wifiWorkerStandby(uint32_t request)
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
+    s.exit_err = pm.issue; s.exit_detail = pm.detail;
     s.phase = 2;
     wifiPublish(s);
     __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gSleepAck);
     if (mode == 1) {
         for (;;) {
             const uint64_t parkedTicket = wifiIdleTicket();
@@ -2012,21 +2093,27 @@ static void wifiWorkerStandby(uint32_t request)
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
-    // Even a rejected trial must not reopen the netdev through a lost link.
-    if (trial && !s.restore && !wifiRootRetained()) {
+    // A preflight veto never changed the netdev. Only an actual radio-off
+    // attempt owns a matching reopen, and it still needs the retained root.
+    if (trial && s.off && !s.restore && !wifiRootRetained(&pm)) {
         s.restore = -EIO;
         __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
     }
     const bool resleep = (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u) &&
                          __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE) != 1;
-    if (!s.restore && mode != 1 && !resleep) {
+    if (!s.restore && s.off && !resleep) {
+        s.on = 1u;
         s.restore = sheng_wifi_system_power(true);
+        if (s.restore) nw_pm_note(&pm, NW_PMI_RADIO_ON, 0);
         if (trial && s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
     }
+    s.exit_err = pm.issue; s.exit_detail = pm.detail;
     s.phase = tb710fu_wifi_sleep_fault() ? 5u : 4u;
     wifiPublish(s);
-    printf("TB710FU Wifi: standby gen=%u mode=%u steps=%u park=%d restore=%d\n",
-           request, mode, s.steps, s.park, s.restore);
+    printf("TB710FU Wifi: standby gen=%u mode=%u steps=%u park=%d restore=%d "
+           "pre=%u off=%u on=%u enter_err=%u detail=%u exit_err=%u exit_detail=%u\n",
+           request, mode, s.steps, s.park, s.restore, s.pre, s.off, s.on,
+           s.enter_err, s.detail, s.exit_err, s.exit_detail);
 }
 
 int stageAth12k(uint32_t mode)
@@ -2109,6 +2196,7 @@ int stageAth12k(uint32_t mode)
     else __atomic_store_n(&gSleepOnline, 1u, __ATOMIC_RELEASE);
 
     bool readyLogged = false;
+    bool bootCheckPending = true;
     Tb710fuWifiAttach attach = {};
     WifiTraffic traffic = {};
     uint8_t radioMac[6] = {};
@@ -2192,6 +2280,10 @@ int stageAth12k(uint32_t mode)
              * than losing them. */
             const unsigned stage = nw_wifi_stats.stage;
             const bool dark = stage >= 4 && tb710fu_backlight_is_off();
+            if (bootCheckPending && !dark && stage >= 4 && idle.state == NW_STA_UP) {
+                bootCheckPending = false;
+                wifiBootCheck();
+            }
             uint32_t waitMs = traffic.poll(stage, idle.state, dark, tb710fu_power_mode(),
                                            now, nw_wifi_stats.frames, ticket);
             if (stage >= 4 && idle.state != NW_STA_OFF)
@@ -2246,6 +2338,27 @@ void wifiWorker(void *, wait_result_t)
         }
     }
     thread_terminate(current_thread());
+}
+
+// One observation per boot, only in the normal network worker. Do not grant
+// admission from this snapshot: the trial always rechecks its own hardware.
+static int wifiBootLive(uint32_t gen)
+{
+    return gen == 0 && __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == 0 &&
+           __atomic_load_n(&gSleepOnline, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE) && !tb710fu_wifi_sleep_fault();
+}
+
+static void wifiBootCheck(void)
+{
+    if (!wifiBootLive(0)) return;
+    nw_wifi_pm pm = {};
+    const int rc = nw_wifi_pm_suspend(&pm, 0, wifiBootLive, wifiDmaRetained, 1);
+    if (!wifiBootLive(0)) return;
+    // Single writer, immutable after publication. No MSI address or BAR.
+    gBootIssue = pm.issue;
+    gBootDetail = pm.detail;
+    __atomic_store_n(&gBootCheck, rc ? 2u : 1u, __ATOMIC_RELEASE);
 }
 
 } /* namespace */

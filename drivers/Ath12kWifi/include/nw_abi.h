@@ -127,11 +127,25 @@ enum {
 };
 struct nw_wifi_pm {
   uint32_t steps, command, bar, msi, pending;
+  uint32_t issue, detail; /* first failure in this direction, never an address */
 };
+enum nw_wifi_pm_issue {
+  NW_PMI_MAP=1, NW_PMI_LINK, NW_PMI_SCR, NW_PMI_SMR, NW_PMI_S2CR,
+  NW_PMI_SCTLR, NW_PMI_FSR, NW_PMI_TTBR_LO, NW_PMI_TTBR_HI,
+  NW_PMI_IMSI_LO, NW_PMI_IMSI_HI, NW_PMI_IMSI_MASK, NW_PMI_IMSI_ENABLE,
+  NW_PMI_ROOT_BAR, NW_PMI_PCI_ID, NW_PMI_PCI_BAR, NW_PMI_PCI_HIGH,
+  NW_PMI_CMD, NW_PMI_MSI, NW_PMI_BASE, NW_PMI_ONLINE, NW_PMI_RADIO_OFF,
+  NW_PMI_RADIO_ON, NW_PMI_REQUEST, NW_PMI_QUEUE, NW_PMI_TX, NW_PMI_IPCR_DOWN,
+  NW_PMI_LATE, NW_PMI_STOPPED, NW_PMI_BME_OFF, NW_PMI_PENDING, NW_PMI_BME_ON,
+  NW_PMI_EARLY, NW_PMI_IPCR_UP, NW_PMI_FW, NW_PMI_RESTORED
+};
+static inline void nw_pm_note(struct nw_wifi_pm *pm, uint32_t issue, uint32_t detail) {
+  if (!pm->issue) { pm->issue = issue; pm->detail = detail; }
+}
 int nw_wifi_radio_applied(int enabled);
 int nw_wifi_pm_suspend(struct nw_wifi_pm *, uint32_t request, int (*current_request)(uint32_t),
-                       int (*retained)(void));
-int nw_wifi_pm_resume(struct nw_wifi_pm *, int (*retained)(void));
+                       int (*retained)(struct nw_wifi_pm *), int preflight);
+int nw_wifi_pm_resume(struct nw_wifi_pm *, int (*retained)(struct nw_wifi_pm *));
 void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
 /* Wireless worker only. A one-shot ordering preference, never a channel restriction. */
 void nw_wifi_prefer_resume_channel(uint32_t mhz);

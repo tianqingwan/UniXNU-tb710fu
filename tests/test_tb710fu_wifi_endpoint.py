@@ -20,7 +20,7 @@ using u32 = uint32_t;
 uint64_t elapsed=5000000000ull;
 uint64_t pBootNs() { return elapsed; }
 
-enum { ATH12K_HW_STATE_OFF, ATH12K_HW_WCN7850_HW20 };
+enum { ATH12K_HW_STATE_OFF, ATH12K_HW_WCN7850_HW20, ATH12K_HW_STATE_ON };
 enum { ATH12K_PCI_FLAG_INIT_DONE, ATH12K_MHI_INIT, ATH12K_MHI_POWER_ON,
        ATH12K_FLAG_RECOVERY, ATH12K_FLAG_CRASH_FLUSH, ATH12K_FLAG_QMI_FAIL,
        ATH12K_FLAG_CE_IRQ_ENABLED, ATH12K_FLAG_EXT_IRQ_ENABLED };
@@ -111,13 +111,19 @@ int sysctl_handle_int(sysctl_oid*,int *v,int,sysctl_req *r) {
 """
 
 WORKER = r"""
-bool wifiRootRetained() {
-    return !(inject==HostMappingLost && writes && gSleepStats.phase==3) &&
-           !(inject==RestartLinkLost && resumed);
+using event_t = void *;
+void thread_wakeup(event_t e) { assert(e==&gSleepAck && gSleepAck==gSleepStats.request); }
+bool wifiRootRetained(nw_wifi_pm *pm) {
+    if ((inject==HostMappingLost && writes && gSleepStats.phase==3) ||
+        (inject==RestartLinkLost && resumed)) {
+        nw_pm_note(pm, NW_PMI_LINK, 0); return false;
+    }
+    return true;
 }
 uint64_t pNow() { return clock_ms; }
 int sheng_wifi_system_power(bool awake) {
     up=awake;
+    hw.state=awake || inject==SkipOff ? ATH12K_HW_STATE_ON : ATH12K_HW_STATE_OFF;
     if(awake)opens++; else stops++;
     if(!awake && inject==Canceled)++gSleepGeneration;
     if(!awake && inject==TimedOut)gSleepTimeout=gSleepGeneration;
@@ -146,12 +152,11 @@ void run(Fixture f,int mode=2) {
     gSleepArmed=gSleepTimeout=gSleepFatal=gSleepAck=gSleepGeneration=0;
     gSleepOnline=1;
     writes=late=resumed=stops=opens=clock_ms=0;
-    hw={1,0}; hwref.priv=&hw;parameters={f!=Disabled};
+    hw={1,ATH12K_HW_STATE_ON}; hwref.priv=&hw;parameters={f!=Disabled};
     base={&parameters,ATH12K_HW_WCN7850_HW20,1,{{&ar}},false,0};
     ar={&hw,&base};
     board.device_id=0x1107; board.msi_cap=0x50; board.cfg_read=readCfg; board.cfg_write=writeCfg;
     online();
-    if(f==SkipOff)hw.state=1;
     assert(tb710fu_wifi_sleep_ready() && !arm(mode));
     assert(bool(tb710fu_wifi_sleep_ready())==(mode!=2));
     gSleepGeneration++;
@@ -184,7 +189,11 @@ int main() {
     assert(gSleepStats.steps==1023 && gSleepStats.phase==4 && tb710fu_wifi_sleep_ready());
     run(NewSleep,0); assert(!opens && !tb710fu_wifi_sleep_ready());
     run(NewSleep); assert(!opens && resumed==1 && !tb710fu_wifi_sleep_ready());
-    for(auto f : {Disabled, SkipOff, TxError, PauseFail, LateError, BadBar, RadioError, TimedOut, Canceled}) {
+    for(auto f : {Disabled, BadBar}) {
+        run(f); assert(gSleepStats.park && !writes && !gSleepFatal && !opens && !stops && up);
+        assert(gSleepStats.pre==2 && gSleepStats.enter_err && !gSleepStats.exit_err);
+    }
+    for(auto f : {SkipOff, TxError, PauseFail, LateError, RadioError, TimedOut, Canceled}) {
         run(f); assert(gSleepStats.park && !writes && !gSleepFatal && opens==1);
         if(f==PauseFail || f==LateError)assert(resumed==1);
     }

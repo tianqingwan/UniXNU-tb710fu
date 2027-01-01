@@ -291,7 +291,7 @@ void notice(unsigned message) {
 }
 void thread_wakeup(event_t e) {
   if (e == &gSleepGeneration) ++resumes;
-  else assert(e == &gWifiIdleEvent);
+  else assert(e == &gWifiIdleEvent || e == &gSleepAck);
 }
 int assert_wait(event_t e, int how) {
   ++parks;
