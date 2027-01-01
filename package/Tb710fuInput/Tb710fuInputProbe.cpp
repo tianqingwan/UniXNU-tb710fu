@@ -596,6 +596,10 @@ struct PenRange {
 PenRange gPenSpiRange{}, gPenHidRange{};
 uint32_t gPenApproaches = 0u;
 volatile int32_t gPogoEnabled = 1;
+// Plug detect can assert before the data contacts meet. Only the UART
+// worker publishes a successful handshake, never a key code or payload.
+uint32_t gPogoUplinkSeen = 0;
+uint32_t gPogoRecheck = 0;
 struct tb710fu_pogo_state gPogoState;
 struct tb710fu_pogo_led_state gPogoLed;
 IOLock *gPogoLedLock = nullptr;
@@ -5242,6 +5246,7 @@ void keys_start(void)
             };
 
             auto resetSession = [&]() {
+                __atomic_store_n(&gPogoUplinkSeen, 0u, __ATOMIC_RELEASE);
                 connected = false;
                 resetInput();
                 /* The mirrored Caps state survives detach/attach. Only the
@@ -5263,6 +5268,12 @@ void keys_start(void)
                 if (epoch != padEpoch) {
                     resetInput();
                     padEpoch = epoch;
+                }
+                // A detach may have happened while the input switch was off.
+                if (__atomic_load_n(&gPogoRecheck, __ATOMIC_ACQUIRE)) {
+                    resetSession();
+                    wasAttached = false;
+                    __atomic_store_n(&gPogoRecheck, 0u, __ATOMIC_RELEASE);
                 }
                 if (!__atomic_load_n(&gPogoEnabled, __ATOMIC_ACQUIRE) || !gPogoState.mapped) {
                     IOSleep(100);
@@ -5374,6 +5385,7 @@ void keys_start(void)
                                 } else if (evt == TB710FU_POGO_EVT_SYNC_UPLINK) {
                                     if (!connected) {
                                         connected = true;
+                                        __atomic_store_n(&gPogoUplinkSeen, 1u, __ATOMIC_RELEASE);
                                         TB710FU_LOG("pogo: uplink sync (0x16) -> connected\n");
                                         pogo_led_note_link_refresh();
                                         nextLedAttemptNs = 0u;
@@ -6041,13 +6053,25 @@ extern "C" int tb710fu_pogo_get(void)
 extern "C" void tb710fu_pogo_set(int enabled)
 {
     __atomic_store_n(&gPogoEnabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
-    if (!enabled) __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
+    if (!enabled) {
+        __atomic_store_n(&gPogoRecheck, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 extern "C" int tb710fu_pogo_attached_get(void)
 {
     if (!gPogoState.mapped) return -1;
     return (rd32(gPogoState.plugPin, 0x0004u) & 1u) == 0u ? 1 : 0;
+}
+
+extern "C" int tb710fu_pogo_connected_get(void)
+{
+    const int attached = tb710fu_pogo_attached_get();
+    if (attached <= 0) return attached;
+    if (__atomic_load_n(&gStop, __ATOMIC_ACQUIRE) || !tb710fu_pogo_get() ||
+        __atomic_load_n(&gPogoRecheck, __ATOMIC_ACQUIRE)) return 0;
+    return __atomic_load_n(&gPogoUplinkSeen, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
 extern "C" size_t tb710fu_torch_status(char *dst, size_t capacity)

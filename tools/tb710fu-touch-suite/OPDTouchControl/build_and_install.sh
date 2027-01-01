@@ -63,6 +63,7 @@ control_args=(-parse-as-library -target "$TARGET" -sdk "$SDK" "${PLUGIN_ARGS[@]}
   "$SCRIPT_DIR/LenovoPenPairing.swift" \
   "$SCRIPT_DIR/LenovoPenRefresh.swift" \
   "$SCRIPT_DIR/OPDHardwareMonitorView.swift" \
+  "$SCRIPT_DIR/OPDDailyPanel.swift" \
   "$SCRIPT_DIR/OPDSettingsViews.swift" \
   "$SCRIPT_DIR/../OPDPatternGeometry.swift" \
   "$SCRIPT_DIR/../OPDLockLayout.swift" \
@@ -121,7 +122,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>LSUIElement</key>
@@ -185,7 +186,7 @@ cat > "$APPEX/Contents/Info.plist" <<'PLIST'
         <string>MacOSX</string>
     </array>
     <key>CFBundleVersion</key>
-    <string>8</string>
+    <string>9</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSExtension</key>

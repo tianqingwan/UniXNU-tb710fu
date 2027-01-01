@@ -662,6 +662,15 @@ struct OPDPowerSystemSettingsView: View {
 
     var body: some View {
         Form {
+            if telemetry.sample.tbPower {
+                Section("性能与续航") {
+                    LabeledContent("内核调频模式", value: telemetry.daily.modeName)
+                    LabeledContent("模式同步服务", value: telemetry.daily.serviceName)
+                    OPDBatterySettingsLink()
+                    Text("在系统电池设置中分别选择电池和接电时的能源模式，返回后核对上方的实际调频模式。服务安装状态仅表示文件是否齐全。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("设备控制") {
                 Toggle("手电筒", isOn: Binding(get: { telemetry.torch }, set: { telemetry.setAccessory("torch", $0) }))
                 Toggle("双击亮屏", isOn: Binding(get: { telemetry.doubleTap }, set: { telemetry.setAccessory("doubleTap", $0) }))

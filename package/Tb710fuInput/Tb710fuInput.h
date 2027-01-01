@@ -130,6 +130,8 @@ void tb710fu_pen_dock_off(void);
 int tb710fu_pogo_get(void);
 void tb710fu_pogo_set(int enabled);
 int tb710fu_pogo_attached_get(void);
+/* -1 unmapped, 0 inactive or waiting for sync, 1 current accessory synced. */
+int tb710fu_pogo_connected_get(void);
 
 /* COM5 diagnostic report for touch and hardware keys. */
 void tb710fu_input_report(void);

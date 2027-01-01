@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <string>
+#include <errno.h>
 #include <sys/sysctl.h>
 #include <vector>
 #include "TB710FUMotion.h"
@@ -1605,6 +1606,13 @@ static BOOL isLockScreenTypingKeyboard(IOHIDDeviceRef dev) {
 }
 
 static BOOL pogoKeyboardConnected(void) {
+    // Keep the on-screen keyboard available until the real UART handshake.
+    // Older kernels expose plug detect only.
+    int synced = 0;
+    size_t size = sizeof(synced);
+    if (!sysctlbyname("kern.tb710fu_pogo_connected", &synced, &size, nullptr, 0))
+        return size == sizeof(synced) && synced == 1;
+    if (errno != ENOENT) return NO;
     int attached = 0, enabled = 0;
     size_t n = sizeof(attached);
     BOOL pogo = !sysctlbyname("kern.tb710fu_pogo_attached", &attached, &n, nullptr, 0) && attached == 1;

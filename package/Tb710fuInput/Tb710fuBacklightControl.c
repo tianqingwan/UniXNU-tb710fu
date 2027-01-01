@@ -403,6 +403,19 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
 
+static int pogo_connected_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    const int val = tb710fu_pogo_connected_get();
+    return SYSCTL_OUT(req, &val, sizeof(val));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_connected,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pogo_connected_sysctl, "I", "TB710FU Pogo current session sync (1=ready 0=inactive -1=unmapped)");
+
 static int pogo_led_status_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

@@ -18,7 +18,7 @@ enum OPDControlCenterSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .overview: return "硬件总览"
+        case .overview: return "设备总览"
         case .touch:    return "触控与手势"
         case .pen:      return "手写笔"
         case .keyboard: return "虚拟键盘"
@@ -98,7 +98,7 @@ struct OPDMainWindowView: View {
 
     @ViewBuilder private var detail: some View {
         switch selection {
-        case .overview: OPDHardwareMonitorView(telemetry: telemetry)
+        case .overview: OPDHardwareMonitorView(telemetry: telemetry, kbd: kbd, selection: $selection)
         case .touch: OPDTouchSettingsView(store: store, kbd: kbd)
         case .pen: TBPenSettingsView(telemetry: telemetry)
         case .keyboard: OPDKeyboardSettingsView(store: store, kbd: kbd)
@@ -236,7 +236,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        win.title = "TB710FU 控制中心"
+        win.title = "小新 Pro GT 控制中心"
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 600, height: 480)
         win.delegate = self

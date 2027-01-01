@@ -17,6 +17,8 @@ private extension View {
 @available(macOS 26.0, *)
 struct OPDHardwareMonitorView: View {
     @ObservedObject var telemetry: OPDTelemetryStore
+    let kbd: OPDKeyboardController
+    @Binding var selection: OPDControlCenterSection
 
     @State private var hoveredTsensIdx: Int? = nil
 
@@ -31,6 +33,7 @@ struct OPDHardwareMonitorView: View {
                     kernelUnavailableBanner
                     tbNetworkCard
                 } else if s.tbPower {
+                    OPDDailyPanel(status: telemetry.daily, kbd: kbd, selection: $selection)
                     tbOverview
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 316), spacing: 12, alignment: .top)], spacing: 12) {
                         tbPowerCard

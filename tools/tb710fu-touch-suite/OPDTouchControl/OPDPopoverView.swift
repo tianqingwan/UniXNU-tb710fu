@@ -77,6 +77,8 @@ final class OPDTelemetryStore: ObservableObject {
     let bridge = OPDTelemetryBridge()
 
     @Published var sample: OPDCoreTelemetrySample = OPDCoreTelemetrySample()
+    @Published private(set) var daily = OPDDailyStatus()
+    private var readingDaily = false
     @Published var subsystems: [OPDSubsysEntry] = []
     @Published var history: [OPDTelemetryHistoryPoint] = []
     @Published var historyWindow: OPDHistoryWindow = .oneMin {
@@ -159,6 +161,7 @@ final class OPDTelemetryStore: ObservableObject {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.sample = s
+                if s.kernelAvailable && s.tbPower { self.refreshDailyIfVisible() }
                 if !subs.isEmpty || !self.subsystems.isEmpty { self.subsystems = subs }
                 if self.currentMode >= 2 {
                     // A sample queued before a fast dock edge can trail the
@@ -460,6 +463,27 @@ final class OPDTelemetryStore: ObservableObject {
         guard mainWindowCovered != covered else { return }
         mainWindowCovered = covered
         if mainWindowVisible { reconcilePolling() }
+    }
+
+    // Piggyback on the existing 1 Hz foreground samples. Never start a second
+    // timer or keep an IO request queue alive while covered, asleep or closed.
+    private var wantsDaily: Bool {
+        windowNeedsSamples && desktopSuspensions.isEmpty &&
+            (mainWindowSection == .overview || mainWindowSection == .power)
+    }
+
+    private func refreshDailyIfVisible() {
+        guard wantsDaily, !readingDaily else { return }
+        readingDaily = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let next = OPDDailyStatus.read()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.readingDaily = false
+                guard self.wantsDaily, self.daily != next else { return }
+                self.daily = next
+            }
+        }
     }
 
     func reconcilePolling() {
@@ -922,7 +946,7 @@ struct OPDPopoverView: View {
                 onDismiss()
                 onOpenMainWindow(.overview)
             } label: {
-                Label("完整面板…", systemImage: "gauge.with.dots.needle.67percent")
+                Label(s.tbPower ? "小新总览" : "完整面板…", systemImage: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 10.5, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
