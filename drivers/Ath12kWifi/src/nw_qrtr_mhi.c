@@ -22,8 +22,9 @@ static int xmit(void *ctx, const void *pkt, size_t len) {
   int rc = mhi_queue_buf(e->dev, DMA_TO_DEVICE, b, len, MHI_EOT);
   if (rc) lx_plat->dma_free(0, b, 0); return rc; }
 static int probe(struct mhi_device *d, const struct mhi_device_id *id) {
-  (void)id; g_ep.dev = d; g_ep.paused = false;
+  (void)id; g_ep.dev = d; g_ep.paused = true;
   int rc = mhi_prepare_for_transfer(d); if (rc) { lx_log(3, "qrtr: cannot start the IPCR channels: %d", rc); return rc; }
+  g_ep.paused = false; /* only now do we own a prepared pair of rings */
   for (int n = mhi_get_free_desc_count(d, DMA_FROM_DEVICE); n > 0; n--) {
     u64 bus; void *b = lx_plat->dma_alloc(d->mhi_cntrl->buffer_len, &bus); if (!b) { lx_log(3, "qrtr: out of memory"); return -ENOMEM; }
     rc = mhi_queue_buf(d, DMA_FROM_DEVICE, b, d->mhi_cntrl->buffer_len, MHI_EOT);
@@ -44,7 +45,9 @@ int nw_qrtr_mhi_pause(void) {
 int nw_qrtr_mhi_restart(void) {
   if (!g_ep.dev || !g_ep.paused) return -ENODEV;
   int rc = probe(g_ep.dev, NULL);
-  if (rc) {
+  /* mhi_prepare_for_transfer already unwinds partial channel setup.
+   * Only a failure posting buffers after a successful prepare is ours. */
+  if (rc && !g_ep.paused && g_ep.dev) {
     g_ep.paused = true;
     mhi_unprepare_from_transfer(g_ep.dev);
   }

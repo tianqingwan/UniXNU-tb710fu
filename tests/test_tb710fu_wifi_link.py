@@ -22,6 +22,7 @@ using wait_result_t = int;
 enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
        kMillisecondScale };
 uint64_t gWifiIdleEvent;
+uint64_t pBootNs() { return 1; }
 unsigned blocked, cleared, resumes, phase, parks;
 bool wakeDuringRegistration, scanning, failWait;
 uint32_t gWifiBurstWaits, gWifiQuietWaits, gWifiDarkWaits;

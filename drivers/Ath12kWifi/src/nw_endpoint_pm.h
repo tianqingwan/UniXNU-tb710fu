@@ -61,7 +61,8 @@ static int nw_pm_cfg(struct nw_wifi_pm *pm, bool first, u32 *cmd) {
   return bar == pm->bar ? 0 : -EIO;
 }
 
-int nw_wifi_pm_suspend(struct nw_wifi_pm *pm, uint32_t request, int (*valid)(uint32_t)) {
+int nw_wifi_pm_suspend(struct nw_wifi_pm *pm, uint32_t request, int (*valid)(uint32_t),
+                       int (*retained)(void)) {
   struct ath12k_base *ab = nw_pm_base();
   u32 cmd;
   if (!ab || !nw_pm_online(ab) || !nw_wifi_radio_applied(0) || nw_mainline_pending() ||
@@ -85,14 +86,14 @@ int nw_wifi_pm_suspend(struct nw_wifi_pm *pm, uint32_t request, int (*valid)(uin
   pm->steps |= NW_PM_STOPPED;
   /* Expire remote services so a fresh NEW_SERVER can trigger QMI FW_READY. */
   nw_qrtr_endpoint_down();
-  if (nw_pm_cfg(pm, false, &cmd) || (pm->msi & PCI_MSI_FLAGS_ENABLE) ||
+  if (!retained() || nw_pm_cfg(pm, false, &cmd) || (pm->msi & PCI_MSI_FLAGS_ENABLE) ||
       cmd != pm->command || nw_board->cfg_write(PCI_COMMAND, 4, cmd & ~4u))
     return -EIO;
-  if (nw_pm_cfg(pm, false, &cmd) || cmd != (pm->command & ~4u)) return -EIO;
+  if (!retained() || nw_pm_cfg(pm, false, &cmd) || cmd != (pm->command & ~4u)) return -EIO;
   pm->steps |= NW_PM_BME_OFF;
   for (unsigned i = 0; i < 50; i++) {
     /* PCIe Device Status, Transactions Pending. */
-    if (nw_board->cfg_read(0x8000000a, 2, &pm->pending) || pm->pending == 0xffff)
+    if (!retained() || nw_board->cfg_read(0x8000000a, 2, &pm->pending) || pm->pending == 0xffff)
       return -EIO;
     if (!(pm->pending & 0x20u)) return valid(request) ? 0 : -EBUSY;
     lx_idle(1);
@@ -100,7 +101,7 @@ int nw_wifi_pm_suspend(struct nw_wifi_pm *pm, uint32_t request, int (*valid)(uin
   return -ETIMEDOUT;
 }
 
-int nw_wifi_pm_resume(struct nw_wifi_pm *pm) {
+static int nw_pm_restart(struct nw_wifi_pm *pm, int (*retained)(void)) {
   if (!(pm->steps & NW_PM_TX)) return 0;
   struct ath12k_base *ab = nw_pm_base();
   if (!ab) return -ENODEV;
@@ -130,9 +131,28 @@ int nw_wifi_pm_resume(struct nw_wifi_pm *pm) {
   rc = ath12k_core_resume(ab);
   if (rc) return rc;
   pm->steps |= NW_PM_RESTARTED;
-  if (ab != nw_pm_base() || !nw_pm_online(ab) || nw_pm_cfg(pm, false, &cmd) ||
+  if (ab != nw_pm_base() || !nw_pm_online(ab) || !retained() || nw_pm_cfg(pm, false, &cmd) ||
       cmd != pm->command || !(pm->msi & PCI_MSI_FLAGS_ENABLE)) return -EIO;
   pm->steps |= NW_PM_RESTORED;
   return 0;
+}
+
+int nw_wifi_pm_resume(struct nw_wifi_pm *pm, int (*retained)(void)) {
+  if (!retained()) return -EIO;
+  int rc = nw_pm_restart(pm, retained);
+  if (!rc || !(pm->steps & NW_PM_STOPPED)) return rc;
+  /* The root and mappings may have been lost during firmware restart.
+   * Check again before CFG0. Leave all mappings and buffers pinned.
+   * Do not assume an attempted BME write succeeded or failed. */
+  u32 cmd;
+  if (retained() && !nw_pm_cfg(pm, false, &cmd) &&
+      (cmd & ~4u) == (pm->command & ~4u)) {
+    if (cmd & 4u) {
+      if (nw_board->cfg_write(PCI_COMMAND, 4, cmd & ~4u) || !retained() ||
+          nw_pm_cfg(pm, false, &cmd)) return rc;
+    }
+    if (cmd == (pm->command & ~4u)) pm->steps |= NW_PM_FENCED;
+  }
+  return rc;
 }
 #endif

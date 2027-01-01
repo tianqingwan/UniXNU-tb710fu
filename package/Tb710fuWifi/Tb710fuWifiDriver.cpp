@@ -115,10 +115,30 @@ static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sy
 
 // One worker owns endpoint MMIO. XNU PM, sysctl and the masked LPM gate
 // exchange only bounded snapshots and a generation-specific request.
+namespace { uint64_t pBootNs(void); }
 static uint32_t gSleepGeneration;
 static uint32_t gSleepAck;
 static uint32_t gSleepArmed, gSleepTimeout, gSleepOnline, gSleepFatal;
 static int gWifiSleepMode; // persistent mode 0 or 1
+static uint64_t gSleepBookingNs;
+static constexpr uint64_t kWifiTrialNs = 60000000000ull;
+
+// The continuous clock includes time spent asleep. Both status readers,
+// the masked admission check and the worker use the same expiry rule.
+// No stale ticket can become actionable if the clock later recovers.
+static uint32_t wifiTrialTicket(uint32_t gen, bool consume)
+{
+    uint32_t target = gen | 1u;
+    if (__atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE) != target) return 0;
+    const uint64_t then = __atomic_load_n(&gSleepBookingNs, __ATOMIC_ACQUIRE);
+    const uint64_t now = pBootNs();
+    const bool live = then && now >= then && now - then < kWifiTrialNs;
+    if (consume || !live) {
+        if (!__atomic_compare_exchange_n(&gSleepArmed, &target, 0u, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    } else if (__atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE) != target) return 0;
+    return live ? target : 0;
+}
 struct WifiPmState {
     uint32_t request, mode, phase, steps, msi, pending, duration;
     int park, restore;
@@ -169,7 +189,7 @@ extern "C" int tb710fu_wifi_sleep_ready(void)
         // An idle or unregistered adapter has no outstanding sleep request.
         // A one-shot request may never silently fall back to an ordinary cycle.
         return (s.phase == 0 || s.phase == 4) &&
-               __atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE) != request + 1u &&
+               !wifiTrialTicket(request, false) &&
                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request;
     }
     return __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request &&
@@ -182,7 +202,7 @@ extern "C" int tb710fu_wifi_sleep_ready(void)
 static int wifi_sleep_mode_sysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
     const uint32_t gen = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
-    int val = (!(gen & 1u) && __atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE) == gen + 1u)
+    int val = wifiTrialTicket(gen, false)
         ? 2 : __atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE);
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
@@ -191,6 +211,9 @@ static int wifi_sleep_mode_sysctl(struct sysctl_oid *oid, void *, int, struct sy
     if (val == 2) {
         if (!__atomic_load_n(&gSleepOnline, __ATOMIC_ACQUIRE)) return ENXIO;
         if (!tb710fu_wifi_sleep_ready()) return EBUSY;
+        const uint64_t booked = pBootNs();
+        if (!booked) return EIO;
+        __atomic_store_n(&gSleepBookingNs, booked, __ATOMIC_RELEASE);
         __atomic_store_n(&gSleepArmed, gen + 1u, __ATOMIC_RELEASE);
         // If the notice raced the write, retract an unconsumed ticket.
         uint32_t armed = gen + 1u;
@@ -208,14 +231,14 @@ static int wifi_sleep_status(struct sysctl_oid *, void *, int, struct sysctl_req
 {
     WifiPmState s = {};
     if (!wifiSnapshot(s)) return EBUSY;
+    const uint32_t gen = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
     char text[320];
     int len = snprintf(text, sizeof(text),
         "v=1 gen=%u ack=%u timeout=%u armed=%u online=%u request=%u mode=%u phase=%u "
         "steps=%u msi=%u pending=%u park=%d restore=%d ms=%u fatal=%d",
-        __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE),
+        gen, __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gSleepTimeout, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&gSleepArmed, __ATOMIC_ACQUIRE),
+        wifiTrialTicket(gen, false),
         __atomic_load_n(&gSleepOnline, __ATOMIC_ACQUIRE),
         s.request, s.mode, s.phase, s.steps, s.msi, s.pending,
         s.park, s.restore, s.duration, tb710fu_wifi_sleep_fault());
@@ -229,7 +252,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_status,
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_mode,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    nullptr, 0, wifi_sleep_mode_sysctl, "I", "Wi-Fi sleep: 0=radio off, 1=keep, 2=one endpoint trial");
+    nullptr, 0, wifi_sleep_mode_sysctl, "I", "Wi-Fi sleep: 0=radio off, 1=keep, 2=one endpoint trial within 60s");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_region_preference,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -1943,11 +1966,11 @@ static bool wifiRootRetained()
            (gWifi.pci.cfg[TB710FU_WIFI_PCI_BAR0 >> 2] & ~15u) == (uint32_t)gWifi.pci.bar0;
 }
 
+static int wifiDmaRetained(void) { return wifiRootRetained() ? 1 : 0; }
+
 static void wifiWorkerStandby(uint32_t request)
 {
-    uint32_t armed = request;
-    const bool trial = __atomic_compare_exchange_n(&gSleepArmed, &armed, 0u, false,
-                                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    const bool trial = wifiTrialTicket(request, true) != 0;
     const uint32_t mode = trial ? 2u : (uint32_t)__atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE);
     WifiPmState s = {};
     s.request = request; s.mode = mode; s.phase = 1;
@@ -1956,14 +1979,14 @@ static void wifiWorkerStandby(uint32_t request)
     const uint64_t start = pNow();
     if (mode != 1) s.park = sheng_wifi_system_power(false);
     if (!s.park && trial)
-        s.park = wifiRootRetained() ? nw_wifi_pm_suspend(&pm, request, wifiRequestLive) : -EIO;
+        s.park = wifiRootRetained() ? nw_wifi_pm_suspend(&pm, request, wifiRequestLive, wifiDmaRetained) : -EIO;
     if (!s.park && !wifiRequestLive(request)) s.park = -ECANCELED;
     s.steps = pm.steps; s.msi = pm.msi; s.pending = pm.pending;
     s.duration = (uint32_t)(pNow() - start);
     // Undo partial work immediately. No register access by the notifier,
     // even when its deadline expires while a Linux completion is pending.
     if (s.park && pm.steps) {
-        s.restore = wifiRootRetained() ? nw_wifi_pm_resume(&pm) : -EIO;
+        s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
@@ -1985,7 +2008,7 @@ static void wifiWorkerStandby(uint32_t request)
     // Restore on wake AND cancellation, including a new WillSleep which
     // overtook the previous wake. Never hand an old HIF to a new generation.
     if (!s.park && trial) {
-        s.restore = wifiRootRetained() ? nw_wifi_pm_resume(&pm) : -EIO;
+        s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
