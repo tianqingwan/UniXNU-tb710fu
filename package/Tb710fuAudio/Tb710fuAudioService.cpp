@@ -278,6 +278,7 @@ int Tb710fuAudioDevice::setVolume(int32_t db)
     if (db > 0) db = 0;
     if (db < -96) db = -96;
     IOLockLock(stateLock);
+    if (graph.sleeping) { IOLockUnlock(stateLock); return -1; }
     volumeDb = db;
     if (options.ampVolume) {
         for (uint32_t i = 0; i < kAmpCount; ++i) {
@@ -293,6 +294,7 @@ int Tb710fuAudioDevice::setVolume(int32_t db)
 int Tb710fuAudioDevice::setMute(uint32_t mute)
 {
     IOLockLock(stateLock);
+    if (graph.sleeping) { IOLockUnlock(stateLock); return -1; }
     muted = mute ? 1u : 0u;
     if (options.ampMute) {
         for (uint32_t i = 0; i < kAmpCount; ++i) {
@@ -310,7 +312,7 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
     IOLockLock(stateLock);
     // The user client only records a successful Start. A rejected Start
     // may never be followed by a matching Stop, even on client close.
-    if (on && (graph.step != Tb710fuGraphRunning || !linkReady())) {
+    if (on && (graph.sleeping || graph.step != Tb710fuGraphRunning || !linkReady())) {
         IOLockUnlock(stateLock);
         return -1;
     }
@@ -341,7 +343,7 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
 {
     if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader || !playbackMap) return -1;
     IOLockLock(stateLock);
-    if (graph.step != Tb710fuGraphRunning || !graph.handle || !linkReady()) {
+    if (graph.sleeping || graph.step != Tb710fuGraphRunning || !graph.handle || !linkReady()) {
         IOLockUnlock(stateLock);
         return -1;
     }
@@ -386,7 +388,7 @@ int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
 {
     if (chunk >= TB710FU_AUDIO_CHUNKS || !sharedHeader) return -1;
     IOLockLock(stateLock);
-    if (graph.step != Tb710fuGraphRunning || !options.enableCapture || !linkReady()) {
+    if (graph.sleeping || graph.step != Tb710fuGraphRunning || !options.enableCapture || !linkReady()) {
         IOLockUnlock(stateLock);
         return -1;
     }
@@ -404,16 +406,43 @@ extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 
 static Tb710fuAudioDevice *gAudioDevice = nullptr;
 
+// Published by the blocking PM callback. 1 = no graph, 2 = all required
+// packets enqueued locally for this GLINK epoch. Neither is an ADSP ACK.
+static uint32_t gAudioParked, gAudioGraphStarting, gAudioParkEpoch;
+
+extern "C" int tb710fu_audio_sleep_fault(void)
+{
+    auto *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    return dev && __atomic_load_n(&dev->sleepRecoveryFault, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_audio_sleep_ready(void)
+{
+    const unsigned state = __atomic_load_n(&gAudioParked, __ATOMIC_ACQUIRE);
+    if (!state || __atomic_load_n(&gAudioGraphStarting, __ATOMIC_ACQUIRE)) return 0;
+    auto *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (state == 1u) return !dev || dev->options.stage < Tb710fuAudioGraphOpen;
+    return dev && __atomic_load_n(&dev->linkUp, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&dev->linkEpoch, __ATOMIC_ACQUIRE) ==
+               __atomic_load_n(&gAudioParkEpoch, __ATOMIC_ACQUIRE);
+}
+
 extern "C" void tb710fu_audio_sleep_suspend(void)
 {
-    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
-    if (dev) dev->sleepSuspend();
+    __atomic_store_n(&gAudioParked, 0u, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gAudioGraphStarting, __ATOMIC_ACQUIRE)) return;
+    auto *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    const unsigned state = dev ? dev->sleepSuspend() : 1u;
+    if (dev && state == 2u)
+        __atomic_store_n(&gAudioParkEpoch, dev->graphLinkEpoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudioParked, state, __ATOMIC_RELEASE);
 }
 
 extern "C" void tb710fu_audio_sleep_resume(void)
 {
-    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
-    if (dev) dev->sleepResume();
+    __atomic_store_n(&gAudioParked, 0u, __ATOMIC_RELEASE);
+    auto *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (dev && !__atomic_load_n(&gAudioGraphStarting, __ATOMIC_ACQUIRE)) dev->sleepResume();
 }
 
 static void startStreamingAudio(void *context, wait_result_t)
@@ -429,6 +458,7 @@ static void startStreamingAudio(void *context, wait_result_t)
     const bool ready = !tb710fu_cdc_smmu_settled || tb710fu_cdc_smmu_settled();
     if (!device->startGraph(ready))
         printf("TB710FU audio: ADSP graph setup failed\n");
+    __atomic_store_n(&gAudioGraphStarting, 0u, __ATOMIC_RELEASE);
     device->registerService();
     device->release();
 }
@@ -441,6 +471,8 @@ extern "C" void tb710fu_audio_start(void)
         printf("TB710FU audio: not requested (add audio=1..4)\n");
         return;
     }
+    if (stage >= Tb710fuAudioGraphOpen)
+        __atomic_store_n(&gAudioGraphStarting, 1u, __ATOMIC_RELEASE);
     gTextLock = IOLockAlloc();
     Tb710fuAudioDevice *device = OSTypeAlloc(Tb710fuAudioDevice);
     if (!device || !device->init()) {
@@ -457,6 +489,8 @@ extern "C" void tb710fu_audio_start(void)
         return;
     }
     __atomic_store_n(&gAudioDevice, device, __ATOMIC_RELEASE);
+    if (device->options.stage != Tb710fuAudioStreaming)
+        __atomic_store_n(&gAudioGraphStarting, 0u, __ATOMIC_RELEASE);
     if (device->options.stage == Tb710fuAudioStreaming) {
         // The ACF can come from the boot addon. Do amplifier setup above,
         // before launchd releases it, and leave the DSP DMA work to this thread.
@@ -467,6 +501,7 @@ extern "C" void tb710fu_audio_start(void)
         }
         printf("TB710FU audio: could not start streaming worker\n");
         device->startGraph(false);
+        __atomic_store_n(&gAudioGraphStarting, 0u, __ATOMIC_RELEASE);
     }
     device->registerService();
     device->release();   // the platform's attachment keeps it

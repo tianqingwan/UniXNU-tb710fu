@@ -324,7 +324,7 @@ default = "3"
 driver = "Tb710fuSleepLpm.cpp"
 layer = "L1.5"
 diagnostic = false
-description = "Default SM8650 Gunyah PSCI standby depth (0=WFI, 1=Core-C4, 2=Cluster-D4, 3=Cluster-E3 LLCC-off)."
+description = "Default coordinated E3 (0=WFI, 1=C4, 2=D4, 3=E3). A timed trial overrides one transition. Failed checks retain WFI."
 
 [[bootarg]]
 name = "tb710fu-touch"

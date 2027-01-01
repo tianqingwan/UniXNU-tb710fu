@@ -55,10 +55,11 @@
 - **SoC Scheduling, Memory & Thermal (`R1`–`R3`, `pl319`–`pl321`, `pl325k`)**: 4-cluster Edge topology, CLPC-lite `sched_perfcontrol`, LLCC CPUSS SCID 1, BWMON-LLCC/DDR memlat, GPU ACD, smooth CPU thermal taper, GPU OPP cap at 903 MHz (`pl325k` hardware bin ceiling), and lock-window FUS wake deferral (`56ff922`).
 - **Clean-Room Governance (2026-12-25)**: Split XNU patches into L1 `patches/xnu/core/` (`13/15`) + L1.5 `patches/xnu/platform/` (`31`); `manifests/bootargs.toml` bidirectional validator passing.
 
-## PL377 · isolated e01cf32 upstream power integration
-- Hardware sleep first. Keep PL376 at 120bb74 as a separate control. PL377 uses native upstream E3/OSI, PMIC 513, UFS, audio and DDR coordination with explicit error unwind and the previous CPU, GPU policy table.
-- Keep the board firmware allowlist, boot B success marker, paired RPMh and boot CPU records. PL377 wake views use schema 2, with a single upstream IRQ owner. Verify actual recovery and residency independently.
-- Local candidate only. No target boot or power claim.
+## PL378 · coordinated E3 and recovery
+- Local branch from PL377 (8c387ff, board reference e01cf32). PL377 booted on slot B, but the E3 run ended without a same-boot final sample. The later overnight incident was a different session.
+- E3 is the default. Check paired DSI, A750, audio and CPU readiness, verified PON, storage, OSI and the tier-specific RPMh votes before entry. Retain WFI fallback and one-shot timed controls.
+- First hardware objective is a matching reset-vector return and power-down delta. Evaluate APSS, ADSP, CXSD, DDR and AOSD separately. See [PL378](docs/PL378_RECOVERY.md).
+- Host validation only. No PL378 native build, target boot, wake or power claim.
 
 ## Open Items
 

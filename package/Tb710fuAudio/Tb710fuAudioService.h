@@ -169,11 +169,14 @@ public:
     uint32_t micClockReady = 0;
     uint32_t micClockRefusal = 0;
     uint32_t captureDrops = 0;
-    uint32_t audioSleeping = 0;
+    struct {
+        uint32_t needed, queued, amps;
+    } sleepPlan = {};
+    uint32_t sleepRecoveryFault = 0;
     bool ioAudioFamily = false;   // looked up by name at start; never a link symbol
 
     bool setup();
-    void sleepSuspend();
+    unsigned sleepSuspend();
     void sleepResume();
     bool bringUpI2c();
     bool bringUpAmps();
@@ -181,7 +184,7 @@ public:
     bool loadAcf();
     bool bringUpGraph();
     void requestSpeakerClock();
-    void requestMicClocks();
+    void requestMicClocks(uint32_t mask = 7u);
     void initMicHardware();
     void pumpCaptureReads(uint64_t now);
     bool startGraph(bool allowStreaming);

@@ -171,7 +171,7 @@ RAM-only profiles must retain their own storage policy.
 | `tb710fu-otg-usb3` | `u32` | `8` | L1.5 | no | `Tb710fuOtg` | USB 3.0 5 Gbps QMP PHY + xHCI mode (8 = SuperSpeed, 0 = USB2 fallback). |
 | `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
 | `tb710fu-rpmh-stats` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | 1 opts into read-only TB710FU RPMh sleep stats. Boot CPU wait diagnostics run independently. |
-| `tb710fu-sleep-depth` | `u32` | `3` | L1.5 | no | `Tb710fuSleepLpm.cpp` | Default SM8650 Gunyah PSCI standby depth (0=WFI, 1=Core-C4, 2=Cluster-D4, 3=Cluster-E3 LLCC-off). |
+| `tb710fu-sleep-depth` | `u32` | `3` | L1.5 | no | `Tb710fuSleepLpm.cpp` | Default coordinated E3 (0=WFI, 1=C4, 2=D4, 3=E3). A timed trial overrides one transition. Failed checks retain WFI. |
 | `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
 | `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |
 | `tb710fu-touch-hz` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Override continuous drag pacing at 30 to 240 Hz. Zero selects 60 Hz at GPU load of at least 15% and otherwise follows panel refresh up to 120 Hz. Contact transitions remain immediate. |

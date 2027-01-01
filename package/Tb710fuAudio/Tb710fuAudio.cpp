@@ -603,12 +603,13 @@ static void micDelayUs(uint32_t us)
     else IODelay(us);
 }
 
-void Tb710fuAudioDevice::requestMicClocks()
+void Tb710fuAudioDevice::requestMicClocks(uint32_t mask)
 {
     if (micClockSent || !options.enableCapture) return;
     uint8_t packet[kMessage];
     const uint32_t votes[2] = {TB710FU_AR_HW_MACRO, TB710FU_AR_HW_DCODEC};
     for (unsigned i = 0; i < 2u; ++i) {
+        if (!(mask & (1u << i))) continue;
         const uint32_t token = graph.gpr.next_token + 1u;
         const uint32_t bytes = tb710fu_ar_prm_vote(packet, sizeof packet, &graph.gpr, token, votes[i], 1);
         if (bytes) {
@@ -620,7 +621,7 @@ void Tb710fuAudioDevice::requestMicClocks()
     const uint32_t token = graph.gpr.next_token + 1u;
     const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, token,
                                                 TB710FU_AR_CLK_TX_CORE_MCLK, 19200000u);
-    if (bytes) {
+    if ((mask & 4u) && bytes) {
         graph.gpr.next_token = token;
         graph.gpr.sent++;
         if (!pushPacket(packet, bytes)) micClockTokens[2] = token;
@@ -1119,129 +1120,168 @@ void Tb710fuAudioDevice::serviceRing()
     }
 }
 
-void Tb710fuAudioDevice::sleepSuspend()
+namespace {
+// Bits 0..3 are APM subgraphs, bit 4 is speaker BCLK. Bits 5..7
+// correspond to the same MACRO, DCODEC, MCLK indices as micClockTokens.
+constexpr uint32_t parkGroups[] = {TB710FU_AR_SG_PLAY, TB710FU_AR_SG_SPEAKER,
+                                   TB710FU_AR_SG_CAPTURE, TB710FU_AR_SG_MIC};
+constexpr unsigned parkBclk = 1u << 4;
+constexpr unsigned parkMic = 5u;
+}
+
+unsigned Tb710fuAudioDevice::sleepSuspend()
 {
-    if (!stateLock) return;
+    if (!stateLock) return 0;
     IOLockLock(stateLock);
-    if (audioSleeping || stage < Tb710fuAudioGraphOpen || graph.step != Tb710fuGraphRunning || !linkReady()) {
+    if (graph.sleeping || __atomic_load_n(&sleepRecoveryFault, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(stateLock);
-        return;
+        return 0;
     }
-    audioSleeping = 1u;
-    if (ringLock) {
-        IOSimpleLockLock(ringLock);
-        idleArmed = false;
-        IOSimpleLockUnlock(ringLock);
+    if (stage < Tb710fuAudioGraphOpen) {
+        const bool inactive = options.stage < Tb710fuAudioGraphOpen && !link && !streamMask &&
+            !graph.waiting && !graph.data_count && !graph.handle && !speakerClockToken && !micClockSent;
+        IOLockUnlock(stateLock);
+        return inactive ? 1u : 0u;
     }
+    if (graph.step != Tb710fuGraphRunning || graph.waiting || !linkReady()) {
+        IOLockUnlock(stateLock);
+        return 0;
+    }
+    sleepPlan = {};
+    graph.sleeping = 1u;
+    IOSimpleLockLock(ringLock);
+    idleArmed = false;
+    IOSimpleLockUnlock(ringLock);
     if (tick) tick->cancelTimeout();
-    for (auto &part : amp) {
-        if (part.present && part.pairs && !part.pair_errors) {
+    // A quiet HAL can still own DMA periods. Drain only real completions.
+    // Never fabricate a completion or drop a period's ownership on timeout.
+    for (unsigned n = 0; n < 10 && graph.data_count && linkReady(); ++n) {
+        serviceRing();
+        if (graph.data_count) IOSleep(4);
+    }
+    if (linkReady()) serviceRing();
+    if (!linkReady() || graph.step != Tb710fuGraphRunning || graph.waiting || graph.data_count) {
+        IOLockUnlock(stateLock);
+        return 0;
+    }
+    sleepPlan.needed = options.enableCapture ? 15u : 3u;
+    if (speakerClockToken) sleepPlan.needed |= parkBclk;
+    if (micClockSent) {
+        for (unsigned i = 0; i < 3; ++i)
+            if (micClockTokens[i]) sleepPlan.needed |= 1u << (parkMic + i);
+    }
+    bool ok = true;
+    for (unsigned i = 0; i < kAmpCount; ++i) {
+        auto &part = amp[i];
+        if (part.present && part.pairs && !part.pair_errors && !part.muted) {
             i2c.geni.address = part.address;
-            (void)tb710fu_amp_mute(&part, 1);
+            if (tb710fu_amp_mute(&part, 1)) ok = false;
+            else sleepPlan.amps |= 1u << i;
         }
     }
     uint8_t packet[kMessage];
-    auto sendGraphOp = [&](uint32_t op, uint32_t sg) {
-        const uint32_t tok = ++graph.gpr.next_token;
-        const uint32_t bytes = tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok, op, sg);
-        if (bytes) {
-            graph.gpr.sent++;
-            (void)pushPacket(packet, bytes);
-        }
+    auto submit = [&](unsigned bit, uint32_t bytes) {
+        // A zero return from pushPacket means queued on the local transport, not DSP acceptance.
+        if (!bytes || pushPacket(packet, bytes) != 0) return false;
+        ++graph.gpr.sent;
+        sleepPlan.queued |= bit;
+        return true;
     };
-    sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_PLAY);
-    sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_SPEAKER);
-    if (options.enableCapture) {
-        sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_CAPTURE);
-        sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_MIC);
+    for (unsigned i = 0; ok && i < 4; ++i) {
+        if (!(sleepPlan.needed & (1u << i))) continue;
+        const auto tok = ++graph.gpr.next_token;
+        ok = submit(1u << i, tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok,
+                                                      TB710FU_AR_OP_GRAPH_STOP, parkGroups[i]));
     }
-    if (speakerClockToken) {
+    if (ok && (sleepPlan.needed & parkBclk)) {
         const uint32_t clock = graphConfig.tdm.use_tdm ? TB710FU_AR_CLK_SEC_TDM_IBIT : TB710FU_AR_CLK_SEC_I2S_IBIT;
-        const uint32_t tok = ++graph.gpr.next_token;
-        const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tok, clock, 0u);
-        if (bytes) {
-            graph.gpr.sent++;
-            (void)pushPacket(packet, bytes);
-        }
-        speakerClockToken = 0u;
+        const auto tok = ++graph.gpr.next_token;
+        ok = submit(parkBclk, tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tok, clock, 0u));
+        if (ok) speakerClockToken = 0u;
     }
-    if (micClockSent) {
-        const uint32_t tokM = ++graph.gpr.next_token;
-        const uint32_t bytesM = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tokM,
-                                                     TB710FU_AR_CLK_TX_CORE_MCLK, 0u);
-        if (bytesM) {
-            graph.gpr.sent++;
-            (void)pushPacket(packet, bytesM);
+    const uint32_t votes[] = {TB710FU_AR_HW_MACRO, TB710FU_AR_HW_DCODEC};
+    for (unsigned n = 3; ok && n; --n) {
+        const unsigned i = n - 1, bit = 1u << (parkMic + i);
+        if (!(sleepPlan.needed & bit)) continue;
+        const auto tok = ++graph.gpr.next_token;
+        const auto bytes = i == 2 ?
+            tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tok, TB710FU_AR_CLK_TX_CORE_MCLK, 0u) :
+            tb710fu_ar_prm_vote(packet, sizeof packet, &graph.gpr, tok, votes[i], 0);
+        ok = submit(bit, bytes);
+        if (ok) {
+            micClockTokens[i] = 0u;
+            micClockReady &= ~(1u << i);
+            micClockSent = 0u;
         }
-        const uint32_t votes[2] = {TB710FU_AR_HW_DCODEC, TB710FU_AR_HW_MACRO};
-        for (unsigned i = 0u; i < 2u; ++i) {
-            const uint32_t tok = ++graph.gpr.next_token;
-            const uint32_t bytes = tb710fu_ar_prm_vote(packet, sizeof packet, &graph.gpr, tok, votes[i], 0);
-            if (bytes) {
-                graph.gpr.sent++;
-                (void)pushPacket(packet, bytes);
-            }
-        }
-        micClockSent = 0u;
-        micClockReady = 0u;
     }
+    // Keep the original response window. The GLINK callbacks take ringLock
+    // alone. The HAL must not submit new data between this drain and restore.
+    if (sleepPlan.queued) IOSleep(60);
+    if (linkReady()) serviceRing();
+    ok = ok && sleepPlan.queued == sleepPlan.needed && linkReady() &&
+         graph.step == Tb710fuGraphRunning && !graph.waiting && !graph.data_count;
+    printf("TB710FU audio: sleep queued=%x required=%x local_ready=%u\n",
+           sleepPlan.queued, sleepPlan.needed, unsigned(ok));
     IOLockUnlock(stateLock);
-    /* Give ADSP up to 60 ms to drain STOP/PRM_RELEASE responses before masked standby. */
-    IOSleep(60);
-    IOLockLock(stateLock);
-    serviceRing();
-    IOLockUnlock(stateLock);
-    printf("TB710FU audio: standby parked (APM STOP + PRM clocks released)\n");
+    return ok ? 2u : 0u;
 }
 
 void Tb710fuAudioDevice::sleepResume()
 {
     if (!stateLock) return;
     IOLockLock(stateLock);
-    if (!audioSleeping) {
+    if (!graph.sleeping || __atomic_load_n(&sleepRecoveryFault, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(stateLock);
         return;
     }
-    audioSleeping = 0u;
-    if (linkReady() && graph.step == Tb710fuGraphRunning) {
-        if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u && !speakerClockToken)
-            requestSpeakerClock();
-        if (options.enableCapture && !micClockSent)
-            requestMicClocks();
-        uint8_t packet[kMessage];
-        auto sendGraphOp = [&](uint32_t op, uint32_t sg) {
-            const uint32_t tok = ++graph.gpr.next_token;
-            const uint32_t bytes = tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok, op, sg);
-            if (bytes) {
-                graph.gpr.sent++;
-                (void)pushPacket(packet, bytes);
-            }
-        };
-        sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_SPEAKER);
-        sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_PLAY);
-        sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_SPEAKER);
-        sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_PLAY);
-        if (options.enableCapture) {
-            sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_MIC);
-            sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_CAPTURE);
-            sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_MIC);
-            sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_CAPTURE);
-        }
-        for (auto &part : amp) {
-            if (part.present && part.pairs && !part.pair_errors) {
-                part.output_enabled = 0u;
-                if (!muted) {
-                    i2c.geni.address = part.address;
-                    (void)tb710fu_amp_mute(&part, 0);
-                }
+    const auto queued = sleepPlan.queued;
+    bool ok = !queued || (linkReady() && graph.step == Tb710fuGraphRunning);
+    if (ok && (queued & parkBclk)) {
+        requestSpeakerClock();
+        ok = speakerClockToken != 0;
+    }
+    const unsigned mic = queued >> parkMic;
+    if (mic && linkReady() && graph.step == Tb710fuGraphRunning) {
+        requestMicClocks(mic);
+        for (unsigned i = 0; i < 3; ++i)
+            if ((mic & (1u << i)) && !micClockTokens[i]) ok = false;
+    }
+    uint8_t packet[kMessage];
+    // Restore only groups whose STOP was actually queued, in endpoint-first
+    // order. Never START after a missing clock or a failed PREPARE.
+    for (unsigned pair = 0; ok && pair < 4; pair += 2) {
+        for (unsigned action = 0; ok && action < 2; ++action) {
+            const uint32_t op = action ? TB710FU_AR_OP_GRAPH_START : TB710FU_AR_OP_GRAPH_PREPARE;
+            for (unsigned n = 0; ok && n < 2; ++n) {
+                const unsigned i = pair + 1 - n;
+                if (!(queued & (1u << i))) continue;
+                const auto tok = ++graph.gpr.next_token;
+                const auto bytes = tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok, op, parkGroups[i]);
+                ok = bytes && !pushPacket(packet, bytes);
+                if (ok) ++graph.gpr.sent;
             }
         }
+    }
+    if (queued && !linkReady()) ok = false;
+    if (ok) {
+        for (unsigned i = 0; i < kAmpCount; ++i) {
+            if (!(sleepPlan.amps & (1u << i))) continue;
+            amp[i].output_enabled = 0u;
+            if (!muted) {
+                i2c.geni.address = amp[i].address;
+                if (tb710fu_amp_mute(&amp[i], 0)) ok = false;
+            }
+        }
+    }
+    if (!ok) __atomic_store_n(&sleepRecoveryFault, 1u, __ATOMIC_RELEASE);
+    if (ok) {
+        graph.sleeping = 0u;
         ampEnableAttempts = 0u;
         ampEnableAfterUs = 0u;
+        startActiveTick();
     }
-    startActiveTick();
+    printf("TB710FU audio: resume after queued=%x local_ok=%u\n", queued, unsigned(ok));
     IOLockUnlock(stateLock);
-    printf("TB710FU audio: standby resumed (APM START + PRM clocks restored)\n");
 }
 
 // Both scheduling paths hold stateLock. Publish the idle decision under
@@ -1289,7 +1329,7 @@ void Tb710fuAudioDevice::tickOnce(IOTimerEventSource *sender)
     const uint64_t now = nowUs();
     uint32_t reachedStage = Tb710fuAudioOff;
     IOLockLock(stateLock);
-    if (audioSleeping) {
+    if (graph.sleeping) {
         IOLockUnlock(stateLock);
         return;
     }

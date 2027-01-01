@@ -104,6 +104,7 @@ typedef struct {
     uint32_t discard_reads;     /* pre-stop requests remain owned until READ_DONE */
     uint32_t discard_completed;
     uint32_t data_count;        /* commands in flight */
+    uint32_t sleeping;          /* stateLock: block HAL and tick submissions while parked */
     uint64_t data_address;      /* the oldest outstanding command, for the failure report */
     uint32_t data_bytes;
     int data_completion;

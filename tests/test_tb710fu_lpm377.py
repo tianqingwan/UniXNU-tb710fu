@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Exercise the production LPM owner with synthetic MMIO, no device access."""
 import os
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -15,11 +16,18 @@ PRELUDE = r"""
 #include <cerrno>
 #include <cassert>
 #include "Tb710fuA750/QcomRpmh.h"
+#include "Tb710fuSleepResidency.h"
+#include "Tb710fuWakeRoutes.h"
+struct IOLock { bool held; };
+IOLock *IOLockAlloc(){static IOLock gate{};return &gate;}
+void IOLockLock(IOLock *p){assert(!p->held);p->held=true;}
+void IOLockUnlock(IOLock *p){assert(p->held);p->held=false;}
 #define SYSCTL_PROC(...)
 struct sysctl_req { int *newptr; size_t newlen; char text[1024]; };
 struct sysctl_oid {};
+int readValue;
 int sysctl_handle_int(sysctl_oid *,void *v,int,sysctl_req *r){
- if(r->newptr)memcpy(v,r->newptr,4);
+ if(r->newptr)memcpy(v,r->newptr,4);else memcpy(&readValue,v,4);
  return 0;
 }
 int SYSCTL_OUT(sysctl_req *r,const char *buf,size_t size){
@@ -42,8 +50,10 @@ uint32_t smem[8],seconds,spi,blocks,osc,exits,parks,mode;
 bool cpuReady=true, peer=false, failOsiRestore=false, badTcs=false, linkStuck=false;
 uint64_t ticks;
 uint8_t reg[256],clockSec=10;
-uint32_t intr[32];
-bool cpuSafe=true;
+uint32_t intr[32],pdc[2048],observer[32],dsp[8];
+uint8_t ponEnable=128, ponLatch, ponRt;
+bool gpu=true,audio=true,hasDsp=false,audioFault=false;
+bool cpuSafe=true, readyDisplay=true, openLid=true, displayFault=false, noContext=false;
 volatile uint8_t *mem(uint32_t *words){ return reinterpret_cast<volatile uint8_t*>(words); }
 uint32_t readWord(volatile uint8_t *base,uint32_t off){
  assert(base && !(off&3));
@@ -71,6 +81,10 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
  }
  if(base==mem(alarm)&&off==0x108){assert(val==2);data[0x104/4]&=~val;}
  if(base==mem(key)&&off==0x108){assert(val==128);data[0x104/4]&=~val;}
+ if(base==mem(observer)&&off==0){
+   assert(val&(1u<<27)); unsigned addr=(val>>4)&255;
+   data[2]=1;data[6]=addr==0x15?ponEnable:addr==0x18?ponLatch:ponRt;
+ }
  if(base==mem(key)&&off==0){assert(data[4]==128);data[2]=1;}
  data[off/4]=val;
 }
@@ -79,7 +93,13 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
 DRIVER = r"""
 extern "C" {
 volatile uint32_t armcpu_sleep_deep[8]={};
-int armcpu_sleep_psci_control(int set,uint32_t x){if(set)armcpu_sleep_deep[0]=x;return 0;}
+int tb710fu_a750_sleep_ready(){return gpu;}
+int tb710fu_audio_sleep_ready(){return audio;}
+int tb710fu_audio_sleep_fault(){return audioFault;}
+int tb710fu_lpm_cover_open(){return openLid;}
+int tb710fu_lpm_display_fault(){return displayFault;}
+int tb710fu_gop_sleep_prepared(){return readyDisplay;}
+int armcpu_sleep_psci_control(int set,uint32_t x){if(set&&x&&noContext)return -12;if(set)armcpu_sleep_deep[0]=x;return 0;}
 uint32_t armcpu_sleep_wake_after(int set,uint32_t x){if(set)seconds=x;return seconds;}
 uint32_t armcpu_sleep_force_wake_spi(int set,uint32_t x){if(set)spi=x;return spi;}
 int32_t armcpu_sleep_set_osi(uint32_t x){
@@ -90,6 +110,7 @@ int32_t armcpu_sleep_set_osi(uint32_t x){
  return 0;
 }
 int tb710fu_adsp_smem_peek(uint16_t,uint16_t item,uint32_t *out,uint32_t n){
+ if(item==606 && hasDsp){memcpy(out,dsp,4*n);return n;}
  if(item!=631)return -1;
  memcpy(out,smem,4*n);return n;
 }
@@ -102,6 +123,8 @@ uint32_t armcpu_gic_spi_status(uint32_t){abort();}
 static void init(){
  gPmicArmed=gPmicInited=true; gRpmhInited=gRpmhReady=true;
  gUfsHcVa=mem(hc); gUfsGccVa=mem(gcc); gRscVa=mem(rsc);
+ gPmicKey.obs=mem(observer);gPmicKey.owner=0;gPdcVa=mem(pdc);gPdcVer=kPdcEnableInConfig;
+ pdc[kPdcCfg1/4]=12;
  gPmicKey.chn=mem(key); gPmicKey.rc=0; key[0x100/4]=1;
  gPmicAlarm.chn=gPmicAlarm.obs=mem(alarm);gPmicAlarm.rc=0;
  gPmicClock.obs=mem(rtc);
@@ -117,7 +140,173 @@ static void init(){
  smem[1]=2;smem[2]=1;smem[4]=3;smem[6]=20;
  tb710fu_lpm_init_boot();
 }
-static void cycle(unsigned target,bool drop=false){
+static int control(int val, int (*op)(sysctl_oid*,void*,int,sysctl_req*)=trialSysctl){
+ sysctl_req req{&val,4,{}};
+ return op(nullptr,nullptr,0,&req);
+}
+static void journalCheck(const char *part){
+ sysctl_req buf{};
+ assert(!Journal::read(nullptr,nullptr,0,&buf));
+ if(!strstr(buf.text,part)){puts(buf.text);fprintf(stderr,"missing %s: %s\n",part,buf.text);abort();}
+}
+static void idle(){
+ assert(!pending(nextNotice()) && !seconds && gSleepDepth==0);
+ assert(!armcpu_sleep_deep[0] && spi==513 && gPhase==LpmIdle);
+}
+static void publishTestPair(){
+ sysctl_req a{},b{};
+ assert(!Journal::read(nullptr,nullptr,0,&a) && !cycleSysctl(nullptr,nullptr,0,&b));
+ printf("WIRE:%s|%s\n",a.text,b.text);
+}
+static void finish(){
+ tb710fu_lpm_exit_masked();
+ assert(gPhase==LpmExited);
+ journalCheck("stage=5 ");
+ tb710fu_lpm_after_wake();tb710fu_lpm_complete();
+ idle();
+ journalCheck("stage=6 ");
+ publishTestPair();
+}
+static void ordinary(){
+ tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ assert(!gCycle.depth && !seconds && !gCycle.armed && !armcpu_sleep_deep[0]);
+ finish();
+}
+static void depthIs(int level) {
+ sysctl_req read{};
+ assert(!sleepDepthSysctl(nullptr,nullptr,0,&read) && readValue==level);
+}
+static void defaultEntry(){
+ idle();depthIs(3);
+ tb710fu_lpm_before_sleep();
+ assert(gCycle.requested==300000 && !gCycle.armed && !seconds && armcpu_sleep_deep[0]==0x0100c344);
+ tb710fu_lpm_enter_masked();
+ assert(tb710fu_lpm_entry_ok() && (gCycle.ready&gCycle.required)==gCycle.required);
+ assert(!gCycle.known && !gCycle.awake && !(gCycle.ready&AdspRest));
+ assert(!(gCycle.required&AlarmVerified));
+ finish();
+ assert(!gCycle.undo && !gCycle.veto);
+}
+static void trialTests(){
+ idle();
+ journalCheck("seq=0 stage=0 ");
+ // Simulate the first complete firmware update after a zero boot baseline.
+ gCycle.first[0]={0,0,0,0,0,true};
+ gCycle.last[0]=gCycle.first[0];assert(!delta(0,300).valid);
+ gCycle.last[0]={100,200,100,1,0,true};assert(delta(0,300).ticks==100);
+ gCycle.first[0].valid=false;assert(!delta(0,300).valid);
+ gCycle.first[0]={0,0,0,0,1,true};assert(!delta(0,300).valid);
+ gCycle.first[0].type=0;gCycle.last[0].leave=0;assert(!delta(0,300).valid);
+ assert(control(-1)==EINVAL && control(400015)==EINVAL && control(300000)==EINVAL);
+ assert(control(386401)==EINVAL && control(99999)==EINVAL && control(4,sleepDepthSysctl)==EINVAL);
+ // Default untimed E3 does not need the alarm channel. Recheck on every cycle.
+ gPmicAlarm.rc=-2;defaultEntry();gPmicAlarm.rc=0;
+ assert(!control(15));depthIs(0);tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ assert(!gCycle.depth && seconds==15 && !gCycle.armed);finish();
+ defaultEntry();assert(parks==2 && exits==2);parks=exits=0;
+ openLid=false;ordinary();assert(gCycle.veto==LpmLid);openLid=true;
+ gpu=audio=false;ordinary();assert(gCycle.veto==LpmGpu && !(gCycle.prepared&(GpuParked|AudioParked)));
+ gpu=true;ordinary();assert(gCycle.veto==LpmAudio);audio=true;
+ audioFault=true;journalCheck("fault=2 ");assert(control(300015)==EBUSY);
+ ordinary();assert(gCycle.veto==LpmAudio);audioFault=false;
+ assert(!control(0,sleepDepthSysctl));depthIs(0);
+ ordinary();
+ assert(!control(3,sleepDepthSysctl) && !control(15,sleepWakeAfterSysctl));
+ assert(pending(nextNotice())==300015 && !seconds && !armcpu_sleep_deep[0]);
+ assert(control(300015)==EBUSY && control(1,sleepWakeIrqSysctl)==EBUSY);
+ assert(control(1,sleepRpmhSysctl)==EBUSY && control(0,sleepUfsSysctl)==EBUSY);
+ assert(control(15,pmicAlarmTestSysctl)==EBUSY);
+ assert(!control(0));idle();
+ assert(!control(300015));ticks+=kLifetime;
+ ordinary();assert(gCycle.veto==LpmExpired);
+ journalCheck("veto=15 ");
+ assert(!control(300015));
+ { LpmExclusive busy;tb710fu_lpm_before_sleep(); } // lost arbitration invalidates ticket
+ idle();ordinary();assert(!control(0,sleepDepthSysctl));
+ assert(!control(15));tb710fu_lpm_before_sleep();
+ assert(seconds==15 && !gCycle.depth && !gCycle.armed);
+ assert(control(0)==EBUSY);
+ tb710fu_lpm_enter_masked();finish();
+ journalCheck("requested=15 depth=0 ");
+ ordinary();
+ assert(!control(300015));depthIs(3);tb710fu_lpm_before_sleep();
+ assert(gCycle.armed && seconds==15 && armcpu_sleep_deep[0]==0x0100c344);
+ tb710fu_lpm_complete();idle();journalCheck("stage=7 ");
+ assert(reg[0x46]==1);
+ ordinary();
+ for(unsigned i=0;i<4;++i) {
+   assert(!control(300015));
+   if(i==0) readyDisplay=false;
+   if(i==1) openLid=false;
+   if(i==2) displayFault=true;
+   if(i==3) noContext=true;
+   tb710fu_lpm_before_sleep();
+   assert(!gCycle.depth && !gCycle.armed && !armcpu_sleep_deep[0] && seconds==2);
+   assert(gCycle.veto==(i==3?LpmContext:i==1?LpmLid:LpmDisplay));
+   tb710fu_lpm_enter_masked();finish();
+   if(i==1 || i==2)assert(control(300015)==EBUSY);
+   readyDisplay=openLid=true;displayFault=noContext=false;
+ }
+ for(unsigned i=0;i<2;++i) {
+   assert(!control(300015));tb710fu_lpm_before_sleep();
+   assert(gCycle.armed);
+   if(i)openLid=false;else readyDisplay=false;
+   tb710fu_lpm_enter_masked();
+   assert(gCycle.veto==(i?LpmLid:LpmDisplay) && !tb710fu_lpm_entry_ok());
+   assert(tb710fu_lpm_fallback()==0);
+   finish();
+   assert(reg[0x46]==1 && !parks);
+   readyDisplay=openLid=true;
+ }
+ // A shuffled RPMh table, one valid zero, one unknown, early PSCI evidence.
+ stats[18]=0x20524444;stats[26]=0x44535843;stats[34]=0xFFFFFFFF;
+ assert(!control(300015));tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ journalCheck("stage=3 ");
+ ticks+=15*19200000u;
+ stats[27]=1;stats[28]=1;stats[30]=101;stats[32]=100;
+ ++armcpu_sleep_deep[1];++armcpu_sleep_deep[3];
+ tb710fu_lpm_exit_masked();
+ journalCheck("stage=5 steps=31 requested=300015 depth=3 ");
+ journalCheck("att=1 pd=0 inl=1 err=0 ");
+ journalCheck("cxsd_valid=1 cxsd_count=1 cxsd_ticks=100 ddr_valid=1 ddr_count=0 ddr_ticks=0 aosd_valid=0");
+ tb710fu_lpm_complete();idle();
+ journalCheck("stage=6 steps=63 ");
+ publishTestPair();
+ ordinary();journalCheck("att=0 pd=0 inl=0 err=0 ");
+ assert(parks==1 && exits==1);parks=exits=0;
+ gPoison=LpmLink;assert(control(300015)==EBUSY);gPoison=0;
+ assert(!control(3,sleepDepthSysctl));
+ for(unsigned i=0;i<7;++i) {
+   tb710fu_lpm_before_sleep();
+   if(i==0)pdc[kPdcCfg1/4]=4;
+   if(i==1)ponEnable=0;
+   if(i==2)ponLatch=128;
+   if(i==3)ponRt=128;
+   if(i==4)gpu=false;
+   if(i==5)audio=false;
+   if(i==6)cpuReady=false;
+   tb710fu_lpm_enter_masked();
+   assert(!tb710fu_lpm_entry_ok() && !parks);
+   assert(gCycle.veto==(i==4?LpmGpu:i==5?LpmAudio:i==6?LpmCpuVote:LpmRoute));
+   assert(!tb710fu_lpm_fallback());finish();
+   pdc[kPdcCfg1/4]=12;ponEnable=128;ponLatch=ponRt=0;gpu=audio=cpuReady=true;
+ }
+ gSleepRpmhMode=3;gSleepUfsMode=0;ordinary();
+ assert(gCycle.veto==LpmPark && !parks);gSleepUfsMode=2;
+ gSleepRpmhMode=2;tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ assert(gCycle.veto==LpmAdsp && !gCycle.known && !gVotesActive);finish();
+ assert(!gCycle.undo && parks==1 && exits==1);
+ hasDsp=true;dsp[1]=1;dsp[2]=11;dsp[4]=7;
+ for(unsigned i=0;i<4;++i)gBusTable.add(i+1,0,1);
+ tb710fu_lpm_before_sleep();tb710fu_lpm_enter_masked();
+ assert(gCycle.known==2 && !gCycle.awake && (gCycle.ready&AdspRest) && tb710fu_lpm_entry_ok());finish();
+ assert(!gCycle.undo && parks==2 && exits==2);hasDsp=false;parks=exits=0;
+ gSleepRpmhMode=1;assert(!control(0,sleepDepthSysctl));
+ puts("PL378 trial and journal checked");
+}
+static void cycle(unsigned target,bool drop=false,bool wfi=false){
+ // Inject previously authorized trials, then simulate a fault at PM entry.
+ if(!wfi)stage(300015,nextNotice());
  uint32_t before=gCycle.seq;
  tb710fu_lpm_before_sleep();
  assert(gPhase==LpmPrepared && gCycle.seq==before+1);
@@ -160,7 +349,7 @@ static void cycle(unsigned target,bool drop=false){
  assert(!cycleSysctl(nullptr,nullptr,0,&out));puts(out.text);
 }
 int main(){
- init();seconds=15; cycle(0);
+ init();trialTests();seconds=15; cycle(0);
  assert(gCycle.wake==2 && parks==1 && exits==1 && !gPoison);
  assert(delta(0,gCycle.end-gCycle.begin).ticks==14u*19200000u);
  assert(!delta(1,gCycle.end-gCycle.begin).valid);
@@ -181,8 +370,8 @@ int main(){
  peer=true;cycle(LpmOsi);assert(blocks==60);peer=false;
  badTcs=true;cycle(LpmTcs);badTcs=false;
  auto prev=parks;
- gSleepDepth=0;cycle(0);assert(parks==prev);
- gSleepDepth=3;failOsiRestore=true;cycle(0);assert(gPoison==LpmCoord);
+ cycle(0,false,true);assert(parks==prev);
+ failOsiRestore=true;cycle(0);assert(gPoison==LpmCoord);
  cycle(LpmPoison);assert(parks==prev+1 && exits==parks);
  mode=0;failOsiRestore=false;gPoison=0;linkStuck=true;
  cycle(0);assert((gPoison&LpmLink) && exits==parks+2);
@@ -207,12 +396,50 @@ inline uint64_t qtimerTicks(){ticks+=192;return ticks;}
             path.write_text(PRELUDE + s + DRIVER)
             exe = path.with_suffix("")
             pkg = ROOT / "package"
-            subprocess.run([os.getenv("CXX","c++"), "-std=c++17", "-O2", "-ffunction-sections", "-I", str(pkg),
+            subprocess.run([os.getenv("CXX","c++"), "-std=c++17", "-O2",
+                            *(["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie"]
+                              if os.getenv("LPM_SANITIZE") else []), "-ffunction-sections", "-I", str(pkg),
                             str(path), "-x", "c++", str(pkg/"Tb710fuA750/QcomRpmh.c"), "-o", str(exe)],
                            check=True)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn("PL377 LPM checked", result.stdout)
+            self.assertIn("PL378 trial and journal checked", result.stdout)
+            self.check_consumers(result.stdout)
+
+    def check_consumers(self, output):
+        # Exercise the real text ABI with both consumers. No macOS commands.
+        sys.path.insert(0, str(ROOT / "tools"))
+        try:
+            import tb710fu_pl378_once as t
+            r = t.r
+            seen = set()
+            for line in output.splitlines():
+                if not line.startswith("WIRE:"):
+                    continue
+                text, cycle = line[5:].split("|", 1)
+                j, c = r.fields(text), r.fields(cycle)
+                seq = r.n(c, "seq")
+                summary = {k: r.n(c, k) for k in ("depth", "wake_s", "ufs")}
+                summary.update(tier=r.n(c, "rpmh"), veto=r.VETO[r.n(c, "veto")])
+                if r.n(j, "fault"):
+                    with self.assertRaisesRegex(ValueError, "driver recovery failure"):
+                        r.participation({"lpm_journal": text}, seq, summary)
+                    self.assertEqual(summary["cohort"]["restore_faults"],
+                                     ["audio" if r.n(j, "fault") == 2 else "display"])
+                else:
+                    r.participation({"lpm_journal": text}, seq, summary)
+                if summary["veto"] == "none":
+                    summary["psci"] = [r.n(j, k) for k in ("att", "pd", "inl", "err")]
+                    t.verify_journal(j, c, summary)
+                    seen.add(r.n(j, "requested"))
+                else:
+                    self.assertFalse(summary["cohort"]["admitted"])
+                    seen.add(summary["veto"])
+            self.assertTrue({300000, 300015, 15, "route", "gpu", "audio", "lid", "adsp",
+                             "expired", "context", "display"}.issubset(seen), seen)
+        finally:
+            sys.path.pop(0)
 
 
 if __name__ == "__main__":

@@ -1755,15 +1755,31 @@ void gpuInterruptHandler(void *cookie)
 }
 
 static volatile uint32_t gGpuResetting = 0u;
-static volatile uint32_t gGpuSleeping = 0u;
-static volatile uint32_t gGpuSleepAck = 0u;
+// A ticket is unique across both Prepare and GPU reset. Only the DCVS worker
+// can move the exact pending ticket to Ready. A timeout closes that ticket.
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "masked GPU gate must not block");
+constexpr uint64_t kSleepPending = 1, kSleepReady = 2, kSleepFailed = 3, kSleepStep = 4;
+static uint64_t gGpuSleepEpoch = 0, gGpuSleepAck = 0;
+
+bool gpuSleepHealthy(uint64_t epoch)
+{
+    return __atomic_load_n(&gDcvsState, __ATOMIC_ACQUIRE) == 3u &&
+           !__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gSmmuGmuFault, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gSmmuGpuFault, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE) == epoch;
+}
 
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
     if (ring != &gCpRing || !hfiHealthy() || __atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
     struct ResetGuard {
-        ResetGuard() { __atomic_store_n(&gGpuResetting, 1u, __ATOMIC_RELEASE); }
+        ResetGuard() {
+            __atomic_store_n(&gGpuResetting, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gGpuSleepEpoch, kSleepStep, __ATOMIC_ACQ_REL);
+        }
         ~ResetGuard() { __atomic_store_n(&gGpuResetting, 0u, __ATOMIC_RELEASE); }
     } resetGuard;
     auto &io = gGmuDevice.io;
@@ -1822,6 +1838,28 @@ bool sendDcvsVote(unsigned level)
     return true;
 }
 
+// Worker context only. An initial level of one is not a receipt. Reuse a
+// confirmed worker vote only if there has been no intervening reset or
+// missed transaction. Never turn an HFI error into a successful handoff.
+bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
+{
+    uint64_t ticket = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    if (!ticket) return false;
+    if (ticket % kSleepStep != kSleepPending) return true;
+    const uint64_t epoch = ticket - kSleepPending;
+    bool ok = gpuSleepHealthy(epoch) && hfiHealthy();
+    if (ok && (level != 1u || voteEpoch + kSleepStep != epoch)) {
+        ok = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ticket &&
+             gpuSleepHealthy(epoch) && sendDcvsVote(1u);
+        if (ok) level = 1u;
+    }
+    ok = ok && level == 1u && gpuSleepHealthy(epoch) && hfiHealthy() && gpuSleepHealthy(epoch);
+    const bool published = __atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + (ok ? kSleepReady : kSleepFailed),
+                                                        false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    voteEpoch = ok && published ? epoch : UINT64_MAX;
+    return true;
+}
+
 extern "C" bool sheng_sched_has_active_gpu_render(void)
 {
     return __atomic_load_n(&gDcvsActiveRender, __ATOMIC_RELAXED) != 0u;
@@ -1864,6 +1902,7 @@ void dcvsWorker(void *, wait_result_t)
     unsigned stockDvfs = 0;
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned level = 1u, ewmaPct = 0u, highTicks = 0u;
+    uint64_t voteEpoch = UINT64_MAX;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
     uint64_t downshiftNs = 0, tempAgeNs = 0;
     bool tempValid = true;
@@ -1877,11 +1916,7 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
-        if (__atomic_load_n(&gGpuSleeping, __ATOMIC_ACQUIRE) != 0u) {
-            if (level > 1u && hfiHealthy() && sendDcvsVote(1u)) {
-                level = 1u;
-            }
-            __atomic_store_n(&gGpuSleepAck, 1u, __ATOMIC_RELEASE);
+        if (gpuSleepGovernor(level, voteEpoch)) {
             idleSleepMs = 2000u;
             prevTime = mach_absolute_time();
             continue;
@@ -2058,6 +2093,7 @@ void dcvsWorker(void *, wait_result_t)
         }
         target = TbPower::limitGpuVote(mode, target, level, ceiling, ok, cooling, temp);
         if (target != level) {
+            voteEpoch = __atomic_load_n(&gGpuSleepEpoch, __ATOMIC_ACQUIRE);
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
             downshiftNs = 0;
@@ -2477,18 +2513,29 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
 
 extern "C" void tb710fu_a750_sleep_prepare(void)
 {
-    __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGpuSleeping, 1u, __ATOMIC_RELEASE);
+    const uint64_t epoch = __atomic_add_fetch(&gGpuSleepEpoch, kSleepStep, __ATOMIC_ACQ_REL);
+    uint64_t ticket = epoch + kSleepPending;
+    __atomic_store_n(&gGpuSleepAck, ticket, __ATOMIC_RELEASE);
     tb710fu_interaction_started(mach_absolute_time());
     for (unsigned waited = 0u; waited < 20u; ++waited) {
-        if (__atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) != 0u) break;
+        if (__atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) != ticket) return;
+        if (waited == 10u) tb710fu_interaction_started(mach_absolute_time());
         IOSleep(2);
     }
+    (void)__atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + kSleepFailed,
+                                      false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+extern "C" int tb710fu_a750_sleep_ready(void)
+{
+    // Masked path: no HFI, MMIO, blocking calls, or polling.
+    const uint64_t ack = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
+    return ack % kSleepStep == kSleepReady && gpuSleepHealthy(ack - kSleepReady) &&
+           __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ack;
 }
 
 extern "C" void tb710fu_a750_sleep_resume(void)
 {
-    __atomic_store_n(&gGpuSleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gGpuSleepAck, 0u, __ATOMIC_RELEASE);
     tb710fu_interaction_started(mach_absolute_time());
 }
