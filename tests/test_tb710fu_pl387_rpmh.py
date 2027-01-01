@@ -44,6 +44,18 @@ int main(){
     row(0,"MC4",0x50020); row(1,"SH5",0x50028); row(2,"MC0",0x50000);
     row(3,"cx.lvl",0x30000); row(4,"mx.lvl",0x30010);
     row(5,"ldob15",0x40a00); row(6,"alias",0x40a00);
+    // The key can fill the whole eight-byte field. Byte 8 is priority.
+    put(56,3|(7*24<<16)); put(60,1<<16);
+    row(7,"mmcx.lvl",0x30080); put(144+7*24+8,0xabcd1234);
+    Catalog exact={}; assert(exact.read(buf,sizeof(buf)));
+    assert(exact.target[6].state==Unique && exact.target[6].hits==1);
+    put(60,2<<16); row(8,"mmcx.lvl",0x30090);
+    Catalog repeated={}; assert(repeated.read(buf,sizeof(buf)));
+    assert(repeated.target[6].state==BadName && repeated.target[6].hits==2);
+    put(60,1<<16); row(7,"mmcx.lvX",0x30080);
+    Catalog other={}; assert(other.read(buf,sizeof(buf)));
+    assert(other.target[6].state==Missing && !other.target[6].hits);
+    row(7,"mmcx.lvl",0x30080); put(144+7*24+8,0xabcd1234);
     assert(!tb710fu_rpmh_fast_addr(0));
     auto bad=[&](unsigned off,unsigned val){
         uint32_t saved;memcpy(&saved,buf+off,4);
@@ -135,6 +147,10 @@ class Rpmh(unittest.TestCase):
         self.assertNotIn("camera", self.after["rpmh_votes"])
         self.assertIn("source=gpu", self.after["rpmh_boot"])
         self.assertIsNone(r["confirmed_blocker"])
+
+    def test_full_width_name(self):
+        db = audit.directory(audit.fields(self.before, "rpmh_db"))
+        self.assertEqual(db["targets"]["mmcx.lvl"]["address"], 0x30080)
 
     def test_failure(self):
         r = audit.compare(self.before, self.failed, 1)

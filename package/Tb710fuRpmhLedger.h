@@ -49,7 +49,8 @@ struct Catalog {
                 for (unsigned k=0; k<Targets; ++k) {
                     const auto *key=Watch[k].name;
                     const size_t len=strlen(key);
-                    if (len>=8 || memcmp(e,key,len) || e[len]) continue;
+                    // Exactly eight bytes have no terminator. e[8] is priority.
+                    if (len>8 || memcmp(e,key,len) || (len<8 && e[len])) continue;
                     match=&target[k];
                     ++match->hits;
                     for (unsigned q=unsigned(len)+1;q<8;++q)
