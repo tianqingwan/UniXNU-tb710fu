@@ -1807,8 +1807,9 @@ static uint32_t gCdcSleepResult; // zero until the first completed suspend reque
 static unsigned gCdcPollChannel;
 static volatile uint32_t gCdcWorkerStopped = 0;
 static uint32_t gUsbSession;
-static uint32_t gCdcCableEpoch; // odd only while the battery driver confirms detach
-static uint32_t gCdcParkCable;  // same odd epoch as before the sleep request, or invalid
+static uint32_t gCdcCableEpoch; // odd permits the CDC poller to use longer waits
+static uint32_t gCdcCableGeneration = 1u; // all attachment events, even repeated notifications
+static uint32_t gCdcParkCable;  // pre-park generation, zero if ineligible
 static uint32_t gCdcDarkWaits;
 static uint32_t gCdcPollPhase;
 
@@ -1833,6 +1834,18 @@ void tb710fu_cdc_detached_hint(int detached)
             return;
         }
     }
+}
+
+// A notification revokes old offline evidence even if the advisory poll
+// hint stayed false throughout an ACK. Never poll the controller here.
+void tb710fu_cdc_cable_event(void)
+{
+    __atomic_add_fetch(&gCdcCableGeneration, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t tb710fu_cdc_cable_generation(void)
+{
+    return __atomic_load_n(&gCdcCableGeneration, __ATOMIC_ACQUIRE);
 }
 
 static uint32_t cdc_park_state(void)
@@ -1875,7 +1888,7 @@ static int cdc_park_status(uint32_t owner)
 static int cdc_request_park(uint32_t owner, unsigned timeout_ms)
 {
     __atomic_fetch_or(&gCdcPark, owner, __ATOMIC_ACQ_REL);
-    if (owner == kCdcHost) __atomic_store_n(&gCdcParkCable, 0u, __ATOMIC_RELEASE);
+    if (owner == kCdcHost) tb710fu_cdc_cable_event();
     if (!__atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE)) return 1;
     // Wake a normal poll without shortening an SMMU or reset settle delay.
     thread_wakeup((event_t)&gCdcPollChannel);
@@ -2118,14 +2131,20 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 continue;
             }
             const uint64_t resets = gCdc.controller.resets;
+            const uint8_t connected = gCdc.controller.connected;
             const uint64_t events_before = gCdc.controller.events;
             tb710fu_dwc3_poll(&gCdc.controller);
+            const int edge = resets != gCdc.controller.resets || connected != gCdc.controller.connected;
+            const uint32_t previous_session = __atomic_load_n(&gUsbSession, __ATOMIC_RELAXED);
             if (!tb710fu_dwc3_usb_active(&gCdc.controller)) {
                 __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
-            } else if (!__atomic_load_n(&gUsbSession, __ATOMIC_RELAXED) || resets != gCdc.controller.resets) {
+                // A link suspend or controller failure may clear a live
+                // session without a bus reset. Neither proves detachment.
+                if (edge || previous_session || gCdc.controller.failed) tb710fu_cdc_cable_event();
+            } else if (!previous_session || edge) {
                 if (++session == 0u) ++session;
                 __atomic_store_n(&gUsbSession, session, __ATOMIC_RELEASE);
-                __atomic_store_n(&gCdcParkCable, 0u, __ATOMIC_RELEASE);
+                tb710fu_cdc_cable_event();
             }
             if (gCdc.controller.failed && recovery_attempts < 8u &&
                 !(cdc_park_state() & kCdcHost)) {
@@ -2389,9 +2408,9 @@ void tb710fu_cdc_reclaim_from_host(void)
 void tb710fu_cdc_sleep_suspend(void)
 {
     __atomic_store_n(&gCdcSleepResult, 0u, __ATOMIC_RELEASE);
-    // Park itself zeros gUsbSession. Capture independent detach evidence first.
+    // Park itself zeros gUsbSession. Capture the host state and generation first.
     // A host request, new enumeration or UCSI edge revokes this observation.
-    const uint32_t cable = __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE);
+    const uint32_t cable = tb710fu_cdc_cable_generation();
     __atomic_store_n(&gCdcParkCable, cable, __ATOMIC_RELEASE);
     if (cdc_park_state() || __atomic_load_n(&gUsbSession, __ATOMIC_ACQUIRE))
         __atomic_store_n(&gCdcParkCable, 0u, __ATOMIC_RELEASE);
@@ -2414,16 +2433,17 @@ void tb710fu_cdc_sleep_resume(void)
     cdc_release_park(kCdcSleep);
 }
 
-// Masked-safe observation. Never read DWC3 or infer detach from session zero.
+// Masked-safe. The caller must separately verify fresh unplugged power and
+// the matching cable generation. A zero session alone never proves detach.
 int tb710fu_cdc_detached_park(void)
 {
     const uint32_t cable = __atomic_load_n(&gCdcParkCable, __ATOMIC_ACQUIRE);
-    return (cable & 1u) && __atomic_load_n(&gCdcSleepResult, __ATOMIC_ACQUIRE) == 1u &&
+    return cable && __atomic_load_n(&gCdcSleepResult, __ATOMIC_ACQUIRE) == 1u &&
            cdc_park_state() == (kCdcSleep | kCdcParked) &&
            __atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gUsbSession, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&gCdcCableEpoch, __ATOMIC_ACQUIRE) == cable &&
+           tb710fu_cdc_cable_generation() == cable &&
            __atomic_load_n(&gCdcParkCable, __ATOMIC_ACQUIRE) == cable;
 }
 

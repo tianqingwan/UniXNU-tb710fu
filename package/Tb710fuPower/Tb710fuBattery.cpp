@@ -60,7 +60,10 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 extern "C" {volatile int32_t native_battery_raw[10];}
 // A validated, unplugged gauge publication in the board timer's clock domain.
 // The last-CPU path can check freshness without taking gPowerSampleLock.
-extern "C" { uint64_t tb710fu_battery_offline_ticks; }
+extern "C" {
+    uint64_t tb710fu_battery_offline_ticks;
+    uint32_t tb710fu_battery_offline_generation;
+}
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
@@ -149,6 +152,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     uint32_t refreshes = 0;
     uint64_t lastNotification = 0, lastPowerCycle = 0;
     PowerCycleClock cycleClock{};
+    uint32_t cycleCable = 0;
     Tb710fuBattmgr bm;
     QcomUcsi ucsi = {};
     QcomAltmode altmode = {};
@@ -158,7 +162,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     bool cdcStatusFresh = false, cdcInputOffline = false;
     bool cdcRechecked = false;
     uint32_t cdcRechecks = 0;
-    enum CdcAckStage { CdcNone, CdcDetached, CdcNotified, CdcChecking };
+    enum CdcAckStage { CdcNone, CdcDetached, CdcNotified, CdcChecking, CdcLate, CdcConfirm };
     CdcAckStage cdcAck = CdcNone;
     uint32_t cdcAckWriteNotices = 0, cdcAckReadNotices = 0, cdcReadyNotices = 0, cdcAckRestores = 0;
     unsigned usbMv = 0;  // from the last complete battery cycle, never a partial update
@@ -174,6 +178,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     static void linkState(void *context, int up) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
         if (!up) {
+            tb710fu_cdc_cable_event();
             IOSimpleLockLock(self->ringLock);
             self->ringHead = self->ringCount = 0;
             IOSimpleLockUnlock(self->ringLock);
@@ -185,6 +190,13 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
     static void linkReceive(void *context, const uint8_t *data, uint32_t length) {
         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
+        // Drop the old proof at receipt, even if the workloop is congested.
+        if ((length >= 12 && ucsi_get32(data) == QCOM_UCSI_OWNER &&
+             ucsi_get32(data + 8) == kUcsiOpNotify) ||
+            (length >= 16 && ucsi_get32(data) == TB710FU_BATTMGR_OWNER &&
+             ucsi_get32(data + 8) == TB710FU_BATTMGR_OP_NOTIFICATION &&
+             (ucsi_get32(data + 12) & 0xffu) == TB710FU_BATTMGR_OP_USB_GET))
+            tb710fu_cdc_cable_event();
         IOSimpleLockLock(self->ringLock);
         if (self->ringCount < kRing && length <= kMessage) {
             auto &slot = self->ring[(self->ringHead + self->ringCount) % kRing];
@@ -192,6 +204,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             slot.length = length;
             self->ringCount++;
         } else {
+            tb710fu_cdc_cable_event();
             native_battery_stats[14] = native_battery_stats[14] + 1;
         }
         IOSimpleLockUnlock(self->ringLock);
@@ -342,8 +355,10 @@ class Tb710fuBattery : public IOPMPowerSource {
         uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES];
         const uint32_t n = tb710fu_battmgr_next(&bm, out);
         if (!n) return;
-        if (bm.in_flight && bm.cursor == BmStatus)
+        if (bm.in_flight && bm.cursor == BmStatus) {
+            cycleCable = tb710fu_cdc_cable_generation();
             cycleClock = {mach_continuous_time(), mach_absolute_time()};
+        }
         if (tb710fu_power_link_send(link, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
@@ -352,6 +367,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                                  cdcStatusFresh && cdcInputOffline && ucsi_idle_detached(&ucsi));
     }
     void reportUcsi() {
+        publishOfflineProof();
         if (!ucsi.status_valid) cdcStatusFresh = false;
         updateCdcHint();
         if (!ucsi.status_valid && (bm.usb_source || bm.usb_detached)) {
@@ -360,6 +376,8 @@ class Tb710fuBattery : public IOPMPowerSource {
             invalidateInput();
             pump();
         }
+        setProperty("Tb710fuCdcStatusFresh", cdcStatusFresh ? kOSBooleanTrue : kOSBooleanFalse);
+        setProperty("Tb710fuCdcAckRestores", cdcAckRestores, 32);
         setProperty("Tb710fuUcsiState", static_cast<uint64_t>(ucsi.state), 32);
         setProperty("Tb710fuUcsiPdoQuarantined", ucsi.pdo_quarantined ? kOSBooleanTrue : kOSBooleanFalse);
         setProperty("Tb710fuUcsiVersion", ucsi.version, 32);
@@ -438,21 +456,22 @@ class Tb710fuBattery : public IOPMPowerSource {
     void receiveUcsi(const uint8_t *data, uint32_t length) {
         if (!wasUp || !ucsiEnabled || length < 12 || ucsi.state == kUcsiFailed) return;
         const uint32_t opcode = ucsi_get32(data + 8);
-        bool checkAck = false;
+        bool checkAck = false, lateAck = false, confirmAck = false;
         if (opcode == kUcsiOpNotify) {
-            // Revoke immediately, even for a possible completion interrupt.
-            // Only a pending ACK_COMMAND write guarantees that its normal
-            // CCI read will be issued *after* this notice. A second notice
-            // or a read already in flight loses that ordering guarantee.
+            tb710fu_cdc_cable_event();
+            // Revoke immediately. An ACK read already in flight cannot
+            // disprove a later connector change. Fence it with one new
+            // passive CCI read, never another ACK or refresh command.
             const bool detached = cdcStatusFresh && cdcRechecked && cdcInputOffline && !usbNotice &&
                 ucsi_power_role(&ucsi) == kUcsiPowerDetached;
             const bool ack = detached && ucsi.state == kUcsiAckStatus && ucsi.refreshing;
             if (ack && ucsiPending == kUcsiOpWrite) ++cdcAckWriteNotices;
             if (ack && ucsiPending == kUcsiOpRead) ++cdcAckReadNotices;
             if (detached && ucsi.state == kUcsiReady) ++cdcReadyNotices;
-            cdcAck = ack && cdcAck == CdcDetached && ucsiPending == kUcsiOpWrite &&
-                ucsi_get32(data) == QCOM_UCSI_OWNER && ucsi_get32(data + 4) == 2u
-                ? CdcNotified : CdcNone;
+            const bool eligible = ack && cdcAck == CdcDetached &&
+                ucsi_get32(data) == QCOM_UCSI_OWNER && ucsi_get32(data + 4) == 2u;
+            cdcAck = eligible && ucsiPending == kUcsiOpWrite ? CdcNotified :
+                     eligible && ucsiPending == kUcsiOpRead ? CdcLate : CdcNone;
             cdcStatusFresh = false;
             updateCdcHint();
             if (!ucsi_notify_ready(&ucsi, ucsiPending)) return;
@@ -461,12 +480,19 @@ class Tb710fuBattery : public IOPMPowerSource {
                 cdcAck = CdcNone;
                 return;
             }
-            checkAck = cdcAck == CdcChecking && opcode == kUcsiOpRead &&
-                ucsi.state == kUcsiAckStatus && ucsi.refreshing && !ucsi.change_read &&
-                !ucsi.change_pending && !ucsi.polling && !ucsi.pdo_quarantined &&
+            const bool fullRead = opcode == kUcsiOpRead && !ucsi.pdo_quarantined &&
                 length == ucsi.buffer_bytes + 16u && ucsi.version &&
                 (ucsi_get32(data + 12 + kUcsiOffVersion) & 0xffffu) == ucsi.version;
-            cdcAck = cdcAck == CdcNotified && opcode == kUcsiOpWrite ? CdcChecking : CdcNone;
+            const bool cleanAck = fullRead && ucsi.state == kUcsiAckStatus &&
+                ucsi.refreshing && !ucsi.change_read && !ucsi.change_pending && !ucsi.polling;
+            checkAck = cdcAck == CdcChecking && cleanAck;
+            lateAck = cdcAck == CdcLate && cleanAck;
+            confirmAck = cdcAck == CdcConfirm && fullRead && ucsi_idle_detached(&ucsi);
+            // Preserve the detached context across WRITE completion even
+            // when the first notification is delayed until the READ.
+            if (opcode != kUcsiOpWrite) cdcAck = CdcNone;
+            else if (cdcAck == CdcNotified) cdcAck = CdcChecking;
+            else if (cdcAck != CdcDetached) cdcAck = CdcNone;
             ucsiTimer->cancelTimeout();
             ucsiPending = 0;
             if (ucsi_get32(data + length - 4)) {
@@ -482,17 +508,25 @@ class Tb710fuBattery : public IOPMPowerSource {
         uint8_t out[QCOM_UCSI_MAX_MESSAGE];
         const uint32_t reads = ucsi.status_reads, prior = ucsi.status, rdo = ucsi.rdo;
         const bool firstStatus = !ucsi.status_valid;
-        const uint32_t n = ucsi_receive(&ucsi, data, length, out);
+        uint32_t n = ucsi_receive(&ucsi, data, length, out);
         const bool statusRead = reads != ucsi.status_reads && ucsi.status_valid && !ucsi.change_pending;
         // The connector, power direction, mode or selected request can change
         // without a plug interrupt. A passive read with no change must not
         // trigger another GLINK sample of its own.
         const bool supplyChanged = statusRead && (firstStatus || ucsi.change_read ||
             ((ucsi.status ^ prior) & (0x1fu << 16)) || rdo != ucsi.rdo);
-        if (checkAck && !n && ucsi.cci == kUcsiCciAckComplete && ucsi_idle_detached(&ucsi) &&
+        if ((checkAck || lateAck || confirmAck) && !n && !supplyChanged &&
+            !ucsi.pdo_quarantined && ucsi_idle_detached(&ucsi) &&
             cdcRechecked && cdcInputOffline && !usbNotice) {
-            cdcStatusFresh = true;
-            ++cdcAckRestores;
+            const uint32_t cci = ucsi_get32(data + 12 + kUcsiOffCci);
+            if (lateAck && cci == kUcsiCciAckComplete) {
+                cdcAck = CdcConfirm;
+                n = ucsi_read_request(out);
+            } else if ((checkAck || confirmAck) &&
+                       (cci == kUcsiCciAckComplete || (confirmAck && !cci))) {
+                cdcStatusFresh = true;
+                ++cdcAckRestores;
+            }
         }
         if (statusRead) {
             // Arm only for this passive read of a disconnected port. A real
@@ -510,6 +544,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             usbNotice = false;
         }
         if (supplyChanged) {
+            tb710fu_cdc_cable_event();
             tb710fu_battmgr_usb_changed(&bm);
             invalidateInput();
         }
@@ -579,6 +614,14 @@ class Tb710fuBattery : public IOPMPowerSource {
         optionalReading("Tb710fuUsbInputSuspended", s.input_suspended);
         reportPd();
     }
+    // Advisory preflight for the attended runner. The masked path always
+    // checks the live generation, gauge age and exclusive park separately.
+    void publishOfflineProof() {
+        const bool ready = __atomic_load_n(&tb710fu_battery_offline_ticks, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&tb710fu_battery_offline_generation, __ATOMIC_ACQUIRE) ==
+                tb710fu_cdc_cable_generation();
+        setProperty("Tb710fuCdcOfflineSample", ready ? kOSBooleanTrue : kOSBooleanFalse);
+    }
     void invalidateInput() {
         __atomic_store_n(&tb710fu_battery_offline_ticks, 0ull, __ATOMIC_RELEASE);
         setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
@@ -632,12 +675,20 @@ class Tb710fuBattery : public IOPMPowerSource {
             IOSimpleLockUnlock(lock);
             if (usable && s.battery_power_valid && !s.external && !s.charging &&
                 s.usb_input_status == BmInputOffline && !bm.usb_changed && !bm.usb_source &&
-                bm.value[BmUsbOnline] == 0 && !usbNotice && wasUp) {
+                bm.value[BmUsbOnline] == 0 && !usbNotice && wasUp &&
+                s.current_ma < 0 && !s.usb_power_valid && cycleCable &&
+                cycleCable == tb710fu_cdc_cable_generation()) {
+                // The gauge and USB-online sample stand on their own. A
+                // historical polling hint is not a safety latch. Any new
+                // edge invalidates this generation until a new sample.
+                __atomic_store_n(&tb710fu_battery_offline_generation,
+                                 cycleCable, __ATOMIC_RELEASE);
                 uint64_t ticks;
                 __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
                 __atomic_store_n(&tb710fu_battery_offline_ticks, ticks, __ATOMIC_RELEASE);
             }
         }
+        publishOfflineProof();
         const bool presentKnown = s.charge_known || (bm.valid & (1u << BmPresent));
         if (presentKnown) setBatteryInstalled(s.present);
         if (s.external_known) {
@@ -764,6 +815,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
             // A down/up pair may coalesce into one event. Remember the loss so the readings are re-read.
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
+                tb710fu_cdc_cable_event();
                 self->request->cancelTimeout();
                 self->ucsiTimer->cancelTimeout();
                 self->refresh->cancelTimeout();
@@ -865,6 +917,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             const uint32_t usbEvents = self->bm.usb_events;
             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
             if (usbEvents != self->bm.usb_events) {
+                tb710fu_cdc_cable_event();
                 self->usbNotice = true;
                 self->cdcAck = CdcNone;
                 self->cdcStatusFresh = false;

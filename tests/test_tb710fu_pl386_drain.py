@@ -43,6 +43,8 @@ void IOSimpleLockUnlock(IOSimpleLock *lock) {
     assert(lock==&gate && lock->held); ++unlocks; lock->held=false;
 }
 bool hasSampleFields(unsigned valid,unsigned fields){return (valid&fields)==fields;}
+uint32_t mockCable() { return 1; }
+auto tb710fu_cdc_cable_generation=&mockCable;
 uint32_t gStandbyWill, session;
 uint64_t frequency=19200000;
 struct {uint64_t asleep_ticks;} armcpu_sleep_stats{38400000};

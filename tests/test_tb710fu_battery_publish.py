@@ -40,6 +40,8 @@ struct Port {
     void tb710fu_battmgr_usb_changed(void *) {}
     void invalidateInput() { cdcInputOffline=false; }
     void pump() { ++pumps; }
+    void tb710fu_cdc_cable_event() { ++edges; }
+    unsigned edges=0;
     void tb710fu_cdc_detached_hint(int value) { hint=value; }
     int tb710fu_power_link_send(int,const uint8_t *p,uint32_t n) {
         assert(!ucsiPending && n>=12);
@@ -96,6 +98,29 @@ static void checkAckOrder(unsigned bytes) {
     late.reply(); late.notify(2); late.reply(); // A read already issued can be stale.
     assert(!late.hint && !late.cdcStatusFresh && late.cdcAckReadNotices==1 && !late.cdcAckRestores);
 
+    assert(late.ucsiPending==kUcsiOpRead && late.edges==2);
+    late.reply();
+    assert(late.hint && late.cdcStatusFresh && late.cdcAckRestores==1 && !late.ucsiPending);
+    assert(late.ppm.log.size()==2 && late.cdcRechecks==1 && !late.pumps);
+    for (int i=0;i<9;++i) {
+        Port r; r.beginAck(bytes); r.reply(); r.notify(2); r.reply();
+        assert(r.ucsiPending==kUcsiOpRead && !r.hint);
+        switch (i) {
+        case 0: r.ppm.cci=0; break;
+        case 1: r.notify(2); break;
+        case 2: r.ppm.pending=2; r.ppm.status=1u<<19; break;
+        case 3: ++r.ucsi.version; break;
+        case 4: r.cdcInputOffline=false; break;
+        case 5: r.usbNotice=true; break;
+        case 6: r.ppm.cci=kUcsiCciError; break;
+        case 7: r.ppm.cci=kUcsiCciBusy; break;
+        case 8: r.ppm.buffer=bytes==48 ? QCOM_UCSI_V2_BUFFER : 48; break;
+        }
+        r.reply();
+        assert(r.hint==(i==0) && r.cdcAckRestores==(i==0));
+        if (i==2) assert(r.ppm.last==kUcsiStatus);
+        else assert(r.ppm.log.size()==2 && !r.ucsiPending);
+    }
     Port plug; plug.beginAck(bytes); plug.notify(2);
     plug.ppm.pending=2; plug.ppm.status=1u<<19;
     plug.reply(); plug.reply();
@@ -240,6 +265,8 @@ struct Mock {
     unsigned native_battery_stats[16]{};
     Tb710fuBattmgr bm{};
     PowerCycleClock cycleClock{};
+    uint32_t cycleCable=0;
+    uint32_t tb710fu_cdc_cable_generation() { return 17; }
     Mock *request = this;
     uint64_t seal = 0, pair = 0;
     void setTimeoutMS(unsigned n) { assert(n == kRequestMs); }
@@ -257,7 +284,7 @@ struct Mock {
         const auto begin = wall;
         while (bm.cycles_done == count) {
             pump();
-            assert(bm.in_flight && cycleClock.continuous == begin);
+            assert(bm.in_flight && cycleClock.continuous == begin && cycleCable == 17);
             const unsigned id = bm.cursor;
             if (id == BmCharge) {
                 tb710fu_battmgr_refresh(&bm, 0);
