@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compile the actual PL390 owner, ioctl bridge and dwell/restore logic.
+Low-level transactions are exercised separately in pl390_cx and pl390_gmu.
+"""
+from pathlib import Path
+import subprocess, tempfile, unittest
+GPU = Path(__file__).resolve().parents[1] / 'package/Tb710fuA750'
+
+MOCK = r'''
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include "SlumberControl.h"
+#include "Tb710fuA750Sleep.h"
+using namespace SlControl;
+using namespace std::chrono_literals;
+static std::atomic<uint64_t> now{0};
+uint64_t mach_absolute_time(){return now.load();}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *p){*p=t;}
+unsigned sleeps[1600];
+void IOSleep(unsigned ms) {
+    now+=1000000ull*ms;
+    ++sleeps[ms];
+    if(ms==1)std::this_thread::sleep_for(200us);
+}
+void IODelay(unsigned us){now+=1000ull*us;}
+using event_t=void*;
+void thread_wakeup(event_t){}
+void tb710fu_interaction_started(uint64_t){}
+enum {THREAD_UNINT,THREAD_WAITING,THREAD_AWAKENED,THREAD_CONTINUE_NULL,NSEC_PER_MSEC};
+int assert_wait_timeout(event_t,int,int,int){return THREAD_WAITING;}
+int current_thread(){return 0;}
+void clear_wait(int,int){}
+void thread_block(int){std::this_thread::sleep_for(80us);}
+unsigned gSlPoisoned,gSlPause,gGpuWakeFault,gGpuOobBlock,gSlIrqs,gGpuJobs;
+constexpr unsigned kGpuOobLost=2,kSlIrqClosed=1u<<31,kSleepReady=2;
+uint64_t gSlTicket,gGpuGate,gGpuSleepEpoch=4,gGpuSleepAck,gGpuRelease,gGpuWakeDone;
+constexpr uint64_t kSlToken=1ull<<62;
+TbGpu::Published<TbGpu::Bind> gGpuBind;
+struct SlDomains {uint64_t epoch;unsigned seq,gx,cx,pad;};
+TbGpu::Published<SlDomains> gSlDomains;
+struct {unsigned drop;} gGpuOobOps;
+bool gGraphicsLive=true;
+unsigned gSmmuGlobalFault,gSmmuGpuFault,gSmmuGmuFault;
+bool gpuSleepHealthy(uint64_t e){return e==gGpuSleepEpoch && !gGpuWakeFault;}
+bool hfiHealthy(){return true;}
+unsigned gpuProtocolFaults(){return 0;}
+int fault;
+bool locked,held=true,masked;
+unsigned down,up,init,seqno=55,bcl,scm;
+int tb710fu_a750_publish_try_lock(){assert(!locked);return locked=fault!=1;}
+void tb710fu_a750_publish_unlock(){assert(locked);locked=false;}
+bool gpuDrained(uint32_t &v){v=seqno;return fault!=2;}
+struct {
+    int retireCompleted(){return 0;}
+    int outstanding(){return 0;}
+    bool poisoned(){return false;}
+    int tableMode(){return 2;}
+} gSubmit;
+struct {struct {void *cookie;int barrier(void*){return 0;}}io;} gGmuDevice;
+struct {unsigned gpu_count=13;}gSavedHfiCfg;
+enum {TB_CP_RBBM_INT_CLEAR_CMD,TB_CP_A750_GPU_IRQ_MASK,TB_CP_RBBM_INT_0_MASK,
+      TB_CP_RBBM_STATUS,kGpuIrqSpi,ShengGmuCxMisc,kGpuBusyLo,AdrenoPM4Success,
+      NativeAdrenoRingFenceComplete,AdrenoHfiSuccess,kGpuCcBase,kGpuCcBytes,kGccGpuBase};
+const int kRingClock=1;
+int armcpu_spi_mask(int,bool m){masked=m;return 0;}
+int cpWrite32(void*,int,unsigned){assert(held);return 0;}
+int cpRead32(void*,int,unsigned* s){assert(held);*s=fault==3?1u<<31:0;return 0;}
+int slOobSet(uintptr_t){held=true;return 0;}
+int slOobClear(){held=false;return 0;}
+struct ClockWindows{uintptr_t cc,gcc;};
+struct Map{uintptr_t getVirtualAddress(){return 1;}};
+Map *mapMmio(uint64_t,uint64_t,bool){static Map m;return &m;}
+#define OSSafeReleaseNULL(x) (x=nullptr)
+int slGmuDown(uintptr_t,SlGmu &g){
+    assert(!held&&locked&&masked&&gGpuGate==kSlToken);
+    ++down;
+    g.step=2;
+    if(fault==4)return -202;
+    g.committed=true;
+    if(fault==5)return -403;
+    g.gx_cfg=fault==6?0x04070000u:0x8000u;g.sptprac=3;g.rscc_st0=0x10000;g.rpmh_st=15;
+    g.step=8;return 0;
+}
+int slumberCxDown(ClockWindows&,SlCx &x){x.cx_off=fault!=7;return fault==8?-4:0;}
+int slumberCxUp(ClockWindows&,SlCx &x,bool a){
+    ++up;
+    x.tcm_ret_after=x.warm=!a||fault==9;
+    x.smmu_restored=!x.warm;
+    return fault==10?-8:0;
+}
+unsigned gScmApertureSupported=1;
+int gScmAperture;
+struct Secure {int transport;};
+template<typename... A> Secure tb710fuScmCall(uint64_t id,A...){
+    assert(id==0x42002801ull||id==0x42000c1bull);++scm;return {fault==11?-1:0};
+}
+int slWindowRead(int,unsigned reg,unsigned &v){assert(reg==0x400);v=1;return 0;}
+int slGmuUp(uintptr_t,bool cold,SlGmu&){
+    if(cold)assert(scm>=2);
+    held=true;return fault==12?-13:0;
+}
+struct{unsigned stage=4,route[2];}gLlccGfx;
+void configureGpuSystemCache(bool replay){assert(replay&&held);if(fault==13)gLlccGfx.stage=3;}
+int enableCpClockGating(){return 0;}
+int initializeCp(bool restart,unsigned done){assert(restart&&done==seqno&&held);++init;return 0;}
+int slumberCxBindTable(){assert(init==up);return 0;}
+int AdrenoPM4Type7(unsigned cmd,unsigned,unsigned* p){*p=cmd;return AdrenoPM4Success;}
+struct {
+    int submitUnfenced(uint32_t* p,unsigned){assert(*p==0x66);return 0;}
+    int submit(uint32_t* p,unsigned,unsigned* issued){assert(*p==0x10);*issued=++seqno;return 0;}
+    int wait(unsigned n,const void*,unsigned t,unsigned *ret){
+        assert(n==seqno&&t==20000);*ret=fault==14?n-1:n;return NativeAdrenoRingFenceComplete;
+    }
+} gCpRing;
+uint32_t regs[0x24000],gDcvsBcl=1;
+int hfiCoreRead32(unsigned k,uint32_t &v){v=regs[k];return 0;}
+int hfiCoreWrite32(unsigned k,unsigned v){regs[k]=v;return 0;}
+int hfiExchange(unsigned id,const uint32_t *v,unsigned n,uint32_t &,uint32_t &,void *,unsigned){
+    assert(id==11&&n==3&&v[0]==11&&v[1]&&v[2]);++bcl;
+    return fault==15?-1:AdrenoHfiSuccess;
+}
+int slumberCxFinish(SlCx&){if(fault==16)gSmmuGpuFault=2;return 0;}
+#include "SlumberWorker.inc"
+#include "SlumberApi.inc"
+unsigned lvl=5,prev;
+SlResult receipt(){
+    SlResult r;
+    assert(gSlResult.read(r));
+    char text[2048]={};
+    assert(tb710fu_a750_slumber_status(text,sizeof(text))>0);
+    assert(tb710fu_a750_slumber_status(nullptr,0)==0&&!tb710fu_a750_slumber_status(text,8));
+    return r;
+}
+SlResult pulse(unsigned n){
+    assert(tb710fu_a750_slumber_test(n)==1);
+    assert(!tb710fu_a750_slumber_test(n));
+    assert(slWorker(lvl,prev));
+    assert(!gSlTicket&&!locked&&!gSlPause);
+    return receipt();
+}
+void pm(unsigned s,unsigned m,int f,bool success) {
+    fault=f;
+    gGpuSleepEpoch+=4;
+    gGpuBind.store({gGpuSleepEpoch,s,0});
+    gGpuSleepAck=gGpuSleepEpoch+kSleepReady;
+    assert(tb710fu_a750_slumber_prepare(s+1,m)==-1);
+    std::thread w([]{
+        while(!get(gSlTicket))std::this_thread::yield();
+        assert(slWorker(lvl,prev));
+    });
+    const int ready=tb710fu_a750_slumber_prepare(s,m);
+    if(success){
+        assert(ready&&slMaskedReady()&&tb710fu_a750_slumber_ready(s,m));
+        assert(!tb710fu_a750_slumber_ready(s+1,m)&&!tb710fu_a750_slumber_ready(s,3-m));
+        assert(!tb710fu_a750_slumber_test(1));
+        assert(!tb710fu_a750_slumber_restored(s,m));
+        assert(!held&&masked&&locked);
+        ++gGpuJobs;assert(!slMaskedReady());--gGpuJobs;
+    }else assert(!ready);
+    slPmResume();slPmResume();w.join();
+    assert(!locked&&!masked&&!gGpuGate);
+    assert(tb710fu_a750_slumber_restored(s,m)==(success?1:2));
+    assert(!tb710fu_a750_slumber_restored(s+1,m));
+    gGpuSleepAck=0;
+}
+int main(int argc,char** argv) {
+    if(argc==2){
+        fault=std::atoi(argv[1]);gSlCredits=1;
+        auto r=pulse(2);
+        bool terminal=fault==5||fault>=10;
+        assert(r.fail==1&&r.rc&&r.pass==0);
+        assert(bool(gSlPoisoned)==terminal&&bool(gGpuGate)==terminal);
+        if(terminal)assert(!tb710fu_a750_slumber_test(1));
+        else assert(!masked&&r.restored);
+        if(fault==6||fault==7||fault==8||fault==9)assert(up&&r.fenceOk);
+        return 0;
+    }
+    assert(!tb710fu_a750_slumber_test(4)&&!tb710fu_a750_slumber_test(2));
+    assert(tb710fu_a750_slumber_test(1)&&tb710fu_a750_slumber_test(0));
+    assert(!slWorker(lvl,prev)&&!down);
+    assert(tb710fu_a750_slumber_test(1));slQuiesceTests();assert(!gSlTicket);
+    assert(!tb710fu_a750_slumber_qualified(1));
+    auto a=pulse(1);assert(a.pass&&a.x.warm&&a.fenceOk&&a.gxOff&&!scm);
+    assert(!tb710fu_a750_slumber_test(3));
+    auto b=pulse(2);assert(b.pass&&b.x.smmu_restored&&b.x.cx_off);
+    auto c=pulse(3);assert(c.pass==10&&c.runs==10&&!c.fail&&gSlCredits==7);
+    assert(sleeps[500]==2&&sleeps[300]==10&&sleeps[200]==9);
+    assert(seqno==67&&bcl==12&&init==12&&scm==22);
+    assert(tb710fu_a750_slumber_qualified(1)&&tb710fu_a750_slumber_qualified(2));
+    pm(3,2,0,true);pm(4,1,0,true);pm(5,2,6,false);
+    fault=3;auto retry=pulse(1);assert(!retry.pass&&!gSlCredits);
+    assert(!tb710fu_a750_slumber_qualified(2));
+}
+'''
+
+class Owner(unittest.TestCase):
+    def test_sequences(self):
+        def struct(name,unit):
+            s=(GPU/unit).read_text()
+            i=s.index("struct "+name+" {")
+            return s[i:s.index("\n};",i)+3]
+        code=MOCK.replace('#include "SlumberControl.h"', '#include <cstdlib>\n#include "SlumberControl.h"\n'+
+            struct("SlGmu","SlumberGmu.inc")+'\n'+struct("SlCx","SlumberCx.inc"))
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'owner'
+            subprocess.run(['c++','-x','c++','-std=c++17','-pthread','-Wall','-Wextra','-Werror','-O1',
+                '-fsanitize=address,undefined','-fno-sanitize-recover=all','-no-pie','-I',str(GPU),'-','-o',str(path)],
+                input=code,text=True,check=True,timeout=60)
+            for args in [[]]+[[str(n)] for n in range(1,17)]:
+                with self.subTest(args=args):
+                    subprocess.run([str(path)]+args,timeout=8,check=True)
+if __name__=="__main__":
+    unittest.main()

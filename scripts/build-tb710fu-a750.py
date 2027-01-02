@@ -59,6 +59,18 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_oob_ready',
     '_tb710fu_a750_oob_finish',
     '_tb710fu_a750_oob_status',
+    '_tb710fu_a750_slumber_test',
+    '_tb710fu_a750_slumber_status',
+    '_tb710fu_a750_slumber_qualified',
+    '_tb710fu_a750_slumber_prepare',
+    '_tb710fu_a750_slumber_ready',
+    '_tb710fu_a750_slumber_restored',
+    '_tb710fu_a750_publish_try_lock',
+    '_tb710fu_a750_publish_unlock',
+    '_tb710fu_a750_slumber_poisoned',
+    '_tb710fu_a750_cb0',
+    '_ShengGmuRestartHfi',
+    '_ShengGmuPrepareWarmResume',
     '_native_gop_handoff_call',
     '_native_gop_handoff_memory',
 )
@@ -274,8 +286,32 @@ def main() -> None:
     }, '#include "Tb710fuA750HfiSource.h"\n')
 
     gen_gpu_ctx = make_compile_view(out, adreno / 'NativeAdrenoGpuContext.cpp', {
+        '    static ArmSmmu4KMmio mmio;': '    static ArmSmmu4KMmio mmio;\n    static ArmSmmu4KIo rawIo;',
+        '    board_gpu_context=new NativeAdrenoGpuContext;': r'''
+    rawIo=io;
+    io.read64=[](void *c,size_t o,uint64_t *v) {
+        return tb710fu_a750_slumber_poisoned() ? 1 : rawIo.read64(c,o,v);
+    };
+    io.write64=[](void *c,size_t o,uint64_t v) {
+        return tb710fu_a750_slumber_poisoned() ? 1 : rawIo.write64(c,o,v);
+    };
+    io.read32=[](void *c,size_t o,uint32_t *v) {
+        return tb710fu_a750_slumber_poisoned() ? 1 : rawIo.read32(c,o,v);
+    };
+    io.write32=[](void *c,size_t o,uint32_t v) {
+        return tb710fu_a750_slumber_poisoned() ? 1 : rawIo.write32(c,o,v);
+    };
+    board_gpu_context=new NativeAdrenoGpuContext;''',
+        '#include "ArmSmmu4KMmio.h"': '#include "ArmSmmu4KMmio.h"\nextern "C" int tb710fu_a750_slumber_poisoned(void);',
+        # Keep the original bank and its live stream state. Re-running bringUp
+        # would allocate new tables and invalidate every existing process VM.
         '#include "AdrenoPM4.h"':
-            '#include "AdrenoPM4.h"\n\nstatic constexpr unsigned kTbA750KernelBufferCount = 5;',
+            '#include "AdrenoPM4.h"\n\nstatic constexpr unsigned kTbA750KernelBufferCount = 5;\n'
+            'static NativeAdrenoSmmuContext *tbA750KernelBank;\n'
+            'extern "C" NativeAdrenoSmmuContext *tb710fu_a750_cb0(void) { return tbA750KernelBank; }',
+        '        status=smmu_.attach(routes,2);':
+            '        status=smmu_.attach(routes,2);\n'
+            '        if (!status) tbA750KernelBank = &smmu_;',
         'static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,\n'
         '    GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};':
             'static const size_t kBytes[kTbA750KernelBufferCount] =\n'
@@ -342,6 +378,17 @@ def main() -> None:
     for anchor in tuple(publish_replacements)[:2]:
         if anchor not in publish_text:
             del publish_replacements[anchor]
+    # A750 shares CB0 between kernel and client VMs. Exclude mapping,
+    # deferred retirement and recovery alongside ordinary command writers.
+    publish_replacements['static void waitRetireIdleLocked()'] = r"""
+extern "C" int tb710fu_a750_publish_try_lock(void)
+{
+    if (!g.published || !g.submit || !g.lock || !IOLockTryLock(g.lock)) return 0;
+    if (g.retire_in_flight) { IOLockUnlock(g.lock); return 0; }
+    return 1;
+}
+extern "C" void tb710fu_a750_publish_unlock(void) { IOLockUnlock(g.lock); }
+static void waitRetireIdleLocked()"""
     gen_publish = make_compile_view(out, publish_source, publish_replacements)
 
     # Caihong's retirement path synchronizes imported writes while the job

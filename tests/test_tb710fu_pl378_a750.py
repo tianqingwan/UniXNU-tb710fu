@@ -42,6 +42,14 @@ enum { REG_GMU_CM3_SYSRESET, REG_GMU_HFI_CTRL_STATUS, REG_GMU_AO_HOST_INTERRUPT_
        REG_GMU_GMU2HOST_INTR_INFO, SHENG_GMU_AO_FATAL_MASK=4, SHENG_GMU_CM3_FATAL_MASK=8,
        AdrenoHfiSuccess=0 };
 unsigned busyTicks, sub, ret, changes, locked, quiet, newJob;
+// No PL390 work is queued in these legacy runs. Entering a slumber-only
+// branch would be a regression, even if it subsequently reported success.
+unsigned gSlPoisoned;
+void slQuiesceTests() { assert(false); }
+void slPmResume() { assert(false); }
+bool slMaskedReady() { assert(false); return false; }
+unsigned get_preemption_level() { assert(false); return 0; }
+bool ml_get_interrupts_enabled() { assert(false); return false; }
 struct FakeSubmit {
     uint32_t other=0, otherHw=0;
     bool failed=false;
@@ -69,7 +77,9 @@ bool native_adreno_fences(uint32_t *a, uint32_t *b) {
     return !locked;
 }
 
-int hfiExchange(unsigned id, const uint32_t *v, unsigned n, uint32_t &, uint32_t &err) {
+int hfiExchange(unsigned id, const uint32_t *v, unsigned n, uint32_t &, uint32_t &err,
+                uint32_t *out, unsigned timeoutMs) {
+    assert(!out && timeoutMs==1000u);
     assert(id==30 && n==3 && v[0]==1 && v[1]==1 && v[2]);
     ++sends;
     if (inFlight) inFlight();

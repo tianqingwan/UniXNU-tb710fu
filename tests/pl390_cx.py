@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compile the PL390 CX path with the same ArmSmmu4K C implementation as the device.
+I/O is simulated here. TB710FU_ARMSMMU4K points at the staged kit directory.
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GPU = ROOT / 'package/Tb710fuA750'
+KIT = Path(os.getenv('TB710FU_ARMSMMU4K', ROOT / '.work/UniXNU/kits/ArmSmmu4K')).resolve()
+DRIVER = (GPU / 'Tb710fuA750Driver.cpp').read_text(encoding='utf8')
+
+MOCK = r'''
+#include "GpuPowerBoard.h"
+#include "ArmSmmu4KStreams.h"
+#include <cassert>
+#include <cstring>
+#include <vector>
+#include <algorithm>
+#define REG_CX_MISC_TCM_RET_CNTL 0x39u
+#define REG_GMU_CM3_SYSRESET 0x1f800u
+using IOReturn=int;
+constexpr unsigned kGpuCcBytes=0x9800, kCxGdscr=0x9108, kCxHwCtrl=0x9168;
+constexpr unsigned kGmuBank=1,kGmuCbSctlr=0x21000,kGpuCbSctlr=0x20000,kStockActlr=0x32b;
+constexpr unsigned kGlobalSmmuSpi=705,kGpuSmmuSpi=709,kGmuSmmuSpi=710;
+constexpr uintptr_t cc=0x1000000, gcc=0x2000000, smmu=0x3000000;
+uint32_t cm3, tcm, mm[0x40000/4], gp[kGpuCcBytes/4], gc[0x1000/4];
+uint32_t irq, irq_fail, ignored, stale, cxHeld, lockFail, onFail;
+volatile uint32_t gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault, native_adreno_global_fault[4];
+std::vector<uintptr_t> writes;
+void IODelay(unsigned) {}
+int armcpu_spi_mask(unsigned spi,bool masked) {
+    if (spi==irq_fail) return 1;
+    if (masked) irq|=1u<<(spi-705); else irq&=~(1u<<(spi-705));
+    return 0;
+}
+uint32_t &reg(uintptr_t b, unsigned off){
+    assert(!(off&3));
+    if (b==cc) {assert(off<sizeof(gp));return gp[off/4];}
+    if (b==gcc) {assert(off<sizeof(gc));return gc[off/4];}
+    assert(b==smmu && off<sizeof(mm));return mm[off/4];
+}
+uint32_t mmioRead32(uintptr_t a,unsigned off) {
+    uintptr_t b=a&0xff000000u;
+    off+=a-b;
+    if (b==smmu) assert((gp[0x9168/4]&0x80000000u) && (gp[0x911c/4]&1u) && (gp[0x7000/4]&1u));
+    return reg(b,off);
+}
+void mmioWrite32(uintptr_t a,unsigned off,uint32_t value) {
+    uintptr_t b=a&0xff000000u;
+    off+=a-b;
+    writes.push_back(b+off);
+    assert(b+off!=gcc+0x18 && b+off!=cc+0x905c);
+    if (b+off==ignored) return;
+    if (b==smmu && (off==0x48 || off==0x20058 || off==0x21058)) value=reg(b,off)&~value;
+    if (b==cc && (off==0x9318 || off==0x93ec) && b+off!=stale) value&=~1u;
+    if (b==cc && off==0x1004) {
+        if (value && !lockFail) gp[0x1000/4]|=0x80000000u;
+        else gp[0x1000/4]&=~0x80000000u;
+    }
+    if (b==cc && off==kCxGdscr) {
+        if ((value&1u) && !cxHeld) value=1;
+        if (!(value&1u) && !onFail) value=0x80000000u;
+        gp[0x9168/4]=value&0x80000000u;
+    }
+    reg(b,off)=value;
+}
+ArmSmmu4KIo gSmmuIo{nullptr,sizeof(mm),
+    [](void*,size_t o,uint32_t*v){*v=mmioRead32(smmu,o);return 0;},
+    [](void*,size_t o,uint64_t*v){*v=mmioRead32(smmu,o)|(uint64_t(mmioRead32(smmu,o+4))<<32);return 0;},
+    [](void*,size_t o,uint32_t v){mmioWrite32(smmu,o,v);return 0;},
+    [](void*,size_t o,uint64_t v){mmioWrite32(smmu,o,v);mmioWrite32(smmu,o+4,v>>32);return 0;},
+    [](void*){return 0;}};
+struct SmmuMap {uintptr_t getVirtualAddress(){return smmu;}} mapObject,*gSmmuMap=&mapObject;
+enum {ShengGmuCxMisc=4};
+struct GmuIo {
+    void *cookie;
+    int read32(void*,unsigned domain,unsigned offset,uint32_t *v){
+        assert(domain==4 && offset==0xe4 && (gp[0x913c/4]&1));*v=tcm;return 0;
+    }
+};
+struct Gmu {GmuIo io;} gGmuDevice;
+int hfiCoreRead32(unsigned r,uint32_t &v){assert(r==REG_GMU_CM3_SYSRESET);v=cm3;return 0;}
+int hfiCoreWrite32(unsigned r,uint32_t v){assert(r==REG_GMU_CM3_SYSRESET && v==1);cm3=v;return 0;}
+ArmSmmu4KConfig gc0{39,36,0x100000,64},gc1{32,36,0x200000,64};
+ArmSmmu4KResult gr0{gc0.table_physical,0xff44,2,1,1,0},gr1{gc1.table_physical,0xff44,3,1,1,0};
+ArmSmmu4KContextConfig gGmuSmmuCfg{&gc1,nullptr,&gr1,nullptr,0,0,1,1,0,1,0};
+ArmSmmu4KStreamState gGmuSmmuRoute;
+struct NativeAdrenoSmmuContext {
+    ArmSmmu4KContextConfig cfg{&gc0,nullptr,&gr0,nullptr,0,0,2,1,0,1,1};
+    ArmSmmu4KStreamState lease{};
+    bool poisoned(){return lease.poisoned;}
+    bool attached(){return lease.attached;}
+    auto *streamsHandle(){return &lease;}
+    auto *configHandle(){return &cfg;}
+} cb0;
+extern "C" NativeAdrenoSmmuContext *tb710fu_a750_cb0(){return &cb0;}
+struct NativeAdrenoGpuContext {
+    NativeAdrenoGpuContext *vm(){return this;}
+    uint64_t ttbr0(){return (2ull<<48)|gc0.table_physical;}
+    int enableSwitching(){cb0.cfg.ttbr0_switched=1;return 0;}
+    int writeTtbr0(uint64_t v){
+        ArmSmmu4KProgramResult result{};
+        return ArmSmmu4KWriteContextTtbr0(&gSmmuIo,kGpuCbSctlr,v,&result);
+    }
+    int readTtbr0(uint64_t *v){return gSmmuIo.read64(nullptr,0x20020,v);}
+} ctx;
+NativeAdrenoGpuContext *NativeAdrenoGpuContextObject(){return &ctx;}
+struct Submit {
+    unsigned tableMode(){return 2;}
+    auto *defaultVm(){return &ctx;}
+    int setTableSwitching(unsigned m,int (*f)(void*,uint64_t),void *c){return !f || m!=2 || c!=&ctx;}
+} gSubmit;
+'''
+
+REPLAY = r'''
+ClockWindows cw{cc,gcc};
+void forgetBanks() {
+    memset(mm,0,sizeof(mm));
+    mm[0x20/4]=0x4c017e18; mm[0x24/4]=0x40000016; mm[0x28/4]=0x5511;
+    mm[0]=1;
+    cm3=tcm=0;
+}
+void reset() {
+    irq=irq_fail=ignored=stale=cxHeld=lockFail=onFail=0;
+    gSmmuGlobalFault=0; gSmmuGmuFault=0; gSmmuGpuFault=0;
+    memset(gc,0,sizeof(gc));memset(gp,0,sizeof(gp));
+    for (unsigned reg:{0x911c,0x7000,0x93e8,0x913c,0x9144}) gp[reg/4]=1;
+    for (unsigned reg:{0x004,0x010,0x018,0x154}) gc[reg/4]=1;
+    gp[0x1000/4]=0x80000005; gp[0x1004/4]=1;
+    gp[0x931c/4]=0x303; gp[0x93f0/4]=0x505;
+    gp[0x9108/4]=gp[0x9168/4]=0x80000000;
+    forgetBanks();
+    mm[0]=0x002f0406; tcm=cm3=1;
+    cb0.lease={1,1,0,2,0,mm[8],mm[0],{{0,0},{1,1}}};
+    gGmuSmmuRoute={1,1,0,1,1,mm[8],mm[0],{{5,5}}};
+    assert(SlCxHw::restoreBank(smmu,gGmuSmmuRoute,gGmuSmmuCfg));
+    assert(SlCxHw::restoreBank(smmu,cb0.lease,cb0.cfg));
+    assert(!ctx.writeTtbr0((17ull<<48)|0xa00000));
+    writes.clear();
+}
+size_t at(uintptr_t a) {
+    auto it=std::find(writes.begin(),writes.end(),a);
+    assert(it!=writes.end());
+    return it-writes.begin();
+}
+void restored(SlCx &s) {
+    assert(cm3==1 && !s.touched);
+    assert((gp[0x1000/4]&0x80000005)==0x80000005);
+    assert(gp[0x931c/4]==0x303 && gp[0x93f0/4]==0x505);
+    for (unsigned reg:{0x911c,0x7000,0x93e8,0x913c,0x9144}) assert(gp[reg/4]==1);
+    for (unsigned reg:{0x004,0x010,0x018,0x154}) assert(gc[reg/4]==1);
+    assert(mm[0x20004/4]==0x32b && mm[0x21004/4]==0x32b);
+    assert(mm[0xc00/4]==0 && mm[0xc04/4]==0 && mm[0xc14/4]==1);
+    assert(mm[0x800/4]==0x80000000 && mm[0x804/4]==0x80000001 && mm[0x814/4]==0x80000005);
+    uint64_t ttbr=0;
+    assert(!ctx.readTtbr0(&ttbr) && ttbr==ctx.ttbr0() && cb0.cfg.ttbr0_switched);
+    assert(!slumberCxBindTable());
+    assert(!slumberCxFinish(s) && !s.masked && !irq);
+}
+void awake() {
+    reset(); SlCx s{};
+    assert(!slumberCxUp(cw,s,false) && s.warm && !s.smmu_restored);
+    restored(s);
+    reset(); s={}; cxHeld=1;
+    assert(!slumberCxDown(cw,s) && !s.cx_off);
+    assert(!slumberCxUp(cw,s,true) && s.warm && !s.smmu_restored && !s.cx_off);
+    restored(s);
+    for (int n=0;n<10;++n) {
+        s={};
+        cxHeld=0;
+        writes.clear();
+        assert(!slumberCxDown(cw,s) && s.masked==7 && s.cx_off);
+        assert(at(cc+0x931c)<at(cc+0x93f0) && at(cc+0x93f0)<at(cc+0x913c));
+        assert(at(cc+0x913c)<at(cc+0x1000) && at(cc+0x1004)<at(cc+0x9108));
+        assert(gp[0x931c/4]==1 && gp[0x93f0/4]==1 && gp[0x1004/4]==0);
+        forgetBanks(); writes.clear();
+        assert(!slumberCxUp(cw,s,true) && !s.warm && s.smmu_restored && s.cx_off);
+        assert(at(cc+0x9108)<at(cc+0x93f0) && at(cc+0x93f0)<at(cc+0x931c));
+        assert(at(cc+0x913c)<at(smmu+0x21004));
+        assert(at(smmu+0x21004)<at(smmu+0x21618) && at(smmu+0x21618)<at(smmu+0x20004));
+        assert(at(smmu+0x20004)<at(smmu+0x20618));
+        restored(s); tcm=1;
+    }
+    reset(); s={}; tcm=0;
+    assert(!slumberCxUp(cw,s,false) && !s.warm && s.smmu_restored);
+    restored(s);
+    reset(); s={}; mm[0x21000/4]=0;
+    assert(!slumberCxUp(cw,s,false) && !s.warm && s.smmu_restored);
+    restored(s);
+}
+void rollback() {
+    SlCx s{};
+    reset();
+    gc[0x10/4]=0x80000003; gc[0x154/4]=0x80000001;
+    gp[0x911c/4]=0x80000001; gp[0x7000/4]=0xa0000001;
+    assert(!slumberCxDown(cw,s));
+    forgetBanks();
+    assert(!slumberCxUp(cw,s,true) && !slumberCxFinish(s));
+    assert(gc[0x10/4]==0x80000003 && gc[0x154/4]==0x80000001);
+    reset(); s={};
+    assert(!slumberCxDown(cw,s));
+    gc[0x10/4]=0x80000000; // no HWCG and no NOC_ON indication
+    assert(slumberCxUp(cw,s,true)==-6 && s.masked==7);
+    for (unsigned r:{0x9318,0x93ec}) {
+        reset(); s={}; stale=cc+r;
+        assert(slumberCxDown(cw,s)==-2 && !s.cx_off && gp[0x1004/4]==1);
+        stale=0; assert(!slumberCxUp(cw,s,true));restored(s);
+    }
+    for (unsigned r:{0x911c,0x7000,0x93e8,0x913c,0x9144,0x1000,0x1004,0x9108}) {
+        reset(); s={}; ignored=cc+r;
+        assert(slumberCxDown(cw,s)<0 && !s.cx_off);
+        ignored=0; assert(!slumberCxUp(cw,s,true)); restored(s);
+    }
+    for (unsigned r:{705,709,710}) {
+        reset(); s={}; irq_fail=r;
+        assert(slumberCxDown(cw,s)==-1 && writes.empty());
+        irq_fail=0; assert(!slumberCxUp(cw,s,true)); restored(s);
+    }
+}
+void bad() {
+    for (unsigned badCase=0;badCase!=12;++badCase) {
+        reset();SlCx s{};assert(!slumberCxDown(cw,s));forgetBanks();
+        switch (badCase) {
+        case 0:lockFail=1;break;
+        case 1:onFail=1;break;
+        case 2:mm[0x20/4]=0;break;
+        case 3:mm[0x21058/4]=2;break;
+        case 4:mm[0x48/4]=1;break;
+        case 5:mm[0x20058/4]=2;break;
+        case 6:mm[0]=0x002f0406;mm[0x814/4]=0x80000006;break;
+        case 7:mm[0]=0x002f0406;mm[0x820/4]=0x80000005;break;
+        case 8:ignored=smmu+0x21004;break;
+        case 9:ignored=smmu+0x20004;break;
+        case 10:mm[0x217f4/4]=1;break;
+        case 11:cm3=0;tcm=1;break;
+        }
+        assert(slumberCxUp(cw,s,true)!=0 && s.masked==7 && !s.smmu_restored);
+        if (badCase==3) assert(gSmmuGmuFault);
+        if (badCase==4) assert(gSmmuGlobalFault);
+        if (badCase==5) assert(gSmmuGpuFault);
+        if (badCase==6) assert(mm[0x814/4]==0x80000006);
+    }
+    reset();SlCx s{};assert(!slumberCxDown(cw,s));forgetBanks();
+    assert(!slumberCxUp(cw,s,true));
+    mm[0x21058/4]=2;
+    assert(slumberCxFinish(s)==-12 && gSmmuGmuFault && s.masked==7);
+}
+int main(int argc,char **argv) {
+    assert(argc==2);
+    switch (argv[1][0]) {
+    case 'a':awake();break;
+    case 'r':rollback();break;
+    case 'b':bad();break;
+    default:assert(false);
+    }
+}
+'''
+
+
+class CxTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        p = Path(cls.tmp.name)
+        kit_sources = ['ArmSmmu4K' + unit + '.c' for unit in ('Context', 'Program', 'Streams')]
+        for source in kit_sources:
+            subprocess.run([os.getenv('CC', 'cc'), '-std=c11', '-c', KIT / source], cwd=p, check=True)
+        clocks = DRIVER[DRIVER.index('struct ClockWindows'):DRIVER.index('// ---- Driver global lifetime state')]
+        faults = DRIVER[DRIVER.index('void recordSmmuFault'):DRIVER.index('void handleSmmuFault')]
+        src = MOCK + clocks + faults + (GPU / 'SlumberCx.inc').read_text(encoding='utf8') + REPLAY
+        (p / 'cx.cpp').write_text(src.replace('"dsb sy"', '""'), encoding='utf8')
+        cls.exe = p / 'cx'
+        subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                        '-I', GPU, '-I', KIT, 'cx.cpp', *sorted(p.glob('*.o')), '-o', cls.exe],
+                       cwd=p, check=True)
+
+    def test_cold_warm_and_ten_real_kit_replays(self):
+        subprocess.run([self.exe, 'awake'], check=True)
+
+    def test_park_pll_irq_and_vote_unwind(self):
+        subprocess.run([self.exe, 'rollback'], check=True)
+
+    def test_invalid_clock_or_smmu_never_succeeds(self):
+        subprocess.run([self.exe, 'bad'], check=True)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -32,7 +32,7 @@ class Transaction(unittest.TestCase):
             str(int("ext=0->" in row["drain"] and "session=0->0" in row["drain"] and
                     "park=1" in row["drain"] and "batt_ok=1->" in row["drain"])) for row in DATA.values()) + "};"
         actual = VOTES["LPM"]["Lpm"]("test_lpm").run_mock(pre, source + CASE)
-        self.assertIn("combined=15", actual)
+        self.assertIn("combined=7", actual)
 
     @unittest.skipUnless(CAP, "pass PL389_CAPTURE_ROOT for the original four rounds")
     def test_live_ledger_and_timing(self):
@@ -210,11 +210,13 @@ int main(){
     sleepRound(1,UsbC);
     restartState=0;assert(control(300060)==EBUSY);restartState=1;
     sleepRound(1,WifiB,0,true,0,true);
-    sleepRound(2,2*WifiB,0,false);
-    sleepRound(3,3*WifiB,0,true);
+    // PL390 isolates B2/B3 even after a successful D3hot receipt.
+    assert(!control(300060) && part(WifiB,2)==EBUSY && part(WifiB,3)==EBUSY && !control(0));
+    sleepRound(2,WifiB,0,false);
+    sleepRound(3,WifiB,0,true);
     sleepRound(3,GpuA);
-    assert(proofs.singles==31 && history.passed==1);
-    constexpr unsigned all=UsbC|GpuA|(3*WifiB);
+    assert(proofs.singles==7 && history.passed==1);
+    constexpr unsigned all=UsbC|GpuA|WifiB;
     sleepRound(3,all,3,true);
     assert(proofs.lastGrade==3 && history.passed==1);
     // Same combination can be timed for 30 minutes after explicit reconfirmation.

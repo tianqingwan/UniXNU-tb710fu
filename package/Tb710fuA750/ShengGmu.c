@@ -63,7 +63,7 @@ static void reset_after_failure(ShengGmuDevice *d,ShengGmuResult *r)
 }
 static uint32_t le32(const uint8_t *p)
 {return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
-static ShengGmuStatus validate(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGmuResult *r)
+static ShengGmuStatus validate(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGmuResult *r,unsigned restarting)
 {
     if(!d || !c || !d->io.read32 || !d->io.write32 || !d->io.barrier ||
         !d->services.sha256 || !d->services.now_us || !d->services.wait_us ||
@@ -71,7 +71,7 @@ static ShengGmuStatus validate(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGm
         !extent((uintptr_t)c->firmware,c->firmware_bytes) || !c->poll_budget || c->poll_budget>1024)
         return ShengGmuArgument;
     if(d->poisoned)return ShengGmuPoisoned;
-    if(d->boot_attempted)return ShengGmuBusy;
+    if(d->boot_attempted!=restarting)return ShengGmuBusy;
     for(unsigned i=0;i<ShengGmuWindows;++i)if(d->io.bytes[i]!=sheng_gmu_window_bytes[i])return ShengGmuArgument;
     const ShengGmuMemory *mem[]={&c->icache,&c->dummy,&c->debug,&c->log,&c->hfi};
     const size_t sizes[]={0xffc000,0x4000,0x7000,0x4000,0x4000};
@@ -88,11 +88,31 @@ static ShengGmuStatus validate(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGm
     for(unsigned i=0;i<32;++i)if(r->complete_sha256[i]!=sheng_gmu_firmware_sha256[i])return ShengGmuFirmware;
     r->complete_hash_verified=1;return ShengGmuSuccess;
 }
-ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGmuResult *r)
+ShengGmuStatus ShengGmuPrepareWarmResume(ShengGmuDevice *d,const ShengGmuConfig *c)
+{
+    ShengGmuResult r={0};uint32_t reset;
+    if(!d || !c || !d->io.read32 || !d->io.barrier || !c->hfi.cpu ||
+       c->hfi.bytes!=0x4000 || ((uintptr_t)c->hfi.cpu&4095u))return ShengGmuArgument;
+    if(d->poisoned || d->hfi.poisoned)return ShengGmuPoisoned;
+    if(!d->boot_attempted || d->restart_armed || d->hfi.pending_header)return ShengGmuBusy;
+    if(d->io.barrier(d->io.cookie) || core_read(d,REG_GMU_CM3_SYSRESET,&reset,&r))return ShengGmuIoError;
+    if(reset!=1)return ShengGmuBusy;
+    /* Stop the producer before touching shared cursors or the HFI sequence. */
+    d->hfi=(AdrenoHfi){0};
+    if(AdrenoHfiInitializeStopped(&d->hfi,c->hfi.cpu,c->hfi.bytes,c->hfi.iova,d,notify)!=AdrenoHfiSuccess ||
+       d->io.barrier(d->io.cookie)) {
+        d->poisoned=d->hfi.poisoned=1;
+        return ShengGmuProtocolError;
+    }
+    d->restart_armed=1;
+    return ShengGmuSuccess;
+}
+static ShengGmuStatus load_hfi(ShengGmuDevice *d,const ShengGmuConfig *c,
+                               unsigned restarting,unsigned cold,ShengGmuResult *r)
 {
     if(!r)return ShengGmuArgument;
     *r=(ShengGmuResult){0};r->resources_must_retain=1;
-    ShengGmuStatus status=validate(d,c,r);if(status!=ShengGmuSuccess)return status;
+    ShengGmuStatus status=validate(d,c,r,restarting);if(status!=ShengGmuSuccess)return status;
     const AdrenoFirmwareRegion regions[]={{0,0x4000,1},{0x4000,0xffc000,2},{0x10004000,0x4000,3}};
     AdrenoFirmwareBlock blocks[32];size_t count=0;
     if(AdrenoFirmwarePlanGmu(c->firmware,c->firmware_bytes,regions,3,blocks,32,&count)!=AdrenoFirmwareSuccess || count!=15)
@@ -102,15 +122,19 @@ ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c
     if(value!=1)return ShengGmuBusy;
     r->reset_verified=1;
     if(read32(d,ShengGmuCxMisc,REG_CX_MISC_TCM_RET_CNTL*4,&value,r))return ShengGmuIoError;
-    if(value)return ShengGmuStateMismatch;
+    if(value>1 || (!restarting && value) || (!cold && value!=1))return ShengGmuStateMismatch;
     if(read32(d,ShengGmuRscc,REG_RSCC_SEQ_BUSY_DRV0*4,&value,r))return ShengGmuIoError;
     if(value)return ShengGmuBusy;
     if(core_read(d,REG_GMU_HFI_CTRL_STATUS,&value,r))return ShengGmuIoError;
-    if(value&1)return ShengGmuStateMismatch; /* A stale ready bit cannot pass. */
+    r->hfi_status_before=value;
+    if(value==UINT32_MAX || (!restarting && (value&1)))return ShengGmuStateMismatch;
     status=check_faults(d,r);if(status!=ShengGmuSuccess)return status;
     r->phase=2;
     d->boot_attempted=1;
-    for(unsigned i=0;i<SHENG_GMU_RSC_SETUP_COUNT;++i) {
+    if(restarting && (core_write(d,REG_GMU_HFI_CTRL_INIT,0,r) || d->io.barrier(d->io.cookie))) {
+        status=ShengGmuIoError;goto failed;
+    }
+    for(unsigned i=0;cold && i<SHENG_GMU_RSC_SETUP_COUNT;++i) {
         const ShengGmuSetupWrite *w=sheng_gmu_rsc_setup+i;
         if(write32(d,w->window,w->byte_offset,w->value,r)) {status=ShengGmuIoError;goto failed;}
     }
@@ -124,12 +148,13 @@ ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c
      * GMU addresses. Zero only after actual stopped/idle checks above. */
     const ShengGmuMemory *memory[]={&c->icache,&c->dummy,&c->debug,&c->log};
     r->memory_changed=1;
-    for(unsigned m=0;m<4;++m)for(size_t i=0;i<memory[m]->bytes/4;++i)memory[m]->cpu[i]=0;
+    for(unsigned m=0;cold && m<4;++m)for(size_t i=0;i<memory[m]->bytes/4;++i)memory[m]->cpu[i]=0;
+    if(restarting)d->hfi=(AdrenoHfi){0};
     if(AdrenoHfiInitializeStopped(&d->hfi,c->hfi.cpu,c->hfi.bytes,c->hfi.iova,d,notify)!=AdrenoHfiSuccess) {
         status=ShengGmuArgument;goto failed;
     }
     r->phase=3;
-    for(size_t i=0;i<count;++i) {
+    for(size_t i=0;cold && i<count;++i) {
         const AdrenoFirmwareBlock *b=blocks+i;
         /* Zero-size records authorize no allocation or write. The pinned
          * loader skips them; all real extents were independently supplied. */
@@ -147,7 +172,7 @@ ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c
     if(d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}
     /* Read every TCM payload word before releasing reset. CPU cache readback
      * checks copied bytes only; actual GMU coherency is still a prerequisite. */
-    for(size_t i=0;i<count;++i) {
+    for(size_t i=0;cold && i<count;++i) {
         const AdrenoFirmwareBlock *b=blocks+i;
         for(size_t at=0;at<b->bytes;at+=4) {
             if(b->region_identifier==2)value=c->icache.cpu[(b->address-0x4000+at)/4];
@@ -191,15 +216,33 @@ ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c
     status=poll(d,REG_GMU_CM3_FW_INIT_RESULT,mask,ready,c->poll_budget,&r->firmware_init_result,r);
     if(status!=ShengGmuSuccess)goto failed;
     r->firmware_ready_observed=1;
+    /* On resume CTRL_STATUS can be retained. FW_INIT_RESULT was cleared
+     * and read back before releasing reset. The caller still needs a new
+     * sequence of matched HFI replies on the reinitialized rings. */
     if(core_write(d,REG_GMU_HFI_CTRL_INIT,1,r) || d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}
     r->phase=6;
     status=poll(d,REG_GMU_HFI_CTRL_STATUS,1,1,c->poll_budget,&r->hfi_status,r);
     if(status!=ShengGmuSuccess)goto failed;
+    if(r->hfi_status==UINT32_MAX) {status=ShengGmuStateMismatch;goto failed;}
     status=check_faults(d,r);if(status!=ShengGmuSuccess)goto failed;
     if(d->io.barrier(d->io.cookie)) {status=ShengGmuIoError;goto failed;}
     r->hfi_ready_observed=1;r->phase=7;return ShengGmuSuccess;
 failed:
     reset_after_failure(d,r);return status;
+}
+ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *d,const ShengGmuConfig *c,ShengGmuResult *r)
+{
+    return load_hfi(d,c,0,1,r);
+}
+ShengGmuStatus ShengGmuRestartHfi(ShengGmuDevice *d,const ShengGmuConfig *c,unsigned cold,ShengGmuResult *r)
+{
+    if(!d || !c || !r || cold>1)return ShengGmuArgument;
+    if(d->poisoned || d->hfi.poisoned)return ShengGmuPoisoned;
+    if(!d->restart_armed || d->hfi.pending_header)return ShengGmuBusy;
+    d->restart_armed=0;
+    ShengGmuStatus st=load_hfi(d,c,1,cold,r);
+    if(st!=ShengGmuSuccess)d->poisoned=d->hfi.poisoned=1;
+    return st;
 }
 typedef struct {
     ShengGmuDevice *device;

@@ -33,13 +33,14 @@ typedef struct {
 } ShengGmuConfig;
 typedef struct {
     ShengGmuIo io;ShengGmuServices services;AdrenoHfi hfi;
-    uint32_t poisoned,boot_attempted;
+    uint32_t poisoned,boot_attempted,restart_armed;
     AdrenoHfiStartup startup;
 } ShengGmuDevice;
 typedef struct {
     uint32_t phase,write_attempts,read_attempts,poll_reads;
     uint32_t complete_hash_verified,memory_changed,reset_verified;
     uint32_t firmware_init_result,hfi_status,firmware_ready_observed,hfi_ready_observed;
+    uint32_t hfi_status_before;
     uint32_t ao_fault_status,cm3_fault_status;
     uint32_t resources_must_retain;
     uint8_t complete_sha256[32];
@@ -72,6 +73,15 @@ typedef struct {
 /* Result readiness fields are observations, never current-running assertions:
  * a later failure may already have reasserted reset. */
 ShengGmuStatus ShengGmuLoadAndStartHfi(ShengGmuDevice *,const ShengGmuConfig *,ShengGmuResult *);
+
+/* Explicit resume pair for a successfully started, exclusively owned device.
+ * Prepare only after the slumber ACK, drain and verified CM3 reset. Restart
+ * consumes that authorization once, with CB1 restored and RSC awake. Neither
+ * path retries a failed initial boot or permits clearing a poison latch.
+ * A retained HFI ready level alone does not attest the session. The caller
+ * must complete the fresh Gen7 startup exchanges on the new rings. */
+ShengGmuStatus ShengGmuPrepareWarmResume(ShengGmuDevice *,const ShengGmuConfig *);
+ShengGmuStatus ShengGmuRestartHfi(ShengGmuDevice *,const ShengGmuConfig *,unsigned cold_reload,ShengGmuResult *);
 
 typedef struct {
     unsigned polls_per_command,wait_interval_us;

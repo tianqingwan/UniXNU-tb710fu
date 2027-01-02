@@ -52,6 +52,13 @@ int tb710fu_a750_oob_prepare(unsigned) __attribute__((weak_import));
 int tb710fu_a750_oob_ready(unsigned) __attribute__((weak_import));
 int tb710fu_a750_oob_finish(unsigned) __attribute__((weak_import));
 int tb710fu_a750_oob_status(char *,unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_test(unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_status(char *,unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_qualified(unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_prepare(unsigned,unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_ready(unsigned,unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_restored(unsigned,unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_poisoned(void) __attribute__((weak_import));
 int tb710fu_cdc_phy_park(uint32_t) __attribute__((weak_import));
 int tb710fu_cdc_phy_ready(uint32_t) __attribute__((weak_import));
 int tb710fu_cdc_phy_restore(uint32_t) __attribute__((weak_import));
@@ -324,6 +331,8 @@ struct Cycle {
     unsigned prepared, required, ready, known, awake;
     unsigned experiment, expError;
     unsigned devices, deviceError, deviceDone;
+    unsigned gpuMode;
+    bool gpuAttempt, gpuRestored;
     bool phyHeld, oobBound;
     bool mmHeld, gpuHeld, applied;
     TbExp::Votes expVotes;
@@ -1490,10 +1499,10 @@ unsigned gExperiment, gConfirmedSeq;
 enum Device : unsigned { UsbC=1, GpuA=2, WifiB=4 };
 enum DeviceError : unsigned { DevicePolicy=1, Detached, PhyPark, PhyLost, WifiAck, OobMap, OobSeal,
                               OobLost, DeviceUndo };
-unsigned gDevices, gBClaim, gFinishDevices, gBusInterest, gRestartSeq;
+unsigned gDevices, gBClaim, gFinishDevices, gBusInterest, gRestartSeq, gGpuMode;
 struct DeviceProof {
-    unsigned singles, lastSeq, lastCode, lastGrade, baselineAfter;
-    unsigned pendingSeq, pendingCode, pendingGrade;
+    unsigned singles, lastSeq, lastCode, lastGrade, lastGpu, baselineAfter;
+    unsigned pendingSeq, pendingCode, pendingGrade, pendingGpu;
 } proofs{};
 static unsigned wifiLevel(unsigned parts) { return parts>>2; }
 static unsigned unitMask(unsigned parts) {
@@ -1518,7 +1527,7 @@ unsigned nextNotice() { return __atomic_load_n(&gNotice, __ATOMIC_ACQUIRE); }
 
 void stage(unsigned code, unsigned epoch) {
     __atomic_store_n(&gTicket, 0u, __ATOMIC_RELEASE);
-    gDevices=0;
+    gDevices=gGpuMode=0;
     __atomic_store_n(&gBusInterest,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gBClaim,0u,__ATOMIC_RELEASE);
     gExperiment=gConfirmedSeq=0;
@@ -1541,10 +1550,14 @@ static bool checkRestart() {
     gRestartSeq=0;
     return true;
 }
+static bool gpuPoisoned() {
+    return tb710fu_a750_slumber_poisoned && tb710fu_a750_slumber_poisoned()!=0;
+}
 int recoveryFaults() {
     return (tb710fu_lpm_display_fault() ? 1 : 0) |
            (tb710fu_audio_sleep_fault() ? 2 : 0) |
-           (tb710fu_wifi_sleep_fault && tb710fu_wifi_sleep_fault() ? 4 : 0);
+           (tb710fu_wifi_sleep_fault && tb710fu_wifi_sleep_fault() ? 4 : 0) |
+           (gpuPoisoned() ? 8 : 0);
 }
 
 enum class Control { Trial, Depth, Timer };
@@ -1614,7 +1627,10 @@ unsigned driverReadiness(bool preparing=false) {
     unsigned state=0;
     if (tb710fu_lpm_cover_open()) state|=LidOpen;
     if (tb710fu_gop_sleep_prepared() && !tb710fu_lpm_display_fault()) state|=DisplayStopped;
-    if (preparing ? tb710fu_a750_sleep_prepared() : tb710fu_a750_sleep_ready()) state|=GpuParked;
+    if (preparing ? tb710fu_a750_sleep_prepared() :
+        (gCycle.gpuMode ? (gCycle.gpuAttempt &&
+            tb710fu_a750_slumber_ready(gCycle.seq,gCycle.gpuMode)==1) :
+            tb710fu_a750_sleep_ready())) state|=GpuParked;
     if (tb710fu_audio_sleep_ready() && !tb710fu_audio_sleep_fault()) state|=AudioParked;
     if (tb710fu_cpu_sleep_votes_ready()) state|=CpuVoted;
     return state;
@@ -1625,7 +1641,7 @@ unsigned driverReadiness(bool preparing=false) {
 unsigned driverVeto(unsigned state, bool final=true) {
     if (!(state&LidOpen)) return LpmLid;
     if (!(state&DisplayStopped)) return LpmDisplay;
-    if (!(state&GpuParked)) return LpmGpu;
+    if (!(state&GpuParked) || gpuPoisoned()) return LpmGpu;
     if (!(state&AudioParked)) return LpmAudio;
     if (!(state&CpuVoted)) return LpmCpuVote;
     if ((tb710fu_wifi_sleep_fault && tb710fu_wifi_sleep_fault()) ||
@@ -1646,7 +1662,8 @@ static void settleDevices() {
     proofs.lastSeq=proofs.pendingSeq;
     proofs.lastCode=proofs.pendingCode;
     proofs.lastGrade=proofs.pendingGrade;
-    if (!proofs.lastGrade && singleDevice(proofs.lastCode))
+    proofs.lastGpu=proofs.pendingGpu;
+    if (!proofs.lastGpu && !proofs.lastGrade && singleDevice(proofs.lastCode))
         proofs.singles|=unitMask(proofs.lastCode);
     proofs.pendingSeq=0;
 }
@@ -1664,19 +1681,19 @@ static bool devicePolicy(unsigned code,unsigned parts,unsigned grade) {
                           !tb710fu_a750_oob_finish)) return false;
     const unsigned b=wifiLevel(parts);
     if (b && (!tb710fu_wifi_b_ready || !tb710fu_wifi_b_result)) return false;
-    if (b>1 && !(proofs.singles&unitMask((b-1)*WifiB))) return false;
+    if (b>1) return false; // B2 recovery failed on PL389. No PME/L2 or PHY trials.
     if ((!singleDevice(parts) || grade) && !qualified(parts)) return false;
     return code==300060 || (proofs.lastSeq && proofs.lastCode==parts && proofs.lastGrade==grade);
 }
 
 static int deviceSysctl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req) {
     const unsigned field=unsigned(which), mask=field==WifiB ? 3u : 1u;
-    unsigned prior,epoch,selected;
+    unsigned prior,epoch,selected,mode;
     uint64_t issued;
     {
         ControlLock guard;
         if (!guard.lock) return ENODEV;
-        epoch=nextNotice(); prior=pending(epoch); selected=gDevices;
+        epoch=nextNotice(); prior=pending(epoch); selected=gDevices; mode=gGpuMode;
         issued=__atomic_load_n(&gIssued,__ATOMIC_RELAXED);
     }
     int value=prior ? int((selected/field)&mask) : 0;
@@ -1686,9 +1703,10 @@ static int deviceSysctl(struct sysctl_oid *oid,void *,int which,struct sysctl_re
     ControlLock guard;
     if (!guard.lock) return ENODEV;
     LpmExclusive edit;
-    if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || selected!=gDevices ||
+    if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || selected!=gDevices || mode!=gGpuMode ||
         issued!=__atomic_load_n(&gIssued,__ATOMIC_RELAXED) || gBClaim || gExperiment) return EBUSY;
     const unsigned next=(selected&~(field*mask)) | (unsigned(value)*field);
+    if (mode && (next&GpuA)) return EBUSY; // A1 and A2/A3 own the same OOB channel.
     if (value) {
         settleDevices();
         // A long combination is built one field at a time. Its final shape
@@ -1701,6 +1719,85 @@ static int deviceSysctl(struct sysctl_oid *oid,void *,int which,struct sysctl_re
     gDevices=next;
     __atomic_store_n(&gBusInterest,wifiLevel(next),__ATOMIC_RELEASE);
     return 0;
+}
+
+// The driver accepts a pulse, owns the test until its worker completes and
+// publishes a separate immutable report. Never wait on HFI under ControlLock.
+static int slumberTestSysctl(struct sysctl_oid *oid,void *,int,struct sysctl_req *req) {
+    const unsigned epoch=nextNotice();
+    int value=0;
+    const int err=sysctl_handle_int(oid,&value,0,req);
+    if (err || !req->newptr) return err;
+    if (value<0 || value>3) return EINVAL;
+    if (!tb710fu_a750_slumber_test || !tb710fu_a750_slumber_status) return ENODEV;
+    ControlLock guard;
+    if (!guard.lock) return ENODEV;
+    LpmExclusive edit;
+    if (!edit.owns || epoch!=nextNotice() || gBClaim ||
+        __atomic_load_n(&gTicket,__ATOMIC_ACQUIRE)) return EBUSY;
+    if (value && (!checkRestart() || gPoison || recoveryFaults() ||
+                  !tb710fu_lpm_cover_open())) return EBUSY;
+    return tb710fu_a750_slumber_test(unsigned(value))==1 ? 0 : EBUSY;
+}
+
+static int slumberStatusSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    if (!tb710fu_a750_slumber_status) return ENODEV;
+    char buf[2048]{};
+    const int n=tb710fu_a750_slumber_status(buf,sizeof(buf));
+    if (n<=0) return EBUSY;
+    if (unsigned(n)>=sizeof(buf)) return EOVERFLOW;
+    buf[n]=0;
+    return SYSCTL_OUT(req,buf,unsigned(n)+1);
+}
+
+// A2 and A3 are separate from the PL389 A1 bit. Their proof is a boot-local
+// sequence of awake tests, not an A1 receipt or a previous RPMh grade.
+static bool slumberPolicy(unsigned code,unsigned parts,unsigned mode) {
+    return mode && mode<=2 && !(parts&GpuA) && wifiLevel(parts)<=1 &&
+        (code==300060 || code==301800) && defaultDepth()==3 &&
+        gSleepRpmhMode==1 && gSleepUfsMode==2 && gSleepWakeIrq==1 &&
+        gPmicArmed && !gPmicStorm && !gPoison && !recoveryFaults() &&
+        tb710fu_lpm_cover_open() && tb710fu_a750_slumber_prepare &&
+        tb710fu_a750_slumber_ready && tb710fu_a750_slumber_restored &&
+        tb710fu_a750_slumber_qualified && tb710fu_a750_slumber_qualified(mode)==1;
+}
+
+static int gpuModeSysctl(struct sysctl_oid *oid,void *,int,struct sysctl_req *req) {
+    unsigned epoch,prior,parts,selected;
+    uint64_t issued;
+    {
+        ControlLock guard;
+        if (!guard.lock) return ENODEV;
+        epoch=nextNotice(); prior=pending(epoch); parts=gDevices; selected=gGpuMode;
+        issued=__atomic_load_n(&gIssued,__ATOMIC_RELAXED);
+    }
+    int value=prior ? int(selected) : 0;
+    const int err=sysctl_handle_int(oid,&value,0,req);
+    if (err || !req->newptr) return err;
+    if (value<0 || value>2) return EINVAL;
+    ControlLock guard;
+    if (!guard.lock) return ENODEV;
+    LpmExclusive edit;
+    if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || selected!=gGpuMode ||
+        parts!=gDevices || issued!=__atomic_load_n(&gIssued,__ATOMIC_RELAXED) ||
+        gBClaim || gExperiment) return EBUSY;
+    if (value) {
+        settleDevices();
+        if (!slumberPolicy(prior,parts,unsigned(value)) ||
+            (prior==301800 && (!proofs.lastSeq || proofs.lastGpu!=unsigned(value)))) return EBUSY;
+    }
+    gConfirmedSeq=0;
+    gGpuMode=unsigned(value);
+    return 0;
+}
+
+// Build a long trial one selector at a time, then require the exact short
+// profile at consumption, including mode 0. No A2 proof can authorize A3.
+static bool gpuProfile(unsigned code,unsigned parts,unsigned grade,unsigned mode) {
+    if (mode && !slumberPolicy(code,parts,mode)) return false;
+    return code!=301800 || (!parts && !mode) ||
+        (proofs.lastSeq && proofs.lastGpu==mode && proofs.lastCode==parts && proofs.lastGrade==grade);
 }
 
 // General sleep interests are unordered. If Wi-Fi gets here first it
@@ -1718,7 +1815,8 @@ extern "C" unsigned tb710fu_lpm_b_request(unsigned *seq) {
     }
     const unsigned code=pending(nextNotice());
     if (phase!=LpmIdle || !wifiLevel(gDevices) || gBClaim || !code ||
-        !devicePolicy(code,gDevices,gExperiment) || gCycle.seq==UINT32_MAX) return 0;
+        !devicePolicy(code,gDevices,gExperiment) || !gpuProfile(code,gDevices,gExperiment,gGpuMode) ||
+        gCycle.seq==UINT32_MAX) return 0;
     *seq=gCycle.seq+1;
     __atomic_store_n(&gBClaim,*seq,__ATOMIC_RELEASE);
     return wifiLevel(gDevices);
@@ -1738,7 +1836,7 @@ bool confirmed() {
 
 void reviewDelayed();
 int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *req) {
-    unsigned epoch, prior, selected, parts;
+    unsigned epoch, prior, selected, parts, mode;
     uint64_t issued;
     int value;
     {
@@ -1746,7 +1844,7 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
         if (!guard.lock) return ENODEV;
         LpmExclusive view;
         if (!view.owns) return EBUSY;
-        epoch=nextNotice(); prior=pending(epoch); selected=gExperiment; parts=gDevices;
+        epoch=nextNotice(); prior=pending(epoch); selected=gExperiment; parts=gDevices; mode=gGpuMode;
         issued=__atomic_load_n(&gIssued,__ATOMIC_RELAXED);
         value=!prior ? 0 : int(confirm ? (confirmed() ? gConfirmedSeq : 0u) : selected);
     }
@@ -1757,7 +1855,7 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
     if (!guard.lock) return ENODEV;
     LpmExclusive edit;
     if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || selected!=gExperiment ||
-        parts!=gDevices || gBClaim ||
+        parts!=gDevices || mode!=gGpuMode || gBClaim ||
         issued!=__atomic_load_n(&gIssued,__ATOMIC_RELAXED)) return EBUSY;
     if (!value) {
         if (!confirm || gExperiment==3) gExperiment=0;
@@ -1767,7 +1865,7 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
     const unsigned level=confirm ? 3u : unsigned(value);
     if (parts) settleDevices();
     if (level==3 && !selected && prior && !parts) reviewDelayed();
-    if (selected || !experimentPolicy(prior,level,parts)) return EBUSY;
+    if (selected || !experimentPolicy(prior,level,parts) || !gpuProfile(prior,parts,level,mode)) return EBUSY;
     if (confirm) {
         // A separate, explicit write of the just reviewed sequence, not a
         // persistent permission bit. The operator must be present.
@@ -1834,7 +1932,13 @@ bool expCheck(Cycle &c,bool frozen) {
         return expFail(c,Provenance);
     if (c.experiment==3) {
         unsigned cx=0,mx=0;
-        if (!c.gpuHeld || !tb710fu_a750_exp_ready(c.seq,&cx,&mx) || cx!=live.cx || mx!=live.mx)
+        // A2/A3 retain the worker's submission gate across the entire
+        // masked interval. Never reacquire GPU_SET from a powered-off GMU.
+        const bool ready=c.gpuMode ?
+            (c.gpuAttempt && tb710fu_a750_slumber_ready(c.seq,c.gpuMode)==1 &&
+             tb710fu_a750_boot_rails(&cx,&mx)) :
+            (c.gpuHeld && tb710fu_a750_exp_ready(c.seq,&cx,&mx));
+        if (!ready || cx!=live.cx || mx!=live.mx)
             return expFail(c,GpuSeal);
     }
     return true;
@@ -1843,7 +1947,7 @@ bool expCheck(Cycle &c,bool frozen) {
 bool freezeExperiment(Cycle &c) {
     if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&c.expVotes) ||
         !TbExp::extend(experimentTable,gDdrTable,c.experiment,c.expVotes)) return expFail(c,Provenance);
-    if (c.experiment==3 && !c.gpuHeld) {
+    if (c.experiment==3 && !c.gpuMode && !c.gpuHeld) {
         if (!tb710fu_a750_exp_seal(c.seq)) return expFail(c,GpuSeal);
         c.gpuHeld=true;
     }
@@ -1918,6 +2022,17 @@ static bool sealDevice(Cycle &c) {
 }
 
 
+// WillSleep only. The normal OPP1 vote and fresh sleep_bind(seq) precede
+// this request. The input notifier owns sleep_resume on wake and cancel.
+static bool prepareSlumber(Cycle &c) {
+    if (!c.seq || !c.gpuMode) return false;
+    const int accepted=tb710fu_a750_slumber_prepare(c.seq,c.gpuMode);
+    // -1 means admission failed before handing any ticket to the worker.
+    // A timeout after handoff still requires a matching restore receipt.
+    c.gpuAttempt=accepted>=0;
+    return accepted==1 && tb710fu_a750_slumber_ready(c.seq,c.gpuMode)==1;
+}
+
 void takeTrial(unsigned epoch,bool restarted=true) {
     auto &c=gCycle;
     const unsigned code=pending(epoch);
@@ -1925,12 +2040,13 @@ void takeTrial(unsigned epoch,bool restarted=true) {
     disarm();
     c.experiment=gExperiment;
     c.devices=gDevices;
-    gDevices=0;
+    c.gpuMode=gGpuMode;
+    gDevices=gGpuMode=0;
     __atomic_store_n(&gBClaim,0u,__ATOMIC_RELEASE);
     gExperiment=gConfirmedSeq=0;
     c.prepared=driverReadiness(true);
     if (!code && stale) {
-        if (c.experiment || c.devices) {
+        if (c.experiment || c.devices || c.gpuMode) {
             if (c.experiment) c.expError=TicketExpired;
             if (c.devices) c.deviceError=DevicePolicy;
             c.seconds=2;
@@ -1959,8 +2075,10 @@ void takeTrial(unsigned epoch,bool restarted=true) {
         else if (const unsigned veto=driverVeto(c.prepared,false)) stop(veto);
         else if (!gPmicArmed || gPmicStorm || gSleepWakeIrq!=1) stop(LpmRoute);
         else if ((c.required&StorageParked) && !c.ufs) stop(LpmPark);
+        else if (!gpuProfile(c.requested,c.devices,c.experiment,c.gpuMode)) stop(LpmGpu);
         else if (c.devices && !prepareDevices(c)) stop(LpmCohort);
         else if (c.experiment && !beginExperiment(c)) stop(LpmCohort);
+        else if (c.gpuMode && !prepareSlumber(c)) stop(LpmGpu);
         else if (armcpu_sleep_psci_control(1,kSleepStates[c.depth])<0) stop(LpmContext);
         if (c.veto) {
             if (c.devices) finishDevices(c);
@@ -2209,6 +2327,7 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 // before accepting a grade-3 confirmation. Read-only sysctls have no
 // promotion side effects. An update in this gap can only revoke eligibility.
 void reviewDelayed() {
+    if (gCycle.gpuMode) return; // a mixed trial is not a PL388 grade proof
     const unsigned level=gCycle.experiment;
     if (level!=1 && level!=2) return;
     const unsigned bit=1u<<level;
@@ -2532,13 +2651,21 @@ static int partsStatus(struct sysctl_oid *,void *,int part,struct sysctl_req *re
         if (phase!=LpmIdle) return EBUSY;
         const auto &c=gCycle;
         const bool waiting=proofs.pendingSeq && resultReady(proofs.pendingSeq,proofs.pendingCode);
-        const unsigned seen=proofs.singles | (waiting && !proofs.pendingGrade &&
+        const unsigned seen=proofs.singles | (waiting && !proofs.pendingGrade && !proofs.pendingGpu &&
             singleDevice(proofs.pendingCode) ? unitMask(proofs.pendingCode) : 0u);
         n=snprintf(buf,sizeof(buf),
             "v=1 seq=%u c=%u b=%u a=%u grade=%u error=%u undo=%u done=%u singles=%u verified=%u",
             c.seq,c.devices&1u,wifiLevel(c.devices),(c.devices&GpuA)?1u:0u,c.experiment,
             c.deviceError,c.undo,c.deviceDone|((wifiLevel(c.devices) && resultReady(c.seq,c.devices)) ?
                 (c.devices&~3u) : 0u),seen,waiting ? proofs.pendingSeq : proofs.lastSeq);
+        if (c.gpuMode) {
+            if (n<=0 || unsigned(n)>=sizeof(buf)) return EOVERFLOW;
+            const int extra=snprintf(buf+n,sizeof(buf)-unsigned(n),
+                " gpu_mode=%u gpu_attempt=%u gpu_restored=%u",
+                c.gpuMode,unsigned(c.gpuAttempt),unsigned(c.gpuRestored));
+            if (extra<=0 || unsigned(extra)>=sizeof(buf)-unsigned(n)) return EOVERFLOW;
+            n+=extra;
+        }
     } else {
         auto fn=part==UsbC ? tb710fu_cdc_phy_status :
             (part==GpuA ? tb710fu_a750_oob_status : tb710fu_wifi_b_status);
@@ -2551,7 +2678,7 @@ static int partsStatus(struct sysctl_oid *,void *,int part,struct sysctl_req *re
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_c_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, UsbC, deviceSysctl, "I", "One unplugged USB2 PHY park");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_b_once,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, WifiB, deviceSysctl, "I", "One WCN PCIe0 park: 1 D3hot, 2 L2, 3 PHY");
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, WifiB, deviceSysctl, "I", "One WCN PCIe0 D3hot park (B1 only)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_a_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, GpuA, deviceSysctl, "I", "One reversible GPU_SET release");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_devices,
@@ -2562,6 +2689,12 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_b_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, WifiB, partsStatus, "A", "PCIe0 recovery evidence");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_a_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, GpuA, partsStatus, "A", "GPU_SET evidence");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gpu_slumber_test,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, slumberTestSysctl, "I", "Awake pulse: 1 A2, 2 A3, 3 ten A3 cycles");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gpu_slumber_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, slumberStatusSysctl, "A", "A750 slumber and rebuild evidence");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_gpu_mode,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, gpuModeSysctl, "I", "One timed E3 GPU request: 0 off, 1 A2, 2 A3");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -3049,12 +3182,14 @@ static void recordExperiment(const Cycle &c) {
         c.rscRestored==15 && c.rscPayload==c.checks+2 && c.rscArmed==c.checks+1 &&
         (!level || (c.applied && !c.expError)) &&
         c.end>c.begin && c.end-c.begin>=uint64_t(c.seconds/2)*19200000u;
-    if (c.devices) {
+    if (c.devices || c.gpuMode) {
         // A PL389 module cannot manufacture the two PL388 zero-domain
         // observations. A separate proof admits only this tested subset.
         if (ok && !c.deviceError && c.seconds==60 && !recoveryFaults() &&
+            (!c.gpuMode || c.gpuRestored) &&
             c.deviceDone==(c.devices&3u)) {
             proofs.pendingSeq=c.seq; proofs.pendingCode=c.devices; proofs.pendingGrade=level;
+            proofs.pendingGpu=c.gpuMode;
             settleDevices();
         }
         return;
@@ -3094,7 +3229,9 @@ static void complete(bool fromPM) {
     LpmExclusive end(LpmExited);
     if (!end.owns) {
         if (!fromPM) return;
-        if (gBClaim && __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmIdle) {
+        // A cancellation can arrive before this notifier's WillSleep.
+        // Do not leak an unconsumed mode to the next unrelated sleep.
+        if ((gBClaim || gGpuMode) && __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmIdle) {
             stage(0,nextNotice());
             return;
         }
@@ -3110,12 +3247,26 @@ static void complete(bool fromPM) {
     }
     disarm();
     releaseExperiment(gCycle);
+    if (gCycle.gpuAttempt) {
+        // All PM and key-worker exits call sleep_resume before completing.
+        // Consume its matching receipt here, never in unwindMasked().
+        const int result=tb710fu_a750_slumber_restored(gCycle.seq,gCycle.gpuMode);
+        gCycle.gpuRestored=result==1 || result==2;
+        // A safe warm rebuild with no proof of A3 collapse is not a
+        // witnessed success. Never promote that profile to a long trial.
+        if (result==2) stop(LpmGpu);
+        if (!gCycle.gpuRestored) {
+            gCycle.ok=false;
+            gCycle.undo|=LpmGpuRestore;
+            gPoison|=LpmGpuRestore;
+        }
+    }
     if (gCycle.devices) {
         __atomic_store_n(&gBusInterest,0u,__ATOMIC_RELEASE);
         finishDevices(gCycle);
     }
     if (gCycle.undo) {
-        if (!gCycle.entered || gCycle.devices) Journal::publish(Journal::RestoreFailed);
+        if (!gCycle.entered || gCycle.devices || gCycle.gpuAttempt) Journal::publish(Journal::RestoreFailed);
     } else {
         if (gCycle.entered && gCycle.ok && !gCycle.veto) {
             Journal::capture(Journal::statsCycle.f,qtimerTicks());

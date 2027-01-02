@@ -200,6 +200,7 @@ class A750Gate(unittest.TestCase):
         main = next(n for n in ast.parse(BUILDER.read_text()).body
                     if isinstance(n,ast.FunctionDef) and n.name=="main")
         start,end = [i for i,n in enumerate(main.body) if isinstance(n,ast.Assign)
+                     and isinstance(n.targets[0],ast.Name)
                      and n.targets[0].id in ("submit_source","gen_submit")]
         part = ast.Module(body=main.body[start:end+1],type_ignores=[])
         with tempfile.TemporaryDirectory() as d:

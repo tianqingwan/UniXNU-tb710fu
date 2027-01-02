@@ -60,6 +60,8 @@ enum { AdrenoHfiSuccess, THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWA
 uint32_t native_gpu_dcvs[4];
 struct { struct { uint32_t pending_header, poisoned; } hfi; uint32_t poisoned; } gGmuDevice{};
 bool gGraphicsLive = true;
+unsigned gSlPoisoned;
+bool slWorker(unsigned &,uint32_t &) { assert(false); return false; }
 """, stamps, section("volatile uint32_t gSmmuGlobalFault =", "volatile uint32_t gGmuDmaPhase"),
             section("uint32_t gDcvsState =", "struct GpuLlccSliceState"),
             section("static volatile uint32_t gGpuResetting", "IOReturn gpuRestartHandler"), r"""
