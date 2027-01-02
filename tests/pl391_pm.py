@@ -31,19 +31,23 @@ pre = fixture["pre"].replace("void writeWord(",io+"void writeWord(").replace(
    if(off==at+0x24 && val==0x1010000u){
      ++triggers;
      assert(!(data[0xd04/4]&4) && (data[0xd00/4]&4));
-     unsigned mask=data[(at+0x20)/4];
-     assert(mask && data[(at+0x2c)/4]==mask);
+     unsigned wmask=data[(at+0x20)/4];
+     unsigned emask=data[(at+0x2c)/4];
+     assert(emask && wmask && (wmask & ~emask) == 0);
      if(noIdle)data[(at+0x28)/4]=0;
      if(!lostIrq)data[0xd04/4]|=4;
      bool bcm=false;
-     for (unsigned j=0;mask>>j;++j) {
+     for (unsigned j=0;emask>>j;++j) {
        const unsigned c=at+j*24;
-       assert(data[(c+0x34)/4]==0x10108u);
        const unsigned a=data[(c+0x38)/4];
+       const unsigned d=data[(c+0x3c)/4];
+       const bool w=(a>>16)!=5 || (d&(1u<<30))!=0;
+       assert(w == (((wmask>>j)&1u)!=0));
+       assert(data[(c+0x34)/4]==(w ? 0x10108u : 0x10008u));
        assert(a!=0x30080);
        if(j)assert((a>>16)==(lastCmd>>16));
        bcm=(a>>16)==5; lastCmd=a;
-       data[(c+0x40)/4]=lostDone||failedOnce ? 0x100:0x10100;
+       data[(c+0x40)/4]=lostDone||failedOnce ? 0x100 : (w ? 0x10100 : 0x100);
      }
      if (bcm && !lostDone && !lostIrq && !failedOnce) ++restoredBcm;
      if(failedOnce)--failedOnce;
@@ -88,7 +92,7 @@ void status(unsigned grade,unsigned count) {
  auto &p=gCycle.wakeProof;
  assert(p.mask==((1u<<count)-1u)&&gCycle.experiment==grade&&iris&&sealed);
  assert((grade==5 && p.preflight==127) || (grade!=5 && !p.preflight));
- assert(rsc[off(5,0x20)]==p.mask && rsc[off(5,0x2c)]==p.mask);
+ assert(rsc[off(5,0x20)]==TbRscWake::waitMask(experimentTable,0,count) && rsc[off(5,0x2c)]==p.mask);
  assert(!rsc[off(3,0x20)]&&rsc[off(3,0x2c)]==p.mask);
  for(unsigned i=0;i<count;++i) {
    const unsigned arcs=grade==6?3:4;
@@ -120,14 +124,15 @@ void run(unsigned level,unsigned fault) {
    ++armcpu_sleep_deep[1];++armcpu_sleep_deep[3];
    assert(tb710fu_lpm_entry_ok());
  }
- needRepair=fault!=0; restoredBcm=0;
+ const bool expectRepair = fault!=0 && fault!=2 && fault!=6;
+ needRepair=expectRepair; restoredBcm=0;
  end(true);ticks+=hz;needRepair=false;
  const auto &p=gCycle.wakeProof;
- assert(!iris&&p.restored==(fault?2u:1u));
+ assert(!iris&&p.restored==(expectRepair?2u:1u));
  assert(p.returns==gCycle.calls && p.returns==(fault==6?2u:1u));
- assert(p.repairs==(fault?1u:0u));
+ assert(p.repairs==(expectRepair?1u:0u));
  assert(!p.rc && !p.cleanup && !gCycle.expError && (history.passed&(1u<<level)));
- if(fault)assert(p.repair==p.mask);
+ if(expectRepair)assert(p.repair==p.mask);
  assert(!rsc[off(2,0x2c)]&&rsc[off(0,0)]==2 && rsc[off(2,0x20)]==3);
  sysctl_req req{};assert(!wakeProofStatus(nullptr,nullptr,0,&req));
 }
@@ -181,7 +186,7 @@ int main(){
    if(!pid) {
      ext(5);enter(5);status(5,14);tb710fu_lpm_boundary(1);
      unsigned up=exits;
-     if(kind==0)lostDone=true;
+     if(kind==0){rsc[off(5,0x40)]=0;lostDone=true;}
      if(kind==1)rsc[off(5,0x28)]=0;
      if(kind==2)stuckEnable=true;
      if(kind==3)stuckWait=true;

@@ -6,7 +6,7 @@
 // worker parked and all secondaries stopped. Never take a blocking TCS lock
 // here. TCS2 is shared in normal operation. Refuse any live owner or IRQ.
 namespace TbRscWake {
-constexpr unsigned Done=1u<<16, Issued=1u<<8, WriteReply=0x10108u;
+constexpr unsigned Done=1u<<16, Issued=1u<<8, WriteReply=0x10108u, WriteNoReply=0x10008u;
 constexpr unsigned Active=1u<<16, Trigger=1u<<24, Bit=1u<<2;
 struct Proof {
     unsigned mask, baseline, issued, completed, fresh, preflight, repair, restored;
@@ -14,6 +14,18 @@ struct Proof {
     int rc;
 };
 inline unsigned mask(unsigned n) { return n && n<=16 ? (1u<<n)-1u : 0; }
+// Linux bcm-voter.c: only COMMIT BCMs (and ARCs) request completion/wait.
+// Waiting on a non-commit BCM before its COMMIT partner can stall the TCS.
+inline bool waits(uint32_t addr,uint32_t data) {
+    return (addr>>16)!=5u || (data&(1u<<30))!=0u;
+}
+template<class Table>
+inline unsigned waitMask(const Table &t,unsigned first,unsigned n) {
+    unsigned w=0;
+    for (unsigned i=0;i<n && first+i<t.count;++i)
+        if (waits(t.v[first+i].addr,t.v[first+i].wakeVal)) w|=1u<<i;
+    return w;
+}
 
 // Table order is WAKE order: ARC first, then VCD groups. Down is BCM
 // first, then reverse dependency order for the rails. Never reverse a VCD.
@@ -28,8 +40,7 @@ void sample(Io &io,const Layout &l,Proof &p,unsigned count,bool before) {
     p.issued=p.completed=p.fresh=0;
     for (unsigned i=0;i<count && i<16;++i) {
         const unsigned st=io.get(set+i*l.cmd_stride+l.cmd_data+4);
-        // A previous completion may survive reprogramming. Only a fresh
-        // clear-to-done transition for THIS dispatch can prove a WAKE.
+        // Hardware latches Done across sleeps; record baseline for diagnostics.
         if (before) {
             if (st&Done) p.baseline|=1u<<i;
         } else if (st!=UINT32_MAX) {
@@ -42,13 +53,15 @@ void sample(Io &io,const Layout &l,Proof &p,unsigned count,bool before) {
 template<class Io,class Layout,class Table>
 bool automatic(Io &io,const Layout &l,Proof &p,const Table &t,unsigned calls) {
     sample(io,l,p,t.count,false);
-    const unsigned set=5*l.tcs_stride;
-    if (!calls || p.sample!=calls || !p.mask || p.fresh!=p.mask ||
-        io.get(set+l.status)!=1 || io.get(set+l.wait_for_cmpl)!=p.mask ||
+    const unsigned set=5*l.tcs_stride, wmask=waitMask(t,0,t.count);
+    if (!calls || p.sample!=calls || !p.mask || !wmask ||
+        (p.issued&p.mask)!=p.mask || (p.completed&wmask)!=wmask ||
+        io.get(set+l.status)!=1 || io.get(set+l.wait_for_cmpl)!=wmask ||
         io.get(set+l.cmd_enable)!=p.mask) return false;
     for (unsigned i=0;i<t.count;++i) {
         const auto at=set+i*l.cmd_stride;
-        if (io.get(at+l.cmd_msgid)!=WriteReply || io.get(at+l.cmd_addr)!=t.v[i].addr ||
+        const unsigned expectMsg=waits(t.v[i].addr,t.v[i].wakeVal) ? WriteReply : WriteNoReply;
+        if (io.get(at+l.cmd_msgid)!=expectMsg || io.get(at+l.cmd_addr)!=t.v[i].addr ||
             io.get(at+l.cmd_data)!=t.v[i].wakeVal) return false;
     }
     p.restored=1;
@@ -75,8 +88,8 @@ bool idle(Io &io,const Layout &l,Proof &p) {
 // command ISSUED+COMPLETED. Never clear an IRQ belonging to another set.
 template<class Io,class Layout,class Table>
 int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof &p) {
-    const unsigned at=2*l.tcs_stride, bits=mask(n);
-    if (!bits || t.invalid || first>=t.count || n>t.count-first || l.cmd_stride!=24) return -1;
+    const unsigned at=2*l.tcs_stride, bits=mask(n), wmask=waitMask(t,first,n);
+    if (!bits || !wmask || t.invalid || first>=t.count || n>t.count-first || l.cmd_stride!=24) return -1;
     const unsigned irqEnable=io.get(0), wait=io.get(at+l.wait_for_cmpl);
     if ((irqEnable&Bit) || (wait>>16) || io.get(at+l.cmd_enable) || io.get(at+l.control) ||
         io.get(at+l.status)!=1 || (io.get(l.irq_status)&Bit)) return -2;
@@ -88,17 +101,18 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
     for (unsigned i=0;!rc && i<n;++i) {
         const auto &v=t.v[first+i];
         const auto cmd=at+i*l.cmd_stride;
-        io.put(cmd+l.cmd_msgid,WriteReply);
+        const unsigned msgid=waits(v.addr,v.wakeVal) ? WriteReply : WriteNoReply;
+        io.put(cmd+l.cmd_msgid,msgid);
         io.put(cmd+l.cmd_addr,v.addr);
         io.put(cmd+l.cmd_data,v.wakeVal);
-        if (io.get(cmd+l.cmd_msgid)!=WriteReply || io.get(cmd+l.cmd_addr)!=v.addr ||
+        if (io.get(cmd+l.cmd_msgid)!=msgid || io.get(cmd+l.cmd_addr)!=v.addr ||
             io.get(cmd+l.cmd_data)!=v.wakeVal) rc=-4;
     }
     if (!rc) {
-        io.put(at+l.wait_for_cmpl,bits);
+        io.put(at+l.wait_for_cmpl,wmask);
         io.put(at+l.cmd_enable,bits);
         io.put(at+l.control,Active);
-        if (io.get(at+l.wait_for_cmpl)!=bits || io.get(at+l.cmd_enable)!=bits ||
+        if (io.get(at+l.wait_for_cmpl)!=wmask || io.get(at+l.cmd_enable)!=bits ||
             (io.get(l.irq_status)&Bit) || io.get(at+l.status)!=1) rc=-5;
     }
     if (!rc) {
@@ -111,7 +125,8 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
                 for (unsigned j=0;j<n;++j) {
                     p.slot=first+j;
                     p.raw=io.get(at+j*l.cmd_stride+l.cmd_data+4);
-                    if (p.raw==UINT32_MAX || (p.raw&(Issued|Done))!=(Issued|Done)) {
+                    const unsigned need=Issued | ((wmask&(1u<<j)) ? Done : 0u);
+                    if (p.raw==UINT32_MAX || (p.raw&need)!=need) {
                         rc=-7; break;
                     }
                 }

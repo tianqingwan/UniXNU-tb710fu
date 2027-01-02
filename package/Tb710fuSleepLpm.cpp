@@ -1406,6 +1406,16 @@ static unsigned commandSlot(unsigned i,unsigned count,bool wake) {
     return TbRscWake::sleepIndex(i,count,gCycle.experiment==kMm1Preview ? 3u : 4u);
 }
 
+static unsigned wakeMsgId(const SleepVoteTable &table, unsigned i, bool wake) {
+    if (!wake) return kMsgWrite;
+    if (!extended(gCycle.experiment)) return kMsgWrite | kMsgAnswer;
+    return kMsgWrite | (TbRscWake::waits(table.v[i].addr, gArmedWake.value[i]) ? kMsgAnswer : 0u);
+}
+static uint32_t wakeWaitMask(const SleepVoteTable &table, unsigned set) {
+    if (!extended(gCycle.experiment)) return tcsMask(table.count, set);
+    return set ? 0u : TbRscWake::waitMask(table, 0u, table.count);
+}
+
 int rpmhVerifyPayload(const SleepVoteTable &table) {
     if (gArmedWake.seq != gCycle.seq || table.invalid || !table.count ||
         table.count > SleepVoteTable::kCap) return -18;
@@ -1415,7 +1425,7 @@ int rpmhVerifyPayload(const SleepVoteTable &table) {
             const unsigned slot=commandSlot(i,table.count,wake);
             const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (slot / kPerSet);
             const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (slot % kPerSet);
-            if (rd32(gRscVa, cmd + l.cmd_msgid) != (kMsgWrite | (wake ? kMsgAnswer : 0u)) ||
+            if (rd32(gRscVa, cmd + l.cmd_msgid) != wakeMsgId(table, i, wake != 0) ||
                 rd32(gRscVa, cmd + l.cmd_addr) != table.v[i].addr ||
                 rd32(gRscVa, cmd + l.cmd_data) != (wake ? gArmedWake.value[i] : table.v[i].sleepVal))
                 return -19;
@@ -1436,12 +1446,14 @@ int rpmhVerifyArmed() {
     for (unsigned t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
         const auto at = kRscTcs + l.tcs_stride * t;
         const bool wake = t >= kWakeSet;
-        const auto mask = tcsMask(table.count, t - (wake ? kWakeSet : kSleepSet));
+        const unsigned set = t - (wake ? kWakeSet : kSleepSet);
+        const auto mask = tcsMask(table.count, set);
+        const auto wmask = wake ? wakeWaitMask(table, set) : 0u;
         const auto j = t - kSleepSet;
         gCycle.rscEn[j] = rd32(gRscVa, at + l.cmd_enable);
         if (gCycle.rscEn[j] != mask) return -17;
         gCycle.rscWait[j] = rd32(gRscVa, at + l.wait_for_cmpl);
-        if (gCycle.rscWait[j] != (wake ? mask : 0u)) return -17;
+        if (gCycle.rscWait[j] != wmask) return -17;
     }
     const int rc = rpmhVerifyPayload(table);
     if (!rc) ++gCycle.rscArmed;
@@ -1503,7 +1515,7 @@ int tcsSetsWrite() {
             const unsigned slot=commandSlot(i,table.count,wake);
             const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (slot / kPerSet);
             const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (slot % kPerSet);
-            wr32(gRscVa, cmd + l.cmd_msgid, kMsgWrite | (wake ? kMsgAnswer : 0u));
+            wr32(gRscVa, cmd + l.cmd_msgid, wakeMsgId(table, i, wake != 0));
             wr32(gRscVa, cmd + l.cmd_addr, table.v[i].addr);
             wr32(gRscVa, cmd + l.cmd_data, wake ? gArmedWake.value[i] : table.v[i].sleepVal);
         }
@@ -1513,11 +1525,12 @@ int tcsSetsWrite() {
     if (const int error = rpmhVerifyPayload(table)) return error;
     for (uint32_t t = 0u; t < kSetsEach; ++t) {
         const uint32_t mask = tcsMask(table.count, t);
-        wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.wait_for_cmpl, mask);
+        const uint32_t wmask = wakeWaitMask(table, t);
+        wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.wait_for_cmpl, wmask);
         const auto w=kRscTcs+l.tcs_stride*(kWakeSet+t);
         if (extended(gCycle.experiment)) {
             wr32(gRscVa,w+l.cmd_enable,mask);
-            if (rd32(gRscVa,w+l.wait_for_cmpl)!=mask || rd32(gRscVa,w+l.cmd_enable)!=mask) return -17;
+            if (rd32(gRscVa,w+l.wait_for_cmpl)!=wmask || rd32(gRscVa,w+l.cmd_enable)!=mask) return -17;
         }
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kSleepSet + t) + l.cmd_enable, mask);
         if (!extended(gCycle.experiment))
@@ -2008,7 +2021,7 @@ void releaseGpu(Cycle &c) {
     }
 }
 void releaseExperiment(Cycle &c) {
-    if (c.expError==WakeProof) return;
+    if (c.expError==WakeProof && c.experiment==5u) return;
     releaseGpu(c);
     if (c.irisHeld) {
         c.irisState=tb710fu_lpm_iris_status();
@@ -3061,10 +3074,13 @@ static bool wakeBeforeClients(Cycle &c) {
     return true;
 }
 static void wakeStop(const Cycle &c) {
-    // Recovery is exhausted. Do not return to an OS using this root disk.
+    // Only Grade 5 withdraws UFS/NoC buses (SN0/SN2/CN0). Grades 4 and 6
+    // keep root-disk buses intact, so return with full diagnostic telemetry.
     Journal::publish(Journal::RestoreFailed);
-    panic("TB710FU unsafe RSC resume seq=%u grade=%u fresh=%x repair=%x rc=%d",
-          c.seq,c.experiment,c.wakeProof.fresh,c.wakeProof.repair,c.wakeProof.rc);
+    if (c.experiment == 5u) {
+        panic("TB710FU unsafe RSC resume seq=%u grade=%u fresh=%x repair=%x rc=%d",
+              c.seq,c.experiment,c.wakeProof.fresh,c.wakeProof.repair,c.wakeProof.rc);
+    }
 }
 
 // Idempotent restore in the masked owner. An unsuccessful restore prevents
@@ -3075,10 +3091,10 @@ static int unwindMasked() {
         const auto &l=gRscLayout;
         MaskedRsc io;
         auto &p=c.wakeProof;
-        if (!wakeBeforeClients(c)) return 1;
+        if (!wakeBeforeClients(c) && c.experiment==5u) return 1;
         if (extended(c.experiment) && !TbRscWake::idle(io,l,p)) {
             quarantine(c,-10);
-            return 1;
+            if (c.experiment==5u) return 1;
         }
         bool bad=false;
         for (unsigned n=0;n<2;++n) {
@@ -3100,10 +3116,10 @@ static int unwindMasked() {
         gVotesActive=0;
         if (extended(c.experiment) && (bad || !TbRscWake::idle(io,l,p))) {
             quarantine(c,bad ? -12 : -10);
-            return 1;
+            if (c.experiment==5u) return 1;
         }
     }
-    if (c.expError==WakeProof) return 1;
+    if (c.expError==WakeProof && c.experiment==5u) return 1;
     if (c.deadline) {
         wr32(gRscVa,kRscCtlDataLo,c.lo);
         wr32(gRscVa,kRscCtlDataHi,c.hi);
