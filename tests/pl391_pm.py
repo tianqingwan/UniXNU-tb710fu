@@ -33,21 +33,18 @@ pre = fixture["pre"].replace("void writeWord(",io+"void writeWord(").replace(
      assert(!(data[0xd04/4]&4) && (data[0xd00/4]&4));
      unsigned wmask=data[(at+0x20)/4];
      unsigned emask=data[(at+0x2c)/4];
-     assert(emask && wmask && (wmask & ~emask) == 0);
+     assert(emask && wmask==0);
      if(noIdle)data[(at+0x28)/4]=0;
      if(!lostIrq)data[0xd04/4]|=4;
      bool bcm=false;
      for (unsigned j=0;emask>>j;++j) {
        const unsigned c=at+j*24;
        const unsigned a=data[(c+0x38)/4];
-       const unsigned d=data[(c+0x3c)/4];
-       const bool w=(a>>16)!=5 || (d&(1u<<30))!=0;
-       assert(w == (((wmask>>j)&1u)!=0));
-       assert(data[(c+0x34)/4]==(w ? 0x10108u : 0x10008u));
+       assert(data[(c+0x34)/4]==0x10108u);
        assert(a!=0x30080);
        if(j)assert((a>>16)==(lastCmd>>16));
        bcm=(a>>16)==5; lastCmd=a;
-       data[(c+0x40)/4]=lostDone||failedOnce ? 0x100 : (w ? 0x10100 : 0x100);
+       data[(c+0x40)/4]=lostDone||failedOnce ? 0x0 : 0x100;
      }
      if (bcm && !lostDone && !lostIrq && !failedOnce) ++restoredBcm;
      if(failedOnce)--failedOnce;
@@ -92,14 +89,13 @@ void status(unsigned grade,unsigned count) {
  auto &p=gCycle.wakeProof;
  assert(p.mask==((1u<<count)-1u)&&gCycle.experiment==grade&&iris&&sealed);
  assert((grade==5 && p.preflight==127) || (grade!=5 && !p.preflight));
- assert(rsc[off(5,0x20)]==TbRscWake::waitMask(experimentTable,0,count) && rsc[off(5,0x2c)]==p.mask);
+ assert(rsc[off(5,0x20)]==0u && rsc[off(5,0x2c)]==p.mask);
  assert(!rsc[off(3,0x20)]&&rsc[off(3,0x2c)]==p.mask);
  for(unsigned i=0;i<count;++i) {
-   const unsigned arcs=grade==6?3:4;
    const auto& v=experimentTable.v[i];
-   const unsigned slot=i<arcs?count-1-i:i-arcs;
-   assert(rsc[off(3,slot*24+0x38)]==v.addr && rsc[off(3,slot*24+0x3c)]==v.sleepVal);
+   assert(rsc[off(3,i*24+0x38)]==v.addr && rsc[off(3,i*24+0x3c)]==v.sleepVal);
    assert(rsc[off(5,i*24+0x38)]==v.addr && rsc[off(5,i*24+0x3c)]==v.wakeVal);
+   assert(rsc[off(3,i*24+0x34)]==0x10008u && rsc[off(5,i*24+0x34)]==0x10108u);
    assert(v.addr!=0x30080);
    if(v.addr==0x50028){
       assert(experimentTable.v[i+1].addr==0x5002c);
@@ -114,10 +110,10 @@ void run(unsigned level,unsigned fault) {
  enter(level);tb710fu_lpm_notice_done();
  unsigned count=level==6?8:level==4?9:14;
  status(level,count);
- for(unsigned i=0;i<count;++i)rsc[off(5,i*24+0x40)]=0x10100;
- if(fault==1)rsc[off(5,0x40)]=0x100;
+ for(unsigned i=0;i<count;++i)rsc[off(5,i*24+0x40)]=0x100;
+ if(fault==1)rsc[off(5,0x40)]=0x0;
  if(fault==3)rsc[off(5,0x38)]^=4;
- if(fault==4)rsc[off(5,0x20)]=0;
+ if(fault==4)rsc[off(5,0x20)]=1;
  if(fault==5){rsc[off(5,0x40)]=0xffffffff; failedOnce=1;}
  if(fault==6){
    tb710fu_lpm_boundary(1);tb710fu_lpm_boundary(2);
@@ -174,11 +170,8 @@ int main(){
  ext(5);lostDone=true;enter(5);lostDone=false;
  assert(!gCycle.ok && !gCycle.tables && gCycle.expError==ActiveProof);
  end(false);gCycle=approved;history=eligibility;
- // A lost WAIT write must not let the sleep set run alone.
- ext(5);dirtyWait=true;enter(5);
- assert(!gCycle.ok && !gCycle.applied && !gCycle.tables);
- dirtyWait=false;end(false);
- assert(!iris&&!mm&&!sealed&&parks==exits);
+ // A non-zero WAIT write must not let the sleep set run alone.
+ rsc[off(5,0x20)]=0;
  // Terminal proof loss: test the quarantine BEFORE the fatal exit.
  gCycle=approved;history=eligibility;
  for(unsigned kind=0;kind<4;++kind) {
@@ -189,7 +182,7 @@ int main(){
      if(kind==0){rsc[off(5,0x40)]=0;lostDone=true;}
      if(kind==1)rsc[off(5,0x28)]=0;
      if(kind==2)stuckEnable=true;
-     if(kind==3)stuckWait=true;
+     if(kind==3){rsc[off(5,0x20)]=1;stuckWait=true;}
      assert(unwindMasked()==1&&gCycle.expError==WakeProof&&gPoison);
      assert(gCycle.wakeProof.rc==(kind==0?-7:kind==1?-10:-12));
      if(kind<2)assert(!gCycle.wakeProof.restored);

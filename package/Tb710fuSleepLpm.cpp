@@ -340,6 +340,7 @@ struct Cycle {
     unsigned seq, requested, depth, tier, ufs, seconds, entered, veto, undo, wake;
     unsigned prepared, required, ready, known, awake;
     unsigned experiment, expError;
+    bool skipMm1;
     unsigned devices, deviceError, deviceDone;
     unsigned gpuMode;
     bool gpuAttempt, gpuRestored;
@@ -1425,19 +1426,21 @@ struct MaskedRsc {
     void put(unsigned offset,unsigned value) { wr32(gRscVa,kRscTcs+offset,value); }
     void delay() const { spinUs(10); }
 };
-static unsigned commandSlot(unsigned i,unsigned count,bool wake) {
-    if (wake || !extended(gCycle.experiment)) return i;
-    return TbRscWake::sleepIndex(i,count,gCycle.experiment==kMm1Preview ? 3u : 4u);
+static unsigned commandSlot(unsigned i,unsigned,bool) {
+    // Match Linux rpmh.c / OnePlus piano_rpmh_plan_flush: keep identical
+    // BCM-first, ARC-after slot order in both SLEEP and WAKE TCSes.
+    return i;
 }
 
-static unsigned wakeMsgId(const SleepVoteTable &table, unsigned i, bool wake) {
-    if (!wake) return kMsgWrite;
-    if (!extended(gCycle.experiment)) return kMsgWrite | kMsgAnswer;
-    return kMsgWrite | (TbRscWake::waits(table.v[i].addr, gArmedWake.value[i]) ? kMsgAnswer : 0u);
+static unsigned wakeMsgId(const SleepVoteTable &, unsigned, bool wake) {
+    // Linux rpmh.c send_single: WAKE sets RESP_REQ on every command; SLEEP omits it.
+    return wake ? (kMsgWrite | kMsgAnswer) : kMsgWrite;
 }
 static uint32_t wakeWaitMask(const SleepVoteTable &table, unsigned set) {
-    if (!extended(gCycle.experiment)) return tcsMask(table.count, set);
-    return set ? 0u : TbRscWake::waitMask(table, 0u, table.count);
+    // Linux rpmh-rsc.c & OnePlus v0.8.0: never write CMD_WAIT_FOR_CMPL (0x20)
+    // on extended SLEEP/WAKE TCSes (keep 0); retain legacy grade 1..3 behavior.
+    if (extended(gCycle.experiment)) return 0u;
+    return tcsMask(table.count, set);
 }
 
 int rpmhVerifyPayload(const SleepVoteTable &table) {
@@ -1489,8 +1492,9 @@ int tcsSetsWrite() {
     const int rc = snapshotWakeVotes(table, gArmedWake);
     if (rc) return rc;
     if (extended(gCycle.experiment)) {
-        if (gRscLayout.cmd_stride!=24 || table.count!=(gCycle.experiment==5 ? 14u :
-                gCycle.experiment==4 ? 9u : 8u)) return -18;
+        const unsigned expectedCount = (gCycle.experiment==5 ? 14u :
+            gCycle.experiment==4 ? 9u : 8u) - (gCycle.skipMm1 && gCycle.experiment!=kMm1Preview ? 1u : 0u);
+        if (gRscLayout.cmd_stride!=24 || table.count!=expectedCount) return -18;
         for (unsigned i=0;i<table.count;++i) {
             const auto &v=table.v[i];
             if ((gCycle.rscClear&(1u<<i)) ||
@@ -1588,6 +1592,7 @@ struct ControlLock {
 constexpr unsigned kUnit = 100000u;
 constexpr uint64_t kLifetime = 60ull * 19200000ull;
 unsigned gDefaultDepth=3, gNotice, gForNotice, gTicket;
+unsigned gSkipMm1;
 uint64_t gIssued;
 unsigned gExperiment, gConfirmedSeq;
 // The three fields belong to the same timed ticket as the RPMh grade.
@@ -1958,7 +1963,7 @@ static bool extendedProof(unsigned code,unsigned level,unsigned parts,unsigned m
         !c.seq || !c.ok || c.veto || c.undo || c.expError || c.deviceError ||
         !c.applied || c.seconds!=60 || c.devices!=parts || c.gpuMode!=mode) return false;
     const unsigned previous=code==301800 ? level :
-        level==5 ? 4u : level==4 ? kMm1Preview : 3u;
+        level==5 ? 4u : level==4 ? (gSkipMm1 ? 3u : kMm1Preview) : 3u;
     if (c.experiment!=previous && c.experiment!=level) return false;
     if (parts || mode) return proofs.lastSeq==c.seq && proofs.lastGrade==c.experiment &&
         proofs.lastCode==parts && proofs.lastGpu==mode;
@@ -1980,6 +1985,18 @@ bool confirmed() {
 
 void reviewDelayed();
 int expSysctl(struct sysctl_oid *oid, void *, int control, struct sysctl_req *req) {
+    if (control==3) {
+        int val=int(gSkipMm1);
+        const int err=sysctl_handle_int(oid,&val,0,req);
+        if (err || !req->newptr) return err;
+        if (val<0 || val>1) return EINVAL;
+        ControlLock guard;
+        if (!guard.lock) return ENODEV;
+        LpmExclusive edit;
+        if (!edit.owns) return EBUSY;
+        gSkipMm1=unsigned(val);
+        return 0;
+    }
     const bool confirm=control==1, preview=control==2;
     unsigned epoch, prior, selected, parts, mode;
     uint64_t issued;
@@ -2110,7 +2127,7 @@ bool expCheck(Cycle &c,bool frozen) {
 
 bool freezeExperiment(Cycle &c) {
     if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&c.expVotes) ||
-        !TbExp::extend(experimentTable,gDdrTable,c.experiment,c.expVotes)) return expFail(c,Provenance);
+        !TbExp::extend(experimentTable,gDdrTable,c.experiment,c.expVotes,c.skipMm1)) return expFail(c,Provenance);
     if (c.experiment>=3 && !c.gpuMode && !c.gpuHeld) {
         if (!tb710fu_a750_exp_seal(c.seq)) return expFail(c,GpuSeal);
         c.gpuHeld=true;
@@ -2203,11 +2220,13 @@ void takeTrial(unsigned epoch,bool restarted=true) {
     const unsigned stale=__atomic_exchange_n(&gTicket,0u,__ATOMIC_ACQ_REL);
     disarm();
     c.experiment=gExperiment;
+    c.skipMm1=(gSkipMm1!=0u && c.experiment!=kMm1Preview);
     c.devices=gDevices;
     c.gpuMode=gGpuMode;
     gDevices=gGpuMode=0;
     __atomic_store_n(&gBClaim,0u,__ATOMIC_RELEASE);
     gExperiment=gConfirmedSeq=0;
+    gSkipMm1=0;
     c.prepared=driverReadiness(true);
     if (!code && stale) {
         if (c.experiment || c.devices || c.gpuMode) {
@@ -2889,6 +2908,9 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_once,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_mm1_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 2, expSysctl, "I", "One MM1-only addition to level 3 (eight votes)");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_skip_mm1,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 3, expSysctl, "I", "One-shot omit MM1 (0x5002c) in grades 4-5 while MDSS stays powered");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_confirm,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 1, expSysctl, "I", "Separate attended level 3-5 confirmation for this trial only");

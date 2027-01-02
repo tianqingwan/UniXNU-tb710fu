@@ -58,12 +58,13 @@ struct Progress {
 // Sort complete BCM groups inside a single TCS. MM0/MM1 stay adjacent even
 // if the catalog contains additional resources in their VCD. A BCM with
 // VALID clear releases demand. The last command still needs COMMIT.
-template<class Table> bool group(Table &out,const Votes &v,unsigned start,unsigned end) {
+template<class Table> bool group(Table &out,const Votes &v,unsigned start,unsigned end,bool skipMm1=false) {
     constexpr unsigned capacity=16;
     const uint32_t data[]={v.mc0,v.sh0,v.acv,v.mm,v.mm1,v.sh1,v.sn0,v.sn2,v.cn0,v.qup1};
     unsigned order[BusCount],n=0,at=out.count;
-    if (end>BusCount || start>=end || at+end-start>capacity) return false;
+    if (end>BusCount || start>=end) return false;
     for (unsigned i=start;i<end;++i) {
+        if (skipMm1 && i==4u) continue;
         if (v.vcd[i]==255 || (data[i]&(0x80000000u|Valid))!=Valid ||
             (i!=2 && !(data[i]&(Valid-1u)))) return false;
         unsigned pos=n++;
@@ -73,6 +74,7 @@ template<class Table> bool group(Table &out,const Votes &v,unsigned start,unsign
         }
         order[pos]=i;
     }
+    if (!n || at+n>capacity) return false;
     for (unsigned i=0;i<n;++i) {
         const unsigned b=order[i];
         const uint32_t tail=(i+1==n || v.vcd[b]!=v.vcd[order[i+1]]) ? Commit : 0u;
@@ -92,17 +94,23 @@ template<class Table> bool confirmPlan(Table &out,unsigned level,const Votes &v)
            group(out,v,5,BusCount) && out.count==7;
 }
 
-template<class Table> bool extend(Table &out,const Table &base,unsigned grade,const Votes &v) {
+template<class Table> bool extend(Table &out,const Table &base,unsigned grade,const Votes &v,bool skipMm1=false) {
     if (grade==4 || grade==5 || grade==6) {
         out.clear();
+        const bool omitMm1 = skipMm1 && grade!=6;
         if (base.invalid || base.count!=3 || v.xo!=3 || !v.mx || v.mx>15 || !v.cx || v.cx>15 ||
-            v.vcd[3]!=4 || v.vcd[4]!=4 || (grade!=6 && (!v.mxc || v.mxc>15))) return false;
+            v.vcd[3]!=4 || (!omitMm1 && v.vcd[4]!=4) || (grade!=6 && (!v.mxc || v.mxc>15))) return false;
         for (unsigned i=0;i<3;++i)
             if (base.v[i].addr!=Bus[i] || base.v[i].sleepVal!=Commit) return false;
-        if (out.add(Xo,0,v.xo)!=0 || out.add(Mx,0,v.mx)!=1 || out.add(Cx,0,v.cx)!=2 ||
-            (grade!=6 && out.add(Mxc,0,v.mxc)!=3)) return false;
-        return group(out,v,0,grade==5 ? BusCount : 5u) &&
-               out.count==(grade==5 ? 14u : grade==4 ? 9u : 8u);
+        // Match Linux rpmh.c / OnePlus piano_rpmh_plan_flush: pack VCD-grouped
+        // BCMs first, followed by ARCs, in the same order for SLEEP and WAKE.
+        if (!group(out,v,0,grade==5 ? BusCount : 5u,omitMm1)) return false;
+        const unsigned bcmCount = out.count;
+        if (out.add(Xo,0,v.xo)!=int(bcmCount) || out.add(Mx,0,v.mx)!=int(bcmCount+1u) ||
+            out.add(Cx,0,v.cx)!=int(bcmCount+2u) ||
+            (grade!=6 && out.add(Mxc,0,v.mxc)!=int(bcmCount+3u))) return false;
+        const unsigned want = (grade==5 ? 14u : grade==4 ? 9u : 8u) - (omitMm1 ? 1u : 0u);
+        return !out.invalid && out.count==want;
     }
     if (grade<1 || grade>3 || base.invalid || base.count!=3 || v.xo!=3) return false;
     // Preserve the proven three-command prefix, including the ACV commit.

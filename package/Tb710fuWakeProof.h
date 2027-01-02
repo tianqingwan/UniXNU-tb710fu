@@ -53,15 +53,17 @@ void sample(Io &io,const Layout &l,Proof &p,unsigned count,bool before) {
 template<class Io,class Layout,class Table>
 bool automatic(Io &io,const Layout &l,Proof &p,const Table &t,unsigned calls) {
     sample(io,l,p,t.count,false);
-    const unsigned set=5*l.tcs_stride, wmask=waitMask(t,0,t.count);
-    if (!calls || p.sample!=calls || !p.mask || !wmask ||
-        (p.issued&p.mask)!=p.mask || (p.completed&wmask)!=wmask ||
-        io.get(set+l.status)!=1 || io.get(set+l.wait_for_cmpl)!=wmask ||
+    const unsigned set=5*l.tcs_stride;
+    // Linux rpmh-rsc.c & OnePlus v0.8.0: SLEEP/WAKE TCSes leave WAIT_FOR_CMPL=0
+    // and set RESP_REQ on every WAKE command. CMD_STATUS.Done is not guaranteed
+    // when WAIT_FOR_CMPL=0; require idle TCS, full enable, full ISSUED, and payload match.
+    if (!calls || p.sample!=calls || !p.mask ||
+        (p.issued&p.mask)!=p.mask ||
+        io.get(set+l.status)!=1 || io.get(set+l.wait_for_cmpl)!=0u ||
         io.get(set+l.cmd_enable)!=p.mask) return false;
     for (unsigned i=0;i<t.count;++i) {
         const auto at=set+i*l.cmd_stride;
-        const unsigned expectMsg=waits(t.v[i].addr,t.v[i].wakeVal) ? WriteReply : WriteNoReply;
-        if (io.get(at+l.cmd_msgid)!=expectMsg || io.get(at+l.cmd_addr)!=t.v[i].addr ||
+        if (io.get(at+l.cmd_msgid)!=WriteReply || io.get(at+l.cmd_addr)!=t.v[i].addr ||
             io.get(at+l.cmd_data)!=t.v[i].wakeVal) return false;
     }
     p.restored=1;
@@ -88,8 +90,8 @@ bool idle(Io &io,const Layout &l,Proof &p) {
 // command ISSUED+COMPLETED. Never clear an IRQ belonging to another set.
 template<class Io,class Layout,class Table>
 int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof &p) {
-    const unsigned at=2*l.tcs_stride, bits=mask(n), wmask=waitMask(t,first,n);
-    if (!bits || !wmask || t.invalid || first>=t.count || n>t.count-first || l.cmd_stride!=24) return -1;
+    const unsigned at=2*l.tcs_stride, bits=mask(n);
+    if (!bits || t.invalid || first>=t.count || n>t.count-first || l.cmd_stride!=24) return -1;
     const unsigned irqEnable=io.get(0), wait=io.get(at+l.wait_for_cmpl);
     if ((irqEnable&Bit) || (wait>>16) || io.get(at+l.cmd_enable) || io.get(at+l.control) ||
         io.get(at+l.status)!=1 || (io.get(l.irq_status)&Bit)) return -2;
@@ -101,18 +103,18 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
     for (unsigned i=0;!rc && i<n;++i) {
         const auto &v=t.v[first+i];
         const auto cmd=at+i*l.cmd_stride;
-        const unsigned msgid=waits(v.addr,v.wakeVal) ? WriteReply : WriteNoReply;
-        io.put(cmd+l.cmd_msgid,msgid);
+        io.put(cmd+l.cmd_msgid,WriteReply);
         io.put(cmd+l.cmd_addr,v.addr);
         io.put(cmd+l.cmd_data,v.wakeVal);
-        if (io.get(cmd+l.cmd_msgid)!=msgid || io.get(cmd+l.cmd_addr)!=v.addr ||
+        if (io.get(cmd+l.cmd_msgid)!=WriteReply || io.get(cmd+l.cmd_addr)!=v.addr ||
             io.get(cmd+l.cmd_data)!=v.wakeVal) rc=-4;
     }
     if (!rc) {
-        io.put(at+l.wait_for_cmpl,wmask);
+        // Never set CMD_WAIT_FOR_CMPL on RSC v3 (Linux rpmh-rsc.c / OnePlus v0.8.0).
+        io.put(at+l.wait_for_cmpl,0u);
         io.put(at+l.cmd_enable,bits);
         io.put(at+l.control,Active);
-        if (io.get(at+l.wait_for_cmpl)!=wmask || io.get(at+l.cmd_enable)!=bits ||
+        if (io.get(at+l.wait_for_cmpl)!=0u || io.get(at+l.cmd_enable)!=bits ||
             (io.get(l.irq_status)&Bit) || io.get(at+l.status)!=1) rc=-5;
     }
     if (!rc) {
@@ -125,8 +127,7 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
                 for (unsigned j=0;j<n;++j) {
                     p.slot=first+j;
                     p.raw=io.get(at+j*l.cmd_stride+l.cmd_data+4);
-                    const unsigned need=Issued | ((wmask&(1u<<j)) ? Done : 0u);
-                    if (p.raw==UINT32_MAX || (p.raw&need)!=need) {
+                    if (p.raw==UINT32_MAX || (p.raw&Issued)!=Issued) {
                         rc=-7; break;
                     }
                 }
@@ -149,18 +150,31 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
 
 template<class Io,class Layout,class Table>
 int replay(Io &io,const Layout &l,const Table &t,unsigned &verified,Proof &p) {
-    unsigned arc=0;
     if (!mask(t.count) || t.invalid) return -1;
-    while (arc<t.count && (t.v[arc].addr>>16)==3) ++arc;
-    if (!arc || arc==t.count) return -1;
-    for (unsigned j=arc;j<t.count;++j) if ((t.v[j].addr>>16)!=5) return -1;
-    // Do not release a consumer, nor start a BCM, until all ARC
-    // acknowledgements have arrived. A VCD never crosses this boundary.
     verified=0;
-    int rc=issue(io,l,t,0,arc,p);
+    if ((t.v[0].addr>>16)==3u) {
+        // ARC-first layout (confirmPlan): ARCs [0..arc), BCMs [arc..count)
+        unsigned arc=0;
+        while (arc<t.count && (t.v[arc].addr>>16)==3u) ++arc;
+        if (!arc || arc==t.count) return -1;
+        for (unsigned j=arc;j<t.count;++j) if ((t.v[j].addr>>16)!=5u) return -1;
+        int rc=issue(io,l,t,0,arc,p);
+        if (!rc) {
+            verified=mask(arc);
+            rc=issue(io,l,t,arc,t.count-arc,p);
+            if (!rc) verified=mask(t.count);
+        }
+        return rc;
+    }
+    // BCM-first layout (extend): BCMs [0..bcm), ARCs [bcm..count). Issue ARCs first, then BCMs.
+    unsigned bcm=0;
+    while (bcm<t.count && (t.v[bcm].addr>>16)==5u) ++bcm;
+    if (!bcm || bcm==t.count) return -1;
+    for (unsigned j=bcm;j<t.count;++j) if ((t.v[j].addr>>16)!=3u) return -1;
+    int rc=issue(io,l,t,bcm,t.count-bcm,p);
     if (!rc) {
-        verified=mask(arc);
-        rc=issue(io,l,t,arc,t.count-arc,p);
+        verified=mask(t.count-bcm)<<bcm;
+        rc=issue(io,l,t,0,bcm,p);
         if (!rc) verified=mask(t.count);
     }
     return rc;

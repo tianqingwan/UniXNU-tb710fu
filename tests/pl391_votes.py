@@ -224,20 +224,22 @@ void row(unsigned src,unsigned a,unsigned ticket,unsigned w,unsigned receipt) {
 bool resolve(unsigned tag) {
     return snapshot(db,mainBook,ext,seq,tag,v,&boot) && extend(plan,base,tag,v);
 }
-void check(const Table &t,unsigned rails){
+void check(const Table &t,unsigned rails,bool arcsFirst=false){
     // Independent VCD tail, WAKE and released-demand validation.
     bool seen[255]={};
+    const unsigned bcmEnd = arcsFirst ? t.count : t.count - rails;
+    const unsigned bcmStart = arcsFirst ? rails : 0u;
     for(unsigned i=0;i<t.count;++i) {
         auto &p=t.v[i];assert(p.addr!=0x30080);
-        if(i<rails){assert(!isBcm(p.addr)&&!p.sleepVal&&p.wakeVal);continue;}
+        if(arcsFirst ? i<rails : i>=bcmEnd){assert(!isBcm(p.addr)&&!p.sleepVal&&p.wakeVal);continue;}
         auto r=db.find(p.addr);assert(r&&r->vcd<255&&isBcm(p.addr));
-        if(i>rails)assert(db.find(t.v[i-1].addr)->vcd<=r->vcd);
-        const bool tail=i+1==t.count||db.find(t.v[i+1].addr)->vcd!=r->vcd;
+        if(i>bcmStart)assert(db.find(t.v[i-1].addr)->vcd<=r->vcd);
+        const bool tail=i+1==bcmEnd||db.find(t.v[i+1].addr)->vcd!=r->vcd;
         assert(!seen[r->vcd]);
         seen[r->vcd]=tail;
         assert(p.sleepVal==(tail?Commit:0));
         assert((p.wakeVal&Commit)==p.sleepVal && (p.wakeVal&Valid));
-        if(p.addr==Mm) assert(t.v[i+1].addr==Mm1);
+        if(p.addr==Mm && i+1<bcmEnd && db.find(t.v[i+1].addr)->vcd==r->vcd) assert(t.v[i+1].addr==Mm1);
     }
 }
 void fill(unsigned a,unsigned b,unsigned c) {
@@ -256,7 +258,7 @@ void run(){
     for(auto a:options)for(auto b:options)for(auto c:options){
         fill(a,b,c);
         assert(resolve(5)&&plan.count==14&&confirmPlan(confirm,5,v)&&confirm.count==7);
-        check(plan,4);check(confirm,2);
+        check(plan,4,false);check(confirm,2,true);
         assert(confirm.v[0].addr==Xo&&confirm.v[1].addr==Mx);
         uint32_t want[]={0x627e49f9,0x627109c4,0x60000000,0x60080020,0x60000001,
                          0x20000001,0x60004001,0x60710528,0x60000001,0x20004001};
