@@ -58,6 +58,9 @@ extern "C" {volatile int32_t native_battery_stats[16];}
 // (uA, discharge positive), [7] valid field bits, [8] the field the last timeout skipped (-1 none), [9] charge
 // control limit (uA)
 extern "C" {volatile int32_t native_battery_raw[10];}
+// A validated, unplugged gauge publication in the board timer's clock domain.
+// The last-CPU path can check freshness without taking gPowerSampleLock.
+extern "C" { uint64_t tb710fu_battery_offline_ticks; }
 
 namespace {
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
@@ -577,6 +580,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         reportPd();
     }
     void invalidateInput() {
+        __atomic_store_n(&tb710fu_battery_offline_ticks, 0ull, __ATOMIC_RELEASE);
         setProperty("Tb710fuPowerSampleContinuousMs", 0ull, 64);
         // The USB fields have just been discarded. Preserve the independent
         // battery readings in IORegistry until a complete new cycle arrives.
@@ -603,6 +607,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                             s.present && s.charge_known && s.external_known;
         cycleClock = {};
         const uint32_t cdcPhase = tb710fu_cdc_poll_status();
+        __atomic_store_n(&tb710fu_battery_offline_ticks, 0ull, __ATOMIC_RELEASE);
         if (bm.valid & (1u << BmUsbOnline)) {
             if (!s.external) ucsi.source_pdo = 0;
             if (usbNotice || (!usbOnline && s.usb_input_status >= BmInputNoVoltage &&
@@ -625,6 +630,13 @@ class Tb710fuBattery : public IOPMPowerSource {
             IOSimpleLockLock(lock);
             gPowerSample = sample;
             IOSimpleLockUnlock(lock);
+            if (usable && s.battery_power_valid && !s.external && !s.charging &&
+                s.usb_input_status == BmInputOffline && !bm.usb_changed && !bm.usb_source &&
+                bm.value[BmUsbOnline] == 0 && !usbNotice && wasUp) {
+                uint64_t ticks;
+                __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
+                __atomic_store_n(&tb710fu_battery_offline_ticks, ticks, __ATOMIC_RELEASE);
+            }
         }
         const bool presentKnown = s.charge_known || (bm.valid & (1u << BmPresent));
         if (presentKnown) setBatteryInstalled(s.present);

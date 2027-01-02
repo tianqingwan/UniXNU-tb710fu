@@ -1779,7 +1779,7 @@ static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "masked GPU 
 constexpr uint64_t kSleepPending = 1, kSleepReady = 2, kSleepFailed = 3, kSleepStep = 4;
 static uint64_t gGpuSleepEpoch = 0, gGpuSleepAck = 0;
 static uint64_t gGpuRelease = 0, gGpuWakeDone = 0, gGpuTimedOut = 0;
-static uint32_t gGpuJobs = 0, gGpuQuietJobs = 0, gGpuWakeFault = 0;
+static uint32_t gGpuJobs = 0, gGpuWakeFault = 0;
 static TbGpu::Published<TbGpu::Bind> gGpuBind{};
 static TbGpu::Published<TbGpu::Park> gGpuPark{};
 static TbGpu::Published<TbGpu::Resume> gGpuWake{};
@@ -1885,9 +1885,10 @@ bool sendDcvsVote(unsigned level, TbGpu::Park *park = nullptr)
     return true;
 }
 
-// Worker only. Use the existing try-lock fence API: never sleep with the
-// submit lock held. The second fence snapshot and the accepted-job counter
-// catch even a submit that retired completely during the quiet interval.
+// Worker only. The power request can precede several seconds of compositor
+// work. A changed, fully completed prefix is not an outstanding submission.
+// Still require a real quiet interval before voting and a drained fence
+// afterwards. The masked path independently checks actual CP completion.
 bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
 {
     uint64_t ticket = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
@@ -1926,12 +1927,13 @@ bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
             if (hfiCoreRead32(kGpuBusyLo, r.busy1)) return TbGpu::Gmu;
             uint32_t sub = 0, ret = 0;
             if (!native_adreno_fences(&sub, &ret)) { last=TbGpu::Locked; continue; }
-            if (sub != ret || sub != r.sub ||
-                r.jobs != __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE)) {
+            if (sub != ret) {
                 last=TbGpu::Activity;
                 continue;
             }
             if (r.busy0 != r.busy1 || r.busy1 == UINT32_MAX) { last=TbGpu::Busy; continue; }
+            r.sub=sub;
+            r.ret=ret;
             // Do not inherit a receipt, including one from the previous park.
             if (!owned()) return TbGpu::Changed;
             if (!sendDcvsVote(1u, &r)) return TbGpu::Vote;
@@ -1939,10 +1941,17 @@ bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
             if (!owned()) return TbGpu::Changed;
             if (gpuProtocolFaults()) return TbGpu::Protocol;
             if (!hfiHealthy(intr, &r.after)) return TbGpu::Gmu;
-            if (!native_adreno_fences(&sub, &ret)) return TbGpu::Locked;
-            if (sub != ret || sub != r.sub ||
-                r.jobs != __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE)) return TbGpu::Late;
-            return owned() ? TbGpu::Good : TbGpu::Changed;
+            // A concurrent submit can finish while HFI is acknowledging.
+            // Retry the fence read only, never resend the DCVS vote.
+            for (unsigned i=0; i<5; ++i) {
+                if (i) IOSleep(1);
+                if (!owned()) return TbGpu::Changed;
+                if (!native_adreno_fences(&sub, &ret)) { last=TbGpu::Locked; continue; }
+                if (sub != ret) { last=TbGpu::Outstanding; continue; }
+                if (i && (!hfiHealthy(intr, &r.after) || gpuProtocolFaults())) return TbGpu::Gmu;
+                return owned() ? TbGpu::Good : TbGpu::Changed;
+            }
+            return last;
         }
         return last;
     };
@@ -1953,7 +1962,6 @@ bool gpuSleepGovernor(unsigned &level, uint64_t &voteEpoch)
     r.elapsedUs = static_cast<unsigned>(ns/1000u);
     gGpuPark.store(r);
     const bool ok = r.reason == TbGpu::Good;
-    if (ok) __atomic_store_n(&gGpuQuietJobs, r.jobs, __ATOMIC_RELEASE);
     const bool published = __atomic_compare_exchange_n(&gGpuSleepAck, &ticket, epoch + (ok ? kSleepReady : kSleepFailed),
                                                         false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     voteEpoch = ok && published ? epoch : UINT64_MAX;
@@ -2733,13 +2741,166 @@ extern "C" void tb710fu_a750_sleep_prepare(void)
         __atomic_store_n(&gGpuTimedOut, epoch, __ATOMIC_RELEASE);
 }
 
+// The submit object already serializes writes. Reserve its writer interval
+// from entry (including validation) through all returns, including replay.
+// The only longer reservation is the optional experiment's *masked* phase.
+// A concurrent writer never waits or advances WPTR under that reservation.
+static constexpr uint64_t kGpuWriting = 1ull << 63, kGpuRejected = 1ull << 32;
+static uint64_t gGpuGate = 0, gGpuSealReleased = 0;
+static TbGpu::Published<TbGpu::Seal> gGpuSeal{};
+
+extern "C" int tb710fu_a750_submit_begin(void)
+{
+    uint64_t state=0;
+    if (__atomic_compare_exchange_n(&gGpuGate,&state,kGpuWriting,false,
+                                    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 1;
+    if (state && state<=UINT32_MAX) {
+        const uint64_t refused=state|kGpuRejected;
+        (void)__atomic_compare_exchange_n(&gGpuGate,&state,refused,false,
+                                          __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE);
+    }
+    return 0;
+}
+
+extern "C" void tb710fu_a750_submit_end(void)
+{
+    uint64_t expected=kGpuWriting;
+    (void)__atomic_compare_exchange_n(&gGpuGate,&expected,0ull,false,
+                                      __ATOMIC_RELEASE,__ATOMIC_RELAXED);
+}
+
+extern "C" int tb710fu_a750_boot_rails(unsigned *cx, unsigned *mx)
+{
+    // This board only. The two *indices* are those that actually completed
+    // on TCS0, not the nominal proxy level and not a wake table template.
+    TbGpu::Proxy p{};
+    constexpr unsigned done=0x10100u;
+    if (!cx || !mx || cx==mx || !gGpuProxy.read(p) || p.ok!=1 ||
+        p.cxAddr!=0x30000u || p.mxAddr!=0x30010u ||
+        !p.cx || !p.mx || p.cx>=QCOM_RPMH_MAX_LEVELS || p.mx>=QCOM_RPMH_MAX_LEVELS ||
+        !(p.irq&1u) || p.irq==UINT32_MAX || p.st0==UINT32_MAX || p.st1==UINT32_MAX ||
+        (p.st0&done)!=done || (p.st1&done)!=done) return 0;
+    *cx=p.cx;
+    *mx=p.mx;
+    return 1;
+}
+
+static bool gpuReceipt(uint64_t ack, TbGpu::Park &p)
+{
+    // Only the DCVS owner can publish Ready after the GMU, protocol and
+    // low-vote checks. Never touch HFI queue internals from PM.
+    const auto healthy=[](const TbGpu::Health &v) {
+        return !v.reset && v.hfi!=UINT32_MAX && (v.hfi&1u) &&
+               !(v.ao&SHENG_GMU_AO_FATAL_MASK) && !(v.cm3&SHENG_GMU_CM3_FATAL_MASK);
+    };
+    return ack>kSleepReady && ack%kSleepStep==kSleepReady &&
+           gpuSleepHealthy(ack-kSleepReady) && gGpuPark.read(p) &&
+           p.epoch==ack-kSleepReady && p.reason==TbGpu::Good &&
+           p.voted==1 && p.level==1 && p.bw && !p.status && !p.reply &&
+           healthy(p.before) && healthy(p.after) &&
+           p.busy0==p.busy1 && p.busy1!=UINT32_MAX && p.sub==p.ret &&
+           __atomic_load_n(&gGpuRelease,__ATOMIC_ACQUIRE)==__atomic_load_n(&gGpuWakeDone,__ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE)==ack;
+}
+
+extern "C" int tb710fu_a750_sleep_prepared(void)
+{
+    TbGpu::Park p{};
+    return gpuReceipt(__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE),p);
+}
+
+// Masked boot CPU only. Sibling CPUs and submit threads are quiesced.
+// The lock-free upstream query reads the CP timestamp from the wired page;
+// this board's acquire callback is a dmb oshld. No MMIO, lock or wait.
+static bool gpuDrained(uint32_t &fence)
+{
+    uint32_t hw=0, other=0, retired=0;
+    return !gCpRing.poisoned() && gSubmit.bothRingsFencesLockFree(&fence,&hw,&other,&retired) &&
+           fence && fence!=UINT32_MAX && fence==hw && !other && !retired;
+}
+
 extern "C" int tb710fu_a750_sleep_ready(void)
 {
-    // Masked path: no HFI, MMIO, blocking calls, or polling.
-    const uint64_t ack = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
-    return ack % kSleepStep == kSleepReady && gpuSleepHealthy(ack - kSleepReady) &&
-           __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE) == __atomic_load_n(&gGpuQuietJobs, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) == ack;
+    const uint64_t ack=__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE);
+    const uint64_t owner=__atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE);
+    const uint32_t jobs=__atomic_load_n(&gGpuJobs,__ATOMIC_ACQUIRE);
+    TbGpu::Park p{};
+    uint32_t fence=0;
+    return owner<=UINT32_MAX && gpuReceipt(ack,p) && gpuDrained(fence) &&
+           __atomic_load_n(&gGpuJobs,__ATOMIC_ACQUIRE)==jobs &&
+           __atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE)==owner &&
+           gpuSleepHealthy(p.epoch) && __atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE)==ack;
+}
+
+extern "C" int tb710fu_a750_exp_release(unsigned seq)
+{
+    if (!seq) return 0;
+    // Latch the verdict while submissions are still closed. The PM worker
+    // may legitimately receive frames after this release but before wake.
+    const uint64_t owner=__atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE);
+    if (owner!=seq && owner!=(kGpuRejected|seq)) return 0;
+    TbGpu::Seal sealed{};
+    TbGpu::Park p{};
+    uint32_t fence=0;
+    const bool quiet=gGpuSeal.read(sealed) && sealed.sequence==seq &&
+        gpuReceipt(__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE),p) && p.epoch==sealed.epoch &&
+        gpuDrained(fence) && fence==sealed.fence &&
+        sealed.jobs==__atomic_load_n(&gGpuJobs,__ATOMIC_ACQUIRE)-p.jobs;
+    uint64_t expected=seq;
+    if (!__atomic_compare_exchange_n(&gGpuGate,&expected,0ull,false,
+                                     __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        if (expected!=(kGpuRejected|seq) ||
+            !__atomic_compare_exchange_n(&gGpuGate,&expected,0ull,false,
+                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
+    }
+    __atomic_store_n(&gGpuSealReleased,quiet ? expected : (expected|kGpuRejected),__ATOMIC_RELEASE);
+    return quiet && expected==seq;
+}
+
+static bool gpuSealedSample(unsigned seq, TbGpu::Seal &sample)
+{
+    const auto ack=__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE);
+    TbGpu::Bind bind{}, again{};
+    TbGpu::Park p{};
+    if (!seq || __atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE)!=seq ||
+        !gGpuBind.read(bind) || bind.sequence!=seq || !gpuReceipt(ack,p) ||
+        bind.epoch!=p.epoch) return false;
+    const uint32_t jobs=__atomic_load_n(&gGpuJobs,__ATOMIC_ACQUIRE);
+    uint32_t fence=0;
+    if (!gpuDrained(fence) || jobs!=__atomic_load_n(&gGpuJobs,__ATOMIC_ACQUIRE) ||
+        !gGpuBind.read(again) || again.epoch!=bind.epoch || again.sequence!=seq ||
+        !gpuSleepHealthy(p.epoch) || __atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE)!=ack ||
+        __atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE)!=seq) return false;
+    sample={p.epoch,seq,jobs-p.jobs,fence,0};
+    return true;
+}
+
+extern "C" int tb710fu_a750_exp_ready(unsigned seq, unsigned *cx, unsigned *mx)
+{
+    TbGpu::Seal sealed{}, now{};
+    unsigned x=0,m=0;
+    if (!cx || !mx || cx==mx || !tb710fu_a750_boot_rails(&x,&m) ||
+        !gGpuSeal.read(sealed) || !gpuSealedSample(seq,now) ||
+        now.epoch!=sealed.epoch || now.sequence!=sealed.sequence ||
+        now.jobs!=sealed.jobs || now.fence!=sealed.fence) return 0;
+    *cx=x;
+    *mx=m;
+    return 1;
+}
+
+extern "C" int tb710fu_a750_exp_seal(unsigned seq)
+{
+    uint64_t expected=0;
+    if (!seq || !__atomic_compare_exchange_n(&gGpuGate,&expected,uint64_t(seq),false,
+                                             __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return 0;
+    TbGpu::Seal sample{};
+    unsigned cx=0,mx=0;
+    if (gpuSealedSample(seq,sample) && tb710fu_a750_boot_rails(&cx,&mx)) {
+        gGpuSeal.store(sample);
+        if (tb710fu_a750_exp_ready(seq,&cx,&mx)) return 1;
+    }
+    tb710fu_a750_exp_release(seq);
+    return 0;
 }
 
 extern "C" void tb710fu_a750_sleep_resume(void)
@@ -2780,14 +2941,17 @@ extern "C" size_t tb710fu_a750_sleep_status(char *out, size_t cap)
     TbGpu::Proxy proxy{};
     TbGpu::Park p{};
     TbGpu::Resume w{};
+    TbGpu::Seal sealed{};
     if (!gGpuBind.read(b)) return 0;
     const auto ack = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
     const auto release = __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE);
     const auto checked = __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE);
     const auto jobs = __atomic_load_n(&gGpuJobs, __ATOMIC_ACQUIRE);
     const unsigned fault = __atomic_load_n(&gGpuWakeFault, __ATOMIC_ACQUIRE);
+    const auto gate = __atomic_load_n(&gGpuGate, __ATOMIC_ACQUIRE);
+    const auto unsealed = __atomic_load_n(&gGpuSealReleased, __ATOMIC_ACQUIRE);
     const bool timeout = b.epoch && __atomic_load_n(&gGpuTimedOut, __ATOMIC_ACQUIRE) == b.epoch;
-    if (!gGpuProxy.read(proxy) || !gGpuPark.read(p) || !gGpuWake.read(w) ||
+    if (!gGpuProxy.read(proxy) || !gGpuPark.read(p) || !gGpuWake.read(w) || !gGpuSeal.read(sealed) ||
         !gGpuBind.read(again) || again.epoch != b.epoch || again.sequence != b.sequence ||
         ack != __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE) ||
         release != __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) ||
@@ -2798,28 +2962,33 @@ extern "C" size_t tb710fu_a750_sleep_status(char *out, size_t cap)
     const bool done = released && checked == release && w.epoch == b.epoch;
     if (!done) w = {};
     if (p.epoch != b.epoch) p = {};
+    if (!b.sequence || sealed.epoch!=b.epoch || sealed.sequence!=b.sequence) sealed={};
+    const unsigned sealFault=sealed.sequence &&
+        ((gate==(kGpuRejected|b.sequence)) || (unsealed==(kGpuRejected|b.sequence)) ||
+         (released && unsealed!=b.sequence) || (gate==b.sequence && sealed.jobs!=jobs-p.jobs));
     const unsigned phase = !b.sequence ? 0u : !released ? 1u : !done ? 2u : w.ok ? 3u : 4u;
     const unsigned late = p.epoch && !p.reason ? jobs-p.jobs : unsigned(p.reason == TbGpu::Late);
     unsigned why = p.reason;
     if (b.sequence) {
         if (timeout) why = TbGpu::Timeout;
         else if (!p.epoch || !b.epoch) why = TbGpu::Unverified;
-        else if (!why && late) why = TbGpu::Late;
         else if (!why && !released && !gpuSleepHealthy(b.epoch)) why = TbGpu::Changed;
         else if (!why && ((released ? release : ack) != b.epoch + kSleepReady)) why = TbGpu::Changed;
     }
     const unsigned parked = b.sequence && !why && p.voted;
     const int n = snprintf(out, cap,
-        "v=1 seq=%u epoch=%llu phase=%u park=%u reason=%u late=%u restore=%u fatal=%u"
+        "v=2 seq=%u epoch=%llu phase=%u park=%u reason=%u late=%u restore=%u fatal=%u"
         " proxy=%u cx=%u mx=%u cx_addr=%u mx_addr=%u irq=%u st0=%u st1=%u"
         " vote=%u level=%u bw=%u from=%u rc=%u reply=%u hdr=%u tries=%u us=%u timeout=%u"
         " fence=%u,%u busy=%u,%u pre=%u,%u,%u,%u post=%u,%u,%u,%u"
-        " resume=%u,%u,%u,%u wake_fence=%u,%u,%u wake_busy=%u wake_level=%u faults=%u slumber=0 rails=0",
+        " resume=%u,%u,%u,%u wake_fence=%u,%u,%u wake_busy=%u wake_level=%u faults=%u slumber=0 rails=0"
+        " seal=%u sealed_jobs=%u sealed_fence=%u seal_fault=%u",
         b.sequence, static_cast<unsigned long long>(b.epoch / kSleepStep), phase, parked, why, late, w.ok, fault,
         proxy.ok, proxy.cx, proxy.mx, proxy.cxAddr, proxy.mxAddr, proxy.irq, proxy.st0, proxy.st1,
         p.voted, p.level, p.bw, p.startLevel, p.status, p.reply, p.header, p.attempts, p.elapsedUs, unsigned(timeout),
         p.sub, p.ret, p.busy0, p.busy1, p.before.reset, p.before.hfi, p.before.ao, p.before.cm3,
         p.after.reset, p.after.hfi, p.after.ao, p.after.cm3, w.gmu.reset, w.gmu.hfi, w.gmu.ao, w.gmu.cm3,
-        w.fences, w.sub, w.ret, w.busy, w.level, w.faults);
+        w.fences, w.sub, w.ret, w.busy, w.level, w.faults,
+        unsigned(sealed.sequence!=0),sealed.jobs,sealed.fence,sealFault);
     return n > 0 && static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : 0;
 }

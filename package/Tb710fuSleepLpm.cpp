@@ -42,7 +42,16 @@ int tb710fu_lpm_cpu_safe(void);
 int tb710fu_gop_sleep_prepared(void);
 int tb710fu_lpm_cover_open(void);
 int tb710fu_lpm_display_fault(void);
+int tb710fu_a750_sleep_prepared(void);
 int tb710fu_a750_sleep_ready(void);
+int tb710fu_a750_boot_rails(unsigned *,unsigned *);
+int tb710fu_a750_exp_seal(unsigned);
+int tb710fu_a750_exp_ready(unsigned,unsigned *,unsigned *);
+int tb710fu_a750_exp_release(unsigned);
+int tb710fu_lpm_unplugged(void);
+int tb710fu_lpm_mm_hold(void) __attribute__((weak_import));
+int tb710fu_lpm_mm_idle(void) __attribute__((weak_import));
+void tb710fu_lpm_mm_release(void) __attribute__((weak_import));
 int tb710fu_audio_sleep_ready(void);
 int tb710fu_audio_sleep_fault(void);
 int tb710fu_wifi_sleep_ready(void) __attribute__((weak_import));
@@ -50,6 +59,8 @@ int tb710fu_wifi_sleep_fault(void) __attribute__((weak_import));
 void tb710fu_cdc_log_tap_append(const char *, size_t) __attribute__((weak_import));
 }
 
+#include "Tb710fuLpmExperiment.h"
+extern "C" int tb710fu_rpmh_exp_votes(unsigned,unsigned,TbExp::Votes *);
 #include "Tb710fuSleepWire.h"
 #include "Tb710fuSleepUfsWire.h"
 #include "Tb710fuSleepStats.h"
@@ -298,6 +309,9 @@ struct SubSample {
 struct Cycle {
     unsigned seq, requested, depth, tier, ufs, seconds, entered, veto, undo, wake;
     unsigned prepared, required, ready, known, awake;
+    unsigned experiment, expError;
+    bool mmHeld, gpuHeld, applied;
+    TbExp::Votes expVotes;
     unsigned rtcStart, rtcNow, rtcGoal, checks, reject, irqBits;
     int armRc;
     bool armDone;
@@ -315,6 +329,12 @@ struct Cycle {
     SubSample first[2], last[2];
 } gCycle{};
 unsigned gPoison;
+// Owned by the existing PM phase machine, never changed from a reader.
+TbExp::Progress history{};
+SleepVoteTable experimentTable{};
+enum ExperimentError : unsigned {
+    WrongPolicy=1, Cable, Multimedia, Provenance, GpuSeal, ActiveConflict, TicketExpired, Hardware
+};
 void stop(unsigned why) {
     if (!gCycle.veto) gCycle.veto=why;
     gCycle.ok=false;
@@ -764,11 +784,13 @@ bool ensureRpmhInited() {
         {"IP0", kVoteLow,    false}, {"CO0", kVoteLow,    false}, {"SH1", kVoteLow,  false},
     };
     struct RailSpec { const char *name; uint32_t sleepVal; uint32_t wakeVal; };
-    static constexpr RailSpec kRails[] = {
+    unsigned bootCx=0, bootMx=0;
+    const bool bootRails=tb710fu_a750_boot_rails(&bootCx,&bootMx)!=0;
+    const RailSpec kRails[] = {
         {"xo.lvl",  0u, 3u},
-        {"mx.lvl",  0u, 7u},
+        {"mx.lvl",  0u, bootMx},
         {"mxc.lvl", 0u, 7u},
-        {"cx.lvl",  0u, 6u},
+        {"cx.lvl",  0u, bootCx},
     };
 
     gDdrTable.clear();
@@ -792,6 +814,8 @@ bool ensureRpmhInited() {
         }
     }
     gCmdDbFoundRail = gFullTable.count - gCmdDbFoundBus;
+    // Never substitute an arbitrary index for absent GPU boot evidence.
+    if (!bootRails || !bootCx || !bootMx || gCmdDbFoundRail!=4) gFullTable.invalid=true;
 #ifdef TB710FU_RPMH_TRACE
     tb710fu_rpmh_catalog(copy,kCmdDbSize);
 #endif
@@ -1322,6 +1346,7 @@ void tcsSetsOff() {
 }
 
 const SleepVoteTable &rpmhTemplate(unsigned tier) {
+    if (gCycle.experiment) return experimentTable;
     return tier >= 3 ? gFullTable : (tier == 2 ? gBusTable : gDdrTable);
 }
 
@@ -1376,6 +1401,16 @@ int tcsSetsWrite() {
     const auto &table = rpmhTemplate(gCycle.tier);
     const int rc = snapshotWakeVotes(table, gArmedWake);
     if (rc) return rc;
+    if (gCycle.experiment) {
+        // No foreign clear or conflicting ACTIVE level may replace the
+        // independently checked WAKE values. Do not edit ACTIVE itself.
+        for (unsigned i=3;i<table.count;++i) {
+            if ((gCycle.rscClear&(1u<<i)) || gArmedWake.value[i]!=table.v[i].wakeVal) {
+                gCycle.expError=ActiveConflict;
+                return -18;
+            }
+        }
+    }
     const QcomRscLayout &l = gRscLayout;
     for (unsigned t=kSleepSet;t<kWakeSet+kSetsEach;++t) {
         const auto at=kRscTcs+l.tcs_stride*t;
@@ -1409,6 +1444,7 @@ int tcsSetsWrite() {
 #ifdef TB710FU_RPMH_TRACE
     tb710fu_rpmh_armed(gCycle.seq,table.v,gArmedWake.value,gArmedWake.mask,table.count);
 #endif
+    gCycle.applied=gCycle.experiment!=0;
     gWakeKnownCount = gArmedWake.known;
     gWakeTemplateCount = table.count - gArmedWake.known;
     return static_cast<int>(table.count);
@@ -1433,6 +1469,8 @@ constexpr unsigned kUnit = 100000u;
 constexpr uint64_t kLifetime = 60ull * 19200000ull;
 unsigned gDefaultDepth=3, gNotice, gForNotice, gTicket;
 uint64_t gIssued;
+unsigned gExperiment, gConfirmedSeq;
+uint64_t gConfirmedAt;
 unsigned defaultDepth() { return __atomic_load_n(&gDefaultDepth,__ATOMIC_ACQUIRE); }
 
 unsigned pending(unsigned epoch) {
@@ -1446,6 +1484,7 @@ unsigned nextNotice() { return __atomic_load_n(&gNotice, __ATOMIC_ACQUIRE); }
 
 void stage(unsigned code, unsigned epoch) {
     __atomic_store_n(&gTicket, 0u, __ATOMIC_RELEASE);
+    gExperiment=gConfirmedSeq=0;
     if (!code) return;
     __atomic_store_n(&gIssued, qtimerTicks(), __ATOMIC_RELAXED);
     __atomic_store_n(&gForNotice, epoch, __ATOMIC_RELAXED);
@@ -1520,11 +1559,11 @@ enum Peer : unsigned {
     OsiEnabled=512, AdspRest=1024, TcsWritten=2048
 };
 constexpr unsigned kDrivers=LidOpen|DisplayStopped|GpuParked|AudioParked|CpuVoted;
-unsigned driverReadiness() {
+unsigned driverReadiness(bool preparing=false) {
     unsigned state=0;
     if (tb710fu_lpm_cover_open()) state|=LidOpen;
     if (tb710fu_gop_sleep_prepared() && !tb710fu_lpm_display_fault()) state|=DisplayStopped;
-    if (tb710fu_a750_sleep_ready()) state|=GpuParked;
+    if (preparing ? tb710fu_a750_sleep_prepared() : tb710fu_a750_sleep_ready()) state|=GpuParked;
     if (tb710fu_audio_sleep_ready() && !tb710fu_audio_sleep_fault()) state|=AudioParked;
     if (tb710fu_cpu_sleep_votes_ready()) state|=CpuVoted;
     return state;
@@ -1542,13 +1581,133 @@ unsigned driverVeto(unsigned state, bool final=true) {
         (final && tb710fu_wifi_sleep_ready && !tb710fu_wifi_sleep_ready())) return LpmWifi;
     return 0;
 }
+// Bind the selector to an existing timed E3 ticket. It cannot survive a
+// cancellation, be copied to the next notification or change the default.
+bool experimentPolicy(unsigned code,unsigned grade) {
+    return code/kUnit==3 && defaultDepth()==3 && gSleepRpmhMode==1 && gSleepUfsMode==2 &&
+           gSleepWakeIrq==1 && gPmicArmed && !gPmicStorm && !gPoison && !recoveryFaults() &&
+           tb710fu_lpm_cover_open() && history.allow(grade,code%kUnit);
+}
+
+constexpr uint64_t kConsentTicks=15ull*19200000ull;
+bool confirmed() {
+    return gConfirmedSeq && gConfirmedSeq==gCycle.seq && qtimerTicks()-gConfirmedAt<kConsentTicks;
+}
+
+int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *req) {
+    unsigned epoch, prior, selected;
+    uint64_t issued;
+    int value;
+    {
+        ControlLock guard;
+        if (!guard.lock) return ENODEV;
+        LpmExclusive view;
+        if (!view.owns) return EBUSY;
+        epoch=nextNotice(); prior=pending(epoch); selected=gExperiment;
+        issued=__atomic_load_n(&gIssued,__ATOMIC_RELAXED);
+        value=!prior ? 0 : int(confirm ? (confirmed() ? gConfirmedSeq : 0u) : selected);
+    }
+    const int err=sysctl_handle_int(oid,&value,0,req);
+    if (err || !req->newptr) return err;
+    if (value<0 || (!confirm && value>3)) return EINVAL;
+    ControlLock guard;
+    if (!guard.lock) return ENODEV;
+    LpmExclusive edit;
+    if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || selected!=gExperiment ||
+        issued!=__atomic_load_n(&gIssued,__ATOMIC_RELAXED)) return EBUSY;
+    if (!value) {
+        if (!confirm || gExperiment==3) gExperiment=0;
+        gConfirmedSeq=0;
+        return 0;
+    }
+    const unsigned level=confirm ? 3u : unsigned(value);
+    if (selected || !experimentPolicy(prior,level)) return EBUSY;
+    if (confirm) {
+        // A separate, explicit write of the just reviewed sequence, not a
+        // persistent permission bit. The operator must be present.
+        const bool reviewed=gCycle.experiment==2 ||
+                            (gCycle.experiment==3 && gCycle.seconds==60 && prior==301800);
+        if (unsigned(value)!=gCycle.seq || !reviewed || !gCycle.ok ||
+            gCycle.veto || gCycle.undo || gCycle.expError || !gCycle.applied) return EINVAL;
+        gConfirmedAt=qtimerTicks(); gConfirmedSeq=gCycle.seq;
+        return 0;
+    }
+    if (level==3 && !confirmed()) return EPERM;
+    gConfirmedSeq=0;
+    gExperiment=level;
+    return 0;
+}
+
+void releaseGpu(Cycle &c) {
+    if (c.gpuHeld) {
+        if (!tb710fu_a750_exp_release(c.seq) && !c.expError) c.expError=GpuSeal;
+        c.gpuHeld=false;
+    }
+}
+void releaseExperiment(Cycle &c) {
+    releaseGpu(c);
+    if (c.mmHeld) { tb710fu_lpm_mm_release(); c.mmHeld=false; }
+}
+
+bool expFail(Cycle &c,unsigned why) {
+    if (!c.expError) c.expError=why;
+    return false;
+}
+
+bool beginExperiment(Cycle &c) {
+    if (!experimentPolicy(c.requested,c.experiment)) return expFail(c,WrongPolicy);
+    if (!tb710fu_lpm_unplugged()) return expFail(c,Cable);
+    if (c.experiment>=2) {
+        if (!tb710fu_lpm_mm_hold || !tb710fu_lpm_mm_idle || !tb710fu_lpm_mm_release ||
+            !tb710fu_lpm_mm_hold()) return expFail(c,Multimedia);
+        c.mmHeld=true;
+    }
+    return true;
+}
+
+// At entry the secondary CPUs are off. Revalidate the cable epoch, MM
+// reservation, checked ledger and submission seal before every PSCI call.
+bool expCheck(Cycle &c,bool frozen) {
+    if (c.depth!=3 || c.tier!=1 || c.ufs!=2 || !c.armed) return expFail(c,WrongPolicy);
+    if (!tb710fu_lpm_unplugged()) return expFail(c,Cable);
+    if (c.experiment>=2 && (!c.mmHeld || !tb710fu_lpm_mm_idle())) return expFail(c,Multimedia);
+    if (!frozen) return true;
+    if (!gUfsState.parked || gUfsParkRc || !(c.ready&AdspRest)) return expFail(c,Hardware);
+    TbExp::Votes live{};
+    if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&live) || !(c.expVotes==live))
+        return expFail(c,Provenance);
+    if (c.experiment==3) {
+        unsigned cx=0,mx=0;
+        if (!c.gpuHeld || !tb710fu_a750_exp_ready(c.seq,&cx,&mx) || cx!=live.cx || mx!=live.mx)
+            return expFail(c,GpuSeal);
+    }
+    return true;
+}
+
+bool freezeExperiment(Cycle &c) {
+    if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&c.expVotes) ||
+        !TbExp::extend(experimentTable,gDdrTable,c.experiment,c.expVotes)) return expFail(c,Provenance);
+    if (c.experiment==3) {
+        if (!tb710fu_a750_exp_seal(c.seq)) return expFail(c,GpuSeal);
+        c.gpuHeld=true;
+    }
+    return expCheck(c,true);
+}
+
 void takeTrial(unsigned epoch) {
     auto &c=gCycle;
     const unsigned code=pending(epoch);
     const unsigned stale=__atomic_exchange_n(&gTicket,0u,__ATOMIC_ACQ_REL);
     disarm();
-    c.prepared=driverReadiness();
+    c.experiment=gExperiment;
+    gExperiment=gConfirmedSeq=0;
+    c.prepared=driverReadiness(true);
     if (!code && stale) {
+        if (c.experiment) {
+            c.expError=TicketExpired;
+            c.seconds=2;
+            (void)armcpu_sleep_wake_after(1,c.seconds);
+        }
         c.requested=stale;
         stop(LpmExpired);
         return; // never silently substitute untimed E3 for an expired trial
@@ -1566,12 +1725,15 @@ void takeTrial(unsigned epoch) {
             if (c.tier>=2) c.required|=AdspRest;
             if (c.tier>=3) c.required|=StorageParked;
         }
+        if (c.experiment) c.required|=StorageParked|AdspRest;
         if (gPoison) stop(LpmPoison);
         else if (const unsigned veto=driverVeto(c.prepared,false)) stop(veto);
         else if (!gPmicArmed || gPmicStorm || gSleepWakeIrq!=1) stop(LpmRoute);
         else if ((c.required&StorageParked) && !c.ufs) stop(LpmPark);
+        else if (c.experiment && !beginExperiment(c)) stop(LpmCohort);
         else if (armcpu_sleep_psci_control(1,kSleepStates[c.depth])<0) stop(LpmContext);
         if (c.veto) {
+            releaseExperiment(c);
             c.depth=0;
             c.seconds=code ? 2u : 0u; // ordinary standby retains key + cover polling
         }
@@ -1836,7 +1998,9 @@ int sleepRpmhSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     if (!guard.lock) return ENODEV;
     LpmExclusive edit;
     if (!edit.owns || pending(nextNotice())) return EBUSY;
-    if (val < 0 || val > 3) return EINVAL;
+    // The old blanket bus/rail levels include SN2 and bypass the experiment
+    // reservations. Keep only off and the proven DDR-only baseline.
+    if (val < 0 || val > 1) return EINVAL;
     __atomic_store_n(&gSleepRpmhMode, val, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1998,7 +2162,7 @@ int ddrStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     size_t pos = 0u;
     for (unsigned i=0;!table.error && i<table.count;++i) {
         const auto &r=table.rows[i];
-        if (!(r.name>>16)) continue;
+        if (!table.frequency(i)) continue;
         const int n = snprintf(buf + pos, sizeof(buf) - pos, "%uMHz:%u(%llums) ",
                                r.name>>16, r.count, static_cast<unsigned long long>(r.ticks / 19200ull));
         if (n<=0 || size_t(n)>=sizeof(buf)-pos) return EOVERFLOW;
@@ -2024,10 +2188,14 @@ int cycleSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     const int n=snprintf(buf,sizeof(buf),
         "v=1 seq=%u depth=%u rpmh=%u ufs=%u wake_s=%u enter=%u ok=%u veto=%u undo=%u blocked=%u "
         "osi=%d votes=%d park=%d unpark=%d wake=%u window_ticks=%llu "
-        "apss_valid=%u apss_count=%u apss_ticks=%llu adsp_valid=%u adsp_count=%u adsp_ticks=%llu",
+        "apss_valid=%u apss_count=%u apss_ticks=%llu adsp_valid=%u adsp_count=%u adsp_ticks=%llu "
+        "exp=%u exp_err=%u exp_applied=%u exp_pass=%u exp_zero=%u exp_changed=%u "
+        "exp_xo=%u exp_mm=%u exp_cx=%u exp_mx=%u",
         c.seq,c.depth,c.tier,c.ufs,c.seconds,c.entered,unsigned(c.ok),c.veto,c.undo,gPoison,
         gLastOsiRc,gLastVotesRc,gUfsParkRc,gUfsUnparkRc,c.wake,(unsigned long long)span,
-        a.valid,a.count,(unsigned long long)a.ticks,b.valid,b.count,(unsigned long long)b.ticks);
+        a.valid,a.count,(unsigned long long)a.ticks,b.valid,b.count,(unsigned long long)b.ticks,
+        c.experiment,c.expError,unsigned(c.applied),history.passed,history.quiet,history.changed,
+        c.expVotes.xo,c.expVotes.mm,c.expVotes.cx,c.expVotes.mx);
     view.hand(LpmIdle);
     guard.release(); // no ownership across copyout
     if (n<0 || size_t(n)>=sizeof(buf)) return EOVERFLOW;
@@ -2097,6 +2265,12 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ddr_raw,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 1, rawStatsSysctl, "A", "Auxiliary DDR images without QMP synchronization");
 
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_once,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, expSysctl, "I", "One pending E3 experiment: 0 off, 1 XO, 2 +MM0, 3 +CX/MX");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_confirm,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 1, expSysctl, "I", "Separate attended level-3 confirmation for this trial only");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_trial,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, trialSysctl, "I", "One timed trial: depth*100000 + seconds, 0 cancels, expires after 60 s");
@@ -2121,7 +2295,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_irq,
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_rpmh,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    nullptr, 0, sleepRpmhSysctl, "I", "RPMh sleep TCS tier: 0=off 1=DDR 2=buses 3=buses+rails");
+    nullptr, 0, sleepRpmhSysctl, "I", "RPMh base: 0=off 1=DDR; use lpm_exp_once for one timed experiment");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ufs,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -2294,6 +2468,7 @@ static int unwindMasked() {
         if (gUfsState.clksGated) gUfsUnparkRc=ufsUnpark();
         if (gUfsUnparkRc) c.undo |= LpmLink;
     }
+    releaseGpu(c);
     gPoison |= c.undo;
     return c.undo?1:0;
 }
@@ -2371,6 +2546,7 @@ extern "C" int tb710fu_lpm_entry_ok(void) {
     c.ready=(c.ready&~kDrivers)|driverReadiness();
     if (const unsigned veto=driverVeto(c.ready)) stop(veto);
     else if (!tb710fu_lpm_cpu_safe()) stop(LpmCpuOff);
+    else if (c.experiment && !expCheck(c,true)) stop(LpmCohort);
     else if (c.depth>=3) {
         if (const int rc=rpmhVerifyArmed()) {
             gLastVotesRc=rc;
@@ -2410,6 +2586,7 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
     if (!depth) return;
     if (const unsigned veto=driverVeto(c.ready)) { stop(veto); return; }
     if (gPoison) { stop(LpmPoison); return; }
+    if (c.experiment && !expCheck(c,false)) { stop(LpmCohort); return; }
     if (!wakeReady(c)) return;
     if (!tb710fu_lpm_cpu_safe()) { stop(LpmCpuOff); return; }
     c.ready|=CoresOff;
@@ -2453,14 +2630,17 @@ extern "C" void tb710fu_lpm_enter_masked(void) {
         // DDR-only can coincide with the ADSP going idle. Waiting for
         // APSS here would deadlock the last running core. Unknown peers
         // remain unknown; wider active votes require positive ADSP proof.
-        if (rpmhMode<2) gAdspAwakeMask=subsAwakeMask();
+        if (rpmhMode<2 && !c.experiment) gAdspAwakeMask=subsAwakeMask();
         if (rpmhMode >= 1 && osiOk) {
             // Wait briefly for ADSP to rest before dropping bus/rail votes (prevents ADSP hang).
-            const bool adspRest = (rpmhMode >= 2) ? waitAdspRest() : true;
+            const bool adspRest = (rpmhMode >= 2 || c.experiment) ? waitAdspRest() : true;
             // Never drop main CX/MX rails if UFS park was requested and failed.
             if ((c.known&2u) && !(c.awake&2u)) c.ready|=AdspRest;
             const bool ufsOk = (rpmhMode < 3) || (ufsMode && gUfsParkRc==0);
             if (adspRest && ufsOk) {
+                if (c.experiment && !freezeExperiment(c)) {
+                    stop(LpmCohort); (void)unwindMasked(); return;
+                }
                 const int rc = tcsSetsWrite();
                 gLastVotesRc = rc;
                 if (rc > 0) { gVotesActive=1u; c.ready|=TcsWritten; }
@@ -2548,6 +2728,35 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     __atomic_store_n(&gPhase,LpmExited,__ATOMIC_RELEASE);
 }
 
+// Authorize only a subsequent explicit selection. No code here queues a
+// trial. A failed, missing, or incomparable sample cannot unlock level 3.
+static void recordExperiment(const Cycle &c) {
+    const unsigned level=c.experiment;
+    if (!level && c.requested!=300060u) return;
+    const bool ok=c.entered && c.ok && !c.veto && !c.undo && c.calls && c.dispatch &&
+        (c.inlineAt || c.resetAt) && c.depth==3 && c.tier==1 && c.ufs==2 &&
+        c.wake==2 && c.irqBits==2 && !gUfsParkRc && !gUfsUnparkRc &&
+        c.checks==c.calls && c.calls==Journal::get(Journal::Attempts) &&
+        !Journal::get(Journal::Errors) &&
+        c.calls==Journal::get(Journal::Inlines)+Journal::get(Journal::Powerdowns) &&
+        c.rscRestored==15 && c.rscPayload==c.checks+2 && c.rscArmed==c.checks+1 &&
+        (!level || (c.applied && !c.expError)) &&
+        c.end>c.begin && c.end-c.begin>=uint64_t(c.seconds/2)*19200000u;
+    if (!ok) { history.record(level,false,false,false); return; }
+    const auto &s=Journal::statsCycle;
+    bool flat=true, growth=false;
+    for (unsigned i=0;i<3;++i) {
+        const auto measure=[&](const TbSleep::StatsRaw::Edge &a,const TbSleep::StatsRaw::Edge &b,uint64_t ticks) {
+            const char *v=TbSleep::StatsRaw::change(a,b,i,ticks);
+            if (strcmp(v,"flat") && strcmp(v,"zero")) flat=false;
+            if (!strcmp(v,"growth") || !strcmp(v,"interval")) growth=true;
+        };
+        measure(s.e,s.r,c.end-c.begin);
+        measure(s.p,s.f,s.f.value.clock-s.p.value.clock);
+    }
+    history.record(level,true,flat,growth);
+}
+
 static void complete(bool fromPM) {
     LpmExclusive end(LpmExited);
     if (!end.owns) {
@@ -2563,6 +2772,7 @@ static void complete(bool fromPM) {
         }
     }
     disarm();
+    releaseExperiment(gCycle);
     if (gCycle.undo) {
         if (!gCycle.entered) Journal::publish(Journal::RestoreFailed);
     } else {
@@ -2570,6 +2780,7 @@ static void complete(bool fromPM) {
             Journal::capture(Journal::statsCycle.f,qtimerTicks());
             Journal::capture(Journal::statsCycle.ddrF,qtimerTicks());
         }
+        recordExperiment(gCycle);
         Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
     }
 }

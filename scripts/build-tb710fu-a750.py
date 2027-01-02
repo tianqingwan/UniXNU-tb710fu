@@ -48,6 +48,13 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_start',
     '_tb710fu_a750_report',
     '_tb710fu_a750_job_submitted',
+    '_tb710fu_a750_submit_begin',
+    '_tb710fu_a750_submit_end',
+    '_tb710fu_a750_sleep_prepared',
+    '_tb710fu_a750_boot_rails',
+    '_tb710fu_a750_exp_seal',
+    '_tb710fu_a750_exp_ready',
+    '_tb710fu_a750_exp_release',
     '_native_gop_handoff_call',
     '_native_gop_handoff_memory',
 )
@@ -338,6 +345,19 @@ def main() -> None:
     # synchronous path, which retains its per-submit access manifest.
     submit_source = adreno / 'NativeAdrenoSubmit.cpp'
     submit_replacements = {
+        # One shared writer reservation for all submit overloads and restart
+        # replay. A closed advanced sleep window rejects before taking any VM
+        # references or publishing a fence. Do not alter normal ring ordering.
+        '    const bool is_ws=next_is_ws_;next_is_ws_=false;\n'
+        '    if(!fence)return kIOReturnBadArgument;*fence=0;\n':
+        '    const bool is_ws=next_is_ws_;next_is_ws_=false;\n'
+        '    if(!fence)return kIOReturnBadArgument;*fence=0;\n'
+        '    TbA750SubmitScope tbSubmit;\n'
+        '    if(!tbSubmit.entered)return kIOReturnBusy;\n',
+        '    if(!restart)return kIOReturnUnsupported;\n':
+        '    if(!restart)return kIOReturnUnsupported;\n'
+        '    TbA750SubmitScope tbRecovery;\n'
+        '    if(!tbRecovery.entered)return kIOReturnBusy;\n',
         # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
         # submission. In single-ring mode submitFramed owns the sequence.
         # Seed the software prefix from that ring, then keep the upstream
@@ -388,6 +408,7 @@ def main() -> None:
         submit_replacements.pop(submit_anchor, None)
     gen_submit = make_compile_view(
         out, submit_source, submit_replacements,
+        '#include "Tb710fuA750Submit.h"\n'
         'extern "C" void tb710fu_a750_job_submitted(void);\n'
         'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
 

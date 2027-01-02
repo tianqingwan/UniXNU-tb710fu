@@ -60,7 +60,7 @@ void resume() {
     assert(!gpuWakeGovernor(level,prev));
 }
 int main() {
-    expect("v=1 seq=0 epoch=0 phase=0 park=0 reason=0 late=0 restore=0 fatal=0");
+    expect("v=2 seq=0 epoch=0 phase=0 park=0 reason=0 late=0 restore=0 fatal=0");
     assert(!tb710fu_a750_sleep_status(nullptr,0) && !tb710fu_a750_sleep_status(line,10));
     gGpuProxy.store({1,2,7,7,1,65792,65792,1});
     reset(7); sub=ret=120; busyTicks=1701;
@@ -82,11 +82,14 @@ int main() {
     ret=sub; waits=0; prep(18); assert(sends==2);
     expect("seq=18 "); expect("phase=1 park=1 reason=0 late=0 restore=0");
     tb710fu_a750_job_submitted();
+    ++sub;
     assert(!tb710fu_a750_sleep_ready());
-    resume(); expect("phase=3 park=0 reason=8 late=1 restore=1");
+    ret=sub;
+    assert(tb710fu_a750_sleep_ready());
+    resume(); expect("phase=3 park=1 reason=0 late=1 restore=1");
     reset(); locked=1; prep(); expect("reason=3 "); assert(!sends && quiet==5);
     reset(); sub=3;ret=2; prep(); expect("reason=4 "); assert(!sends && quiet==5);
-    reset(); newJob=1; prep(); expect("reason=5 "); assert(!sends && quiet==5);
+    reset(); newJob=1; prep(); expect("reason=0 late=1 "); assert(sends==1 && quiet==1);
     reset(); changes=1; prep(); expect("reason=11 "); assert(!sends && quiet==5);
     reset(); busyTicks=~0u; prep(); expect("reason=11 "); assert(!sends);
     reset(); regs[1]=~0u; prep(); expect("reason=2 "); assert(!sends);
@@ -94,7 +97,9 @@ int main() {
     reset(); runAt=0; prep(); expect("reason=7 "); expect("timeout=1 ");
     assert(!tb710fu_a750_sleep_ready() && !sends);
     reset(); inFlight=[](){tb710fu_a750_job_submitted();}; prep();
-    expect("park=0 reason=8 late=1"); assert(!tb710fu_a750_sleep_ready());
+    expect("park=1 reason=0 late=1"); assert(tb710fu_a750_sleep_ready());
+    reset(); inFlight=[](){tb710fu_a750_job_submitted();++sub;}; prep();
+    expect("reason=4 "); assert(!tb710fu_a750_sleep_ready() && sends==1);
     reset(); inFlight=[](){regs[3]=8;}; prep(); expect("park=0 reason=2 ");
     reset(); inFlight=[](){ResetGuard restart;}; prep(); expect("reason=9 ");
     reset(); prep(); tb710fu_a750_sleep_resume(); waits=0; prep(10);

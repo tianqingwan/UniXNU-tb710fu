@@ -18,8 +18,11 @@ struct Frame {
 };
 
 constexpr unsigned Id = 0x00030200u;
-constexpr unsigned Base = 0xd00u + 7u * 672u;
-static_assert(Base == 0x1f60u && Base + 24u + 0x3cu < 0x2000u, "bounded DRV2 reads");
+constexpr unsigned TcsStride=672u, CmdStride=24u, Base=0xd00u+7u*TcsStride;
+// The two DATA words are at DRV2 offsets 0x1f9c and 0x1fb4. Offsets
+// 0x38/0x40 in the driver header instead describe the wake deadline.
+static_assert(Base==0x1f60u && Base+CmdStride+0x3cu==0x1fb4u &&
+              Base+CmdStride+0x3cu+sizeof(uint32_t)<=0x2000u,"bounded DRV2 reads");
 
 // The first two command slots cover the two described resources. Refuse
 // other masks. Never follow an address read from the hardware.
@@ -42,7 +45,7 @@ template<class Read> inline unsigned once(Read &read, Words &w) {
     if (w.mask & ~3u) return OtherSlots;
     for (unsigned i=0; i<2; ++i) {
         if (!(w.mask & (1u<<i))) continue;
-        const unsigned at=Base+24u*i;
+        const unsigned at=Base+CmdStride*i;
         w.msg[i]=read(at+0x34u);
         w.addr[i]=read(at+0x38u);
         w.data[i]=read(at+0x3cu);

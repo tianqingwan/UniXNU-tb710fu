@@ -396,6 +396,27 @@ struct CameraState {
 };
 
 static CameraState gCam;
+// The MM0 experiment may reserve the camera side of the HF path only
+// between complete hardware operations. Do not take gCam.lock from PM.
+enum : uint32_t { MmFree, MmCamera, MmSleep };
+static uint32_t gMmOwner;
+static bool gMmStopped;
+
+struct CameraMmUse {
+    bool owns;
+    CameraMmUse() {
+        uint32_t free = MmFree;
+        owns = __atomic_compare_exchange_n(&gMmOwner, &free, MmCamera, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    CameraMmUse(const CameraMmUse &) = delete;
+    CameraMmUse &operator=(const CameraMmUse &) = delete;
+    void giveToCaptureThread() { owns = false; }
+    ~CameraMmUse() {
+        if (owns) __atomic_store_n(&gMmOwner, MmFree, __ATOMIC_RELEASE);
+    }
+};
+
 enum : uint32_t { kCameraIdle, kCameraStarting, kCameraReady };
 static uint32_t gStarted;
 
@@ -988,6 +1009,7 @@ static void initGt9772bFocus(int32_t pos)
 
 static bool ensureSubsysReady()
 {
+    __atomic_store_n(&gMmStopped, false, __ATOMIC_RELEASE);
     if (!loadCmdDb()) { gCam.err = -1; return false; }
 
     if (!rpmhSend(4, gCam.arcAddr, gCam.arcNom)) { gCam.err = -2; return false; }
@@ -1163,6 +1185,7 @@ static bool powerSensors(bool on, bool withCsiphyLdos, bool wantRear, bool wantF
     if (withCsiphyLdos) {
         if (!setVrmLdo(gCam.ldoAddr[kLdoI2], 0, false)) ok = false;
     }
+    __atomic_store_n(&gMmStopped, ok, __ATOMIC_RELEASE);
     return ok;
 }
 
@@ -1307,6 +1330,8 @@ static int32_t runCaptureTest(uint32_t sensorSel)
         IOLockUnlock(gCam.lock);
         return -ENODEV;
     }
+    CameraMmUse mm;
+    if (!mm.owns) { IOLockUnlock(gCam.lock); return -EBUSY; }
     if (!setupCamSmmu()) { st.rc = -20; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!allocDmaBuffer()) { st.rc = -21; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
     if (!ensureSubsysReady()) { st.rc = -22; gCam.lastCap = st; IOLockUnlock(gCam.lock); return st.rc; }
@@ -1572,6 +1597,7 @@ static void streamCaptureLoop(void *, wait_result_t)
     }
 
     stopCaptureHardware(rear);
+    __atomic_store_n(&gMmOwner, MmFree, __ATOMIC_RELEASE);
     __atomic_store_n(&gCam.streamThreadExited, true, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -1583,6 +1609,8 @@ static bool bringUpSubsysForProbe()
     // reprobe is only necessary when no physical sensor has been published.
     if (gCam.frontPresent || gCam.rearPresent) { IOLockUnlock(gCam.lock); return true; }
     if (captureBusyLocked()) { IOLockUnlock(gCam.lock); return false; }
+    CameraMmUse mm;
+    if (!mm.owns) { IOLockUnlock(gCam.lock); return false; }
     gCam.err = 0;
     gCam.stage = 1;
     if (!ensureSubsysReady()) { IOLockUnlock(gCam.lock); return false; }
@@ -1692,6 +1720,33 @@ static int startCameraWorker(bool bootDelay)
 
 } // namespace
 
+extern "C" void tb710fu_lpm_mm_release(void)
+{
+    // Wake, rollback and cancellation can all release the same reservation.
+    uint32_t held = MmSleep;
+    (void)__atomic_compare_exchange_n(&gMmOwner, &held, MmFree, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int tb710fu_lpm_mm_idle(void)
+{
+    return __atomic_load_n(&gMmOwner, __ATOMIC_ACQUIRE) == MmSleep &&
+           __atomic_load_n(&gMmStopped, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gCam.streamThreadExited, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gCam.stopRc, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gMmOwner, __ATOMIC_ACQUIRE) == MmSleep;
+}
+
+extern "C" int tb710fu_lpm_mm_hold(void)
+{
+    uint32_t free = MmFree;
+    if (!__atomic_compare_exchange_n(&gMmOwner, &free, MmSleep, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    if (tb710fu_lpm_mm_idle()) return 1;
+    tb710fu_lpm_mm_release();
+    return 0;
+}
+
 extern "C" void tb710fu_camera_start(void)
 {
     if (!ensureCameraLock()) { gCam.err = ENOMEM; return; }
@@ -1732,6 +1787,8 @@ static int streamOpenLocked(uint32_t camIdx, const tb710fu_camera::StreamSetting
 {
     if (captureBusyLocked()) return EBUSY;
     if (!tb710fu_camera_is_present(camIdx)) return ENODEV;
+    CameraMmUse mm;
+    if (!mm.owns) return EBUSY;
     const bool rear = (camIdx == kTbCamRear);
     if (!setupCamSmmu() || !allocDmaBuffer() || !ensureSubsysReady()) return EIO;
     if (!powerSensors(true, true, rear, !rear)) {
@@ -1829,6 +1886,7 @@ static int streamOpenLocked(uint32_t camIdx, const tb710fu_camera::StreamSetting
         return EAGAIN;
     }
     thread_deallocate(thr);
+    mm.giveToCaptureThread();
     gCam.streamActive = true;
     return 0;
 }

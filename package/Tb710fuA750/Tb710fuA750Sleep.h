@@ -39,6 +39,9 @@ enum Why : unsigned {
     Changed, Unverified, Busy, Protocol
 };
 struct Bind { uint64_t epoch; uint32_t sequence, pad; };
+// Held from the advanced masked check until rollback or hardware restore.
+// Record the job count at closure, separately from the early DCVS receipt.
+struct Seal { uint64_t epoch; uint32_t sequence, jobs, fence, pad; };
 struct Park {
     uint64_t epoch;
     uint32_t reason, attempts, jobs, sub, ret, startLevel, level, bw, voted;

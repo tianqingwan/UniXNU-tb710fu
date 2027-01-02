@@ -96,7 +96,16 @@ void writeWord(volatile uint8_t *base,uint32_t off,uint32_t val){
 DRIVER = r"""
 extern "C" {
 volatile uint32_t armcpu_sleep_deep[8]={};
+int tb710fu_a750_sleep_prepared(){return gpu;}
 int tb710fu_a750_sleep_ready(){return gpu;}
+#ifndef PL388_EXPERIMENT_FIXTURE
+int tb710fu_a750_boot_rails(unsigned*,unsigned*){return 0;}
+int tb710fu_a750_exp_seal(unsigned){return 0;}
+int tb710fu_a750_exp_ready(unsigned,unsigned*,unsigned*){return 0;}
+int tb710fu_a750_exp_release(unsigned){return 0;}
+int tb710fu_lpm_unplugged(){return 0;}
+int tb710fu_rpmh_exp_votes(unsigned,unsigned,TbExp::Votes*){return 0;}
+#endif
 int tb710fu_audio_sleep_ready(){return audio;}
 int tb710fu_audio_sleep_fault(){return audioFault;}
 int tb710fu_lpm_cover_open(){return openLid;}

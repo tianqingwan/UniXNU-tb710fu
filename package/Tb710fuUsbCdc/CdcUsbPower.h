@@ -20,6 +20,7 @@ enum {
 extern "C" {
 #endif
 uint32_t tb710fu_cdc_usb_session(void);
+int tb710fu_cdc_detached_park(void);
 void tb710fu_cdc_detached_hint(int detached);
 uint32_t tb710fu_cdc_dark_waits(void);
 uint32_t tb710fu_cdc_poll_status(void);

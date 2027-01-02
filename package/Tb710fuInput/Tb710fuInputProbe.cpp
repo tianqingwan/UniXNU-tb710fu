@@ -61,6 +61,8 @@ extern "C" IOReturn armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((
 extern "C" void tb710fu_cdc_sleep_suspend(void) __attribute__((weak_import));
 extern "C" int tb710fu_cdc_sleep_observation(int) __attribute__((weak_import));
 extern "C" int tb710fu_battery_sleep_sample(uint32_t *, int32_t *) __attribute__((weak_import));
+extern "C" uint64_t tb710fu_battery_offline_ticks __attribute__((weak_import));
+extern "C" int tb710fu_cdc_detached_park(void) __attribute__((weak_import));
 extern "C" void tb710fu_cdc_sleep_resume(void) __attribute__((weak_import));
 extern "C" uint32_t tb710fu_cdc_usb_session(void) __attribute__((weak_import));
 extern "C" void tb710fu_gop_sleep_suspend(void) __attribute__((weak_import));
@@ -4402,9 +4404,9 @@ struct DrainStart {
 };
 struct {
     DrainStart staging, start;
-    uint32_t pending, busy, generation;
+    uint32_t pending, busy, generation, unplugSeq;
     char text[384];
-} gSleepDrain = {{}, {}, 0, 0, 0, "none"};
+} gSleepDrain = {{}, {}, 0, 0, 0, 0, "none"};
 
 static DrainPower sleepDrainPower()
 {
@@ -4441,6 +4443,9 @@ void sleepDrainCdc()
     // notifier/poller race. Contention drops telemetry, never delays PM.
     if (__atomic_exchange_n(&gSleepDrain.busy, 1u, __ATOMIC_ACQ_REL)) return;
     gSleepDrain.start = s;
+    const bool eligible = s.mode == 2 && s.session == 0 && !s.keep && s.park == 1 &&
+                          s.power.ok == 1 && s.power.cycle && s.power.value[3] == 0;
+    __atomic_store_n(&gSleepDrain.unplugSeq, eligible ? s.seq : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSleepDrain.pending, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSleepDrain.busy, 0u, __ATOMIC_RELEASE);
 }
@@ -5648,6 +5653,27 @@ void keys_start(void)
 }
 
 } /* namespace */
+
+// Experimental tiers only. All evidence comes from the blocking notifier and
+// atomic publications. driverReadiness separately checks the live lid GPIO.
+extern "C" int tb710fu_lpm_unplugged(void)
+{
+    const uint32_t seq = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
+    if (!seq || !tb710fu_cdc_detached_park || &tb710fu_battery_offline_ticks == nullptr ||
+        !__atomic_load_n(&gSleepDrain.pending, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gSleepDrain.unplugSeq, __ATOMIC_ACQUIRE) != seq ||
+        __atomic_load_n(&gCoverClosed, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&gCdcKeepInSleep, __ATOMIC_ACQUIRE) != 2) return 0;
+    const uint64_t sample = __atomic_load_n(&tb710fu_battery_offline_ticks, __ATOMIC_ACQUIRE);
+    uint64_t now;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now));
+    // Gauge refresh is 60 s. Match the endpoint tool's 90 s freshness bound.
+    return sample && now >= sample && now - sample <= 90ull * 19200000ull &&
+           tb710fu_cdc_detached_park() &&
+           __atomic_load_n(&tb710fu_battery_offline_ticks, __ATOMIC_ACQUIRE) == sample &&
+           __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE) == seq &&
+           __atomic_load_n(&gSleepDrain.pending, __ATOMIC_ACQUIRE);
+}
 
 // Only immutable MMIO mapping + atomics here. Both hooks run with interrupts masked.
 extern "C" int tb710fu_lpm_cover_open(void)

@@ -32,6 +32,7 @@ IO = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#define QCOM_RPMH_MAX_LEVELS 16u
 struct { struct { uint32_t pending_header, poisoned; } hfi; uint32_t poisoned; } gGmuDevice{};
 volatile uint32_t gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault;
 uint32_t gDcvsState=3, gDcvsPeakMHz;
@@ -41,6 +42,17 @@ enum { REG_GMU_CM3_SYSRESET, REG_GMU_HFI_CTRL_STATUS, REG_GMU_AO_HOST_INTERRUPT_
        REG_GMU_GMU2HOST_INTR_INFO, SHENG_GMU_AO_FATAL_MASK=4, SHENG_GMU_CM3_FATAL_MASK=8,
        AdrenoHfiSuccess=0 };
 unsigned busyTicks, sub, ret, changes, locked, quiet, newJob;
+struct FakeSubmit {
+    uint32_t other=0, otherHw=0;
+    bool failed=false;
+    void (*readHook)() = nullptr;
+    bool bothRingsFencesLockFree(uint32_t *a,uint32_t *b,uint32_t *c,uint32_t *d) {
+        *a=sub; *b=ret; *c=other; *d=otherHw;
+        if (readHook) readHook();
+        return !failed;
+    }
+} gSubmit;
+struct FakeRing { bool bad=false; bool poisoned() const {return bad;} } gCpRing;
 unsigned regs[]={0,1,0,0}, polls, failedRead, sends, signals, waits, runAt, level;
 uint64_t receipt;
 int result;
@@ -85,8 +97,9 @@ void reset(unsigned from=1) {
     assert(!tb710fu_a750_sleep_ready());
     assert(!gpuSleepGovernor(level,receipt));
     gGpuRelease=gGpuWakeDone=gGpuTimedOut=0;
-    gGpuWakeFault=gGpuJobs=gGpuQuietJobs=0;
-    busyTicks=sub=ret=changes=locked=quiet=newJob=0;
+    gGpuWakeFault=gGpuJobs=0;
+    gSubmit={}; gCpRing={}; sub=ret=1;
+    busyTicks=changes=locked=quiet=newJob=0;
     level=from; receipt=UINT64_MAX; waits=polls=signals=sends=failedRead=0;
     result=response=0; inFlight=nullptr; runAt=1;
     regs[0]=regs[2]=regs[3]=0; regs[1]=1;

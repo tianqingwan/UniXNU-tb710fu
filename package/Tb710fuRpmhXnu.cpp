@@ -263,3 +263,12 @@ extern "C" void tb710fu_rpmh_complete(unsigned seq, unsigned veto, unsigned undo
     Access writer;
     if (writer.ok) { book.finish(seq,veto,undo); extra.finish(seq,veto,undo); }
 }
+
+#include "Tb710fuRpmhExperiment.h"
+// Non-blocking, also used by the final boot-core check.
+extern "C" int tb710fu_rpmh_exp_votes(unsigned seq,unsigned level,TbExp::Votes *out) {
+    if (!out || __atomic_load_n(&catalogState,__ATOMIC_ACQUIRE)!=2) return 0;
+    Access guard(false);
+    return guard.ok && !__atomic_load_n(&missed,__ATOMIC_ACQUIRE) &&
+           TbExp::snapshot(catalog,book,extra,seq,level,*out);
+}

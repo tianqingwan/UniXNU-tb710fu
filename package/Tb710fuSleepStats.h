@@ -44,6 +44,8 @@ struct DdrTable {
     Row rows[Limit];
     uint64_t at;
     uint32_t magic, count;
+    // Only transport, bounds and coherency failures suppress the raw rows.
+    // Classify stable rows below without trusting an unknown firmware name.
     const char *error;
 
     static bool supported(uint32_t name) {
@@ -75,18 +77,34 @@ struct DdrTable {
             }
         }
         if (changed()) { error="unstable"; return; }
-        for (unsigned j=0;j<count;++j) {
-            const auto &r=rows[j];
-            if (!supported(r.name)) { error="unsupported"; return; }
-            if (r.count==UINT32_MAX || r.ticks==UINT64_MAX) { error="sentinel"; return; }
-            for (unsigned k=0;k<j;++k) {
-                const auto name=rows[k].name;
-                if (name==r.name || ((r.name>>16) && (name&0xffffu)==(r.name&0xffffu))) {
-                    error="duplicate"; return;
-                }
-            }
-        }
         error=nullptr;
+    }
+
+    // Bounded, on-demand decoding on the ordinary sysctl path only. Both
+    // copies of an ambiguous plan are excluded, irrespective of their order.
+    char kind(unsigned i) const {
+        if (error || count>Limit || i>=count) return '?';
+        const auto &r=rows[i];
+        if (r.name==UINT32_MAX || r.count==UINT32_MAX || r.ticks==UINT64_MAX) return 'S';
+        if (!supported(r.name)) return 'U';
+        for (unsigned j=0;j<count;++j) {
+            if (j==i) continue;
+            const auto other=rows[j].name;
+            if (other==r.name || ((r.name>>16) && (other>>16) &&
+                                  (other&0xffffu)==(r.name&0xffffu))) return 'D';
+        }
+        return (r.name>>16) ? 'F' : 'L';
+    }
+    bool frequency(unsigned i) const { return kind(i)=='F'; }
+    bool known(unsigned i) const {
+        const auto k=kind(i);
+        return k=='F' || k=='L';
+    }
+    unsigned usable() const {
+        if (error || count>Limit) return 0;
+        unsigned n=0;
+        for (unsigned i=0;i<count;++i) n+=unsigned(known(i));
+        return n;
     }
 
     // Compare by full name, not position. Motion is a publisher observation
@@ -96,17 +114,23 @@ struct DdrTable {
         if (!at || !later.at) return "none";
         if (error || later.error) return "invalid";
         if (later.at<=at) return "clock";
-        if (later.count!=count) return "layout";
+        const unsigned n=usable(), m=later.usable();
+        if (!n || !m) return "invalid";
+        if (n!=m) return "layout";
+        const bool partial=n!=count || n!=later.count;
         unsigned motion=0;
         for (unsigned i=0;i<count;++i) {
+            if (!known(i)) continue;
             const auto &a=rows[i];
             unsigned j=0;
-            while (j<count && later.rows[j].name!=a.name) ++j;
-            if (j==count) return "layout";
+            while (j<later.count && later.rows[j].name!=a.name) ++j;
+            if (j==later.count || !later.known(j)) return "layout";
             const auto &b=later.rows[j];
             if (b.count<a.count || b.ticks<a.ticks) return "regressed";
             if (b.count!=a.count || b.ticks!=a.ticks) motion|=(a.name>>16) ? 2u : 1u;
         }
+        if (partial) return motion==3 ? "partial_both" : motion==2 ? "partial_freq" :
+                            motion ? "partial_lpm" : "partial_flat";
         return motion==3 ? "both" : motion==2 ? "freq" : motion ? "lpm" : "flat";
     }
 };
@@ -142,12 +166,19 @@ struct Text {
 
     void ddr(char key,const DdrTable &t) {
         if (!t.at) { add(" %c=none",key); return; }
-        add(" %c=%llu,%s,%x,%u",key,(unsigned long long)t.at,t.error ? t.error : "ok",t.magic,t.count);
-        if (t.error) return;
+        const bool partial=t.usable()!=t.count;
+        const char *state=t.error ? t.error : (!t.count || t.count>DdrTable::Limit) ? "size" :
+                          partial ? "partial" : "ok";
+        add(" %c=%llu,%s,%x,%u",key,(unsigned long long)t.at,state,t.magic,t.count);
+        if (t.error || !t.count || t.count>DdrTable::Limit) return;
         add(" %c_rows=",key);
         for (unsigned i=0;i<t.count;++i) {
             const auto &r=t.rows[i];
             add("%s%x,%x,%llx",i ? "/" : "",r.name,r.count,(unsigned long long)r.ticks);
+        }
+        if (partial) {
+            add(" %c_flags=",key);
+            for (unsigned i=0;i<t.count;++i) add("%c",t.kind(i));
         }
     }
 };

@@ -30,12 +30,16 @@ static void checkDdr() {
     b[0]=DdrTable::Magic;
     fails("size"); b[1]=21; fails("size");
     assert(reads==5);
-    b[1]=2;b[2]=0xd0;b[6]=0x0100;fails("unsupported");
-    b[6]=0x00300121;fails("unsupported");
-    b[6]=0xd0;fails("duplicate");
-    b[2]=0x12340101;b[6]=0x56780101;fails("duplicate");
-    b[2]=0x100d0;fails("unsupported");
-    b[2]=0xd0;b[3]=UINT32_MAX;fails("sentinel");
+    auto stable=[&](char first,char second){
+        d.read(1,true,read);
+        assert(!d.error && d.kind(0)==first && d.kind(1)==second);
+    };
+    b[1]=2;b[2]=0xd0;b[6]=0x0100;stable('L','U');
+    b[6]=0x00300121;stable('L','U');
+    b[6]=0xd0;stable('D','D');
+    b[2]=0x12340101;b[6]=0x56780101;stable('D','D');
+    b[2]=0x100d0;stable('U','F');
+    b[2]=0xd0;b[3]=UINT32_MAX;stable('S','F');
     b[3]=3;b[4]=90;
     for (auto bad : {0xb8u,0xbcu,0xc4u,0xdcu}) {
         unsigned count=0;
@@ -58,6 +62,36 @@ static void checkDdr() {
     t.rows[1].name=0x11;
     assert(!strcmp(d.compare(t),"layout"));
 
+    // A stable 19-row image with unknown vendor extensions, quarantined
+    // sentinel values and duplicate plan IDs. No guesses about their names.
+    b[1]=19;
+    for (unsigned i=0;i<19;++i) {
+        b[2+4*i]=((400+i)<<16)|0x100|i;
+        b[3+4*i]=10+i;b[4+4*i]=900;b[5+4*i]=0;
+    }
+    b[2]=0xd0;b[6]=0x12340004;b[10]=0xd1;b[14]=0x99990104;
+    b[23]=UINT32_MAX;b[28]=b[29]=UINT32_MAX;
+    d.read(1,true,read);
+    assert(!d.error && d.usable()==13 && d.kind(0)=='L' && d.kind(1)=='U');
+    assert(d.kind(2)=='U' && d.kind(3)=='D' && d.kind(4)=='D');
+    assert(d.kind(5)=='S' && d.kind(6)=='S' && d.frequency(18) && !d.frequency(19));
+    t=d;t.at=2;t.rows[1].ticks++;
+    assert(!strcmp(d.compare(t),"partial_flat"));
+    t.rows[18].ticks++;
+    assert(!strcmp(d.compare(t),"partial_freq"));
+    t.rows[0].count++;
+    assert(!strcmp(d.compare(t),"partial_both"));
+    t.rows[18].ticks--;
+    assert(!strcmp(d.compare(t),"partial_lpm"));
+    t.rows[18].ticks--;
+    assert(!strcmp(d.compare(t),"regressed"));
+    t=d;t.at=2;t.count=20;t.rows[19]={0x10200001,2,3};
+    tmp=t.rows[0];t.rows[0]=t.rows[19];t.rows[19]=tmp;
+    assert(!strcmp(d.compare(t),"partial_flat"));
+    d.at=3;assert(!strcmp(t.compare(d),"partial_flat"));
+    d.count=21;assert(!d.frequency(0) && !strcmp(t.compare(d),"invalid"));
+    d.count=1;d.rows[0].name=0x33;assert(!strcmp(t.compare(d),"invalid"));
+
     b[1]=20;
     for (unsigned i=0;i<20;++i) {
         b[2+4*i]=0xffff0100u+i;
@@ -69,6 +103,10 @@ static void checkDdr() {
     d.at=UINT64_MAX;
     out.ddr('p',d);out.ddr('f',d);out.ddr('l',d);
     assert(out.used<sizeof(buf));
+    d.rows[0].name=UINT32_MAX;
+    out.used=175;
+    out.ddr('p',d);out.ddr('f',d);out.ddr('l',d);
+    assert(out.used<sizeof(buf) && strstr(buf+175," l_flags=SFFFFFFFFFFFFFFFFFFF"));
     TbSleep::StatsRaw::Text small{buf,10,0};small.ddr('p',d);
     assert(small.used==small.cap);
 }
@@ -147,6 +185,12 @@ int main(){
     assert(!ddrStatsSysctl(nullptr,nullptr,0,&req) && !strcmp(req.text,"empty"));
     u[1]=2; u[6]=(1234u<<16)|0x102; u[7]=9; u[8]=19200;
     assert(!ddrStatsSysctl(nullptr,nullptr,0,&req) && !strcmp(req.text,"1234MHz:9(1ms) "));
+    u[1]=3;u[10]=0xdead0212;u[11]=45;u[12]=0x11223344;
+    assert(!ddrStatsSysctl(nullptr,nullptr,0,&req) && !strcmp(req.text,"1234MHz:9(1ms) "));
+    raw(1,",partial,a1157a75,3 l_rows=d0,1,1f4/4d20102,9,4b00/dead0212,2d,11223344 l_flags=LFU");
+    u[10]=0xabcd0102;
+    assert(!ddrStatsSysctl(nullptr,nullptr,0,&req) && !strcmp(req.text,"empty"));
+    raw(1," l_flags=LDD");
     u[0]=0;
     stats[0x100/4]=0x12340100;
     assert(!ddrStatsSysctl(nullptr,nullptr,0,&req) && !strcmp(req.text,"empty"));
