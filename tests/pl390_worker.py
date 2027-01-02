@@ -81,6 +81,7 @@ int slGmuDown(uintptr_t,SlGmu &g){
     assert(!held&&locked&&masked&&gGpuGate==kSlToken);
     ++down;
     g.step=2;
+    g.ack1=0x103u;g.ack2=0x202u;g.ack0=0x303u;
     if(fault==4)return -202;
     g.committed=true;
     if(fault==5)return -403;
@@ -124,8 +125,8 @@ struct {
 uint32_t regs[0x24000],gDcvsBcl=1;
 int hfiCoreRead32(unsigned k,uint32_t &v){v=regs[k];return 0;}
 int hfiCoreWrite32(unsigned k,unsigned v){regs[k]=v;return 0;}
-int hfiExchange(unsigned id,const uint32_t *v,unsigned n,uint32_t &,uint32_t &,void *,unsigned){
-    assert(id==11&&n==3&&v[0]==11&&v[1]&&v[2]);++bcl;
+int hfiExchange(unsigned id,const uint32_t *v,unsigned n,uint32_t &,uint32_t &,void *,unsigned timeout){
+    assert(id==11&&n==3&&v[0]==11&&v[1]&&v[2]&&timeout==50);++bcl;
     return fault==15?-1:AdrenoHfiSuccess;
 }
 int slumberCxFinish(SlCx&){if(fault==16)gSmmuGpuFault=2;return 0;}
@@ -138,6 +139,7 @@ SlResult receipt(){
     assert(gSlResult.read(r));
     char text[2048]={};
     assert(tb710fu_a750_slumber_status(text,sizeof(text))>0);
+    if(r.g.ack1)assert(strstr(text," ack1=0x00000103 ack2=0x00000202 ack0=0x00000303"));
     assert(tb710fu_a750_slumber_status(nullptr,0)==0&&!tb710fu_a750_slumber_status(text,8));
     return r;
 }

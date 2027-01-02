@@ -196,7 +196,7 @@ static int slRebuild(ClockWindows &cw,SlResult &r,bool cxStarted,unsigned &level
     if (gDcvsBcl==1u) {
         const uint32_t command[3]={11u,1u,1u};
         uint32_t hdr=0,err=0;
-        if (hfiExchange(11u,command,3u,hdr,err,nullptr,10u)!=AdrenoHfiSuccess || err) return -1602;
+        if (hfiExchange(11u,command,3u,hdr,err,nullptr,50u)!=AdrenoHfiSuccess || err) return -1602;
         r.bcl=1;
     }
     if (hfiCoreRead32(kGpuBusyLo,r.busy) || r.busy==UINT32_MAX || !hfiHealthy() ||

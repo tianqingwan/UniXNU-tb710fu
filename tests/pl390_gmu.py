@@ -53,6 +53,8 @@ static AdrenoHfiStartupConfig gSavedHfiCfg;
 static uint32_t reg[5][0x10000], gx, tcsReads, loads, maskDrops;
 static uint64_t us;
 static std::vector<unsigned> cmds, halts;
+static bool haltPending;
+static unsigned released, ack0Reads;
 static unsigned fault;
 static unsigned reply, lastDeadline;
 constexpr uint32_t kGxCfgGdsc = 0x9060u;
@@ -70,6 +72,17 @@ int readReg(void *,unsigned win,size_t off,uint32_t *v) {
         tcsReads |= 1u<<((off-0x0d28)/0x2a0);
     }
     *v=reg[win][off/4];
+    if(win==ShengGmuGpu && !halts.empty()) {
+        if(off==4u*REG_GBIF_HALT && !halts.back()) {
+            assert(!haltPending);
+            ++released;
+        }
+        if(off==4u*REG_GBIF_HALT_ACK) {
+            assert(!haltPending);
+            if(halts.back()) assert(lastDeadline==10);
+            else assert(released && ++ack0Reads==1);
+        }
+    }
     return 0;
 }
 int writeReg(void *,unsigned win,size_t off,uint32_t v) {
@@ -77,9 +90,17 @@ int writeReg(void *,unsigned win,size_t off,uint32_t v) {
     reg[win][off/4]=v;
     if(win==ShengGmuRscc || win==ShengGmuPdc) ++loads;
     if(win==ShengGmuGpu && off==4u*REG_GBIF_HALT) {
+        assert(!haltPending && v<=2);
+        haltPending=true;
         halts.push_back(v);
-        reg[ShengGmuGpu][REG_GBIF_HALT_ACK]=(fault==2 && v==3)?1:(fault==3&&!v)?3:
-            (v==1 && !gSavedHfiCfg.acd_enable_mask)?3:v;
+        // ACK bits can overlap, and can stay asserted after HALT clears.
+        auto &ack=reg[ShengGmuGpu][REG_GBIF_HALT_ACK];
+        if(v==1)ack=fault==19?2:0x103;
+        if(v==2)ack=fault==2?1:0x202;
+        if(!v) {
+            ack=gSavedHfiCfg.acd_enable_mask?0x303:UINT32_MAX;
+            if(fault==3)reg[win][off/4]=2; // failed release readback
+        }
     }
     if(win!=ShengGmuCore) return 0;
     switch(off/4+SHENG_GMU_CORE_GPU_DELTA/4) {
@@ -129,6 +150,7 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *h,unsigned id,const uint32_t *data,size
     *hdr=h->pending_header=(++h->seq<<20)|id;
     reply=fault==16 && id==15 ? *hdr^(1u<<20) : *hdr;
     if(id==33) {
+        assert(released==1 && ack0Reads==1);
         assert(n==2 && !data[0] && !data[1] && lastDeadline==100 && !core(0x1f840));
         assert(core(REG_GMU_HOST2GMU_INTR_SET)==(1u<<31));
         core(REG_GMU_AO_AHB_FENCE_CTRL)=7;
@@ -137,7 +159,7 @@ AdrenoHfiStatus AdrenoHfiSend(AdrenoHfi *h,unsigned id,const uint32_t *data,size
         if(fault==5)core(0x23b0c)=1u<<30;
         if(fault==6)core(REG_GMU_AO_HOST_INTERRUPT_STATUS)=1;
     } else {
-        assert(lastDeadline==10);
+        assert(lastDeadline==50);
         if(id==15) assert(n==14 && data[2]==2 && data[9]==231000u && h->seq==1);
         if((fault==9 && id==15) || fault==20+id)return AdrenoHfiSuccess;
     }
@@ -158,7 +180,7 @@ AdrenoHfiStartupStatus AdrenoHfiStartupEncode(const AdrenoHfiStartupConfig *,Adr
     *id=stage;*n=1;return AdrenoHfiStartupSuccess;
 }
 bool sendDcvsVote(unsigned level,void *,unsigned timeout) {
-    assert(level==1 && timeout==10);
+    assert(level==1 && timeout==50);
     cmds.push_back(30);gx=0x04070000;core(0x1f8d0)=0;
     return fault!=11;
 }
@@ -194,7 +216,7 @@ static void setup(unsigned f)
         {debug,sizeof(debug),0x60400000},{logbuf,sizeof(logbuf),0x60500000},
         {hfi,sizeof(hfi),0x60600000},150};
     auto &d=gGmuDevice;
-    d.io.read32=readReg;d.io.write32=writeReg;d.io.barrier=[](void*){return 0;};
+    d.io.read32=readReg;d.io.write32=writeReg;d.io.barrier=[](void*){haltPending=false;return 0;};
     for(unsigned i=0;i<5;++i)d.io.bytes[i]=sheng_gmu_window_bytes[i];
     d.services.now_us=[](void*,uint64_t *t){*t=us;return 0;};
     d.services.wait_us=[](void*,unsigned t){us+=t;return 0;};
@@ -223,13 +245,14 @@ static void success(bool cold,bool retained,bool acd)
     gSavedHfiCfg.acd_enable_mask=acd;
     for(unsigned round=0;round<10;++round) {
         SlGmu r{};
-        cmds.clear();halts.clear();loads=0;
+        cmds.clear();halts.clear();loads=released=ack0Reads=0;
         assert(!slOobClear());
         core(REG_GMU_GMU2HOST_INTR_INFO)=1u<<31;
         assert(!slOobSet(1) && !core(REG_GMU_GMU2HOST_INTR_INFO));
         assert(slGmuDown(1,r) && !r.committed);
         assert(!slOobClear() && !slGmuDown(1,r));
-        assert(tcsReads==0x3ff && halts==std::vector<unsigned>({1,3,0}));
+        assert(tcsReads==0x3ff && halts==std::vector<unsigned>({1,2,0}));
+        assert(r.ack1==0x103 && r.ack2==0x202 && r.ack0==(acd?0x303u:UINT32_MAX));
         assert(r.step==8 && r.committed && !r.poison && (r.hdr&255u)==33 && !r.err);
         assert(r.gx_cfg==0x8000 && r.rpmh_st==15 && r.sptprac==3 && r.rscc_st0==0x10000);
         assert(gGmuDevice.restart_armed && core(REG_GMU_CM3_SYSRESET)==1);
@@ -252,9 +275,17 @@ static void fail(unsigned f)
     if(f==1){core(REG_GMU_GMU2HOST_INTR_INFO)=1u<<31; assert(slOobSet(1) && !gSlOobHeld);return;}
     assert(!slOobSet(1) && !slOobClear());
     if(f==12)reg[ShengGmuRscc][0x034a+9*0xa8]=UINT32_MAX;
+    released=ack0Reads=0;
+    const auto begin=us;
     int down=slGmuDown(1,r);
     if(f==12){assert(down && r.step==2 && !r.committed && cmds.empty());return;}
-    if(f==2 || f==3){assert(down && !r.committed && r.poison==(f==3) && halts.back()==0);return;}
+    if(f==2 || f==3 || f==19) {
+        assert(down==(f==3?-302:-303) && !r.committed && r.poison==(f==3));
+        assert(halts==(f==19?std::vector<unsigned>{1,0}:std::vector<unsigned>{1,2,0}));
+        assert(cmds.empty() && released==1);
+        if(f!=3)assert(us-begin==10000 && (f==19?r.ack1==2:r.ack2==1));
+        return;
+    }
     assert(core(0x23b10)==0 && core(0x1f8f1)==1 && !core(0x23b07));
     if(f==18){assert(down && r.step==4 && r.err);return;}
     if(f<=7){assert(down && r.step==f && r.committed);return;}
@@ -273,7 +304,7 @@ static void fail(unsigned f)
 }
 int main() {
     success(false,true,true); success(true,false,true); success(true,true,false);
-    for(unsigned f=1;f<=18;++f)fail(f);
+    for(unsigned f=1;f<=19;++f)fail(f);
     for(unsigned f=22;f<=26;++f)fail(f);
 }
 """

@@ -5,6 +5,7 @@ struct SlGmu {
     unsigned step, hdr, err, hfi, ackMask, phase, tcs, busy, busy2;
     uint32_t gx_cfg, sptprac, rpmh_st, rscc_st0, wake_ack, wake_busy;
     uint32_t intr_mask, ao_mask, start_hdr, start_err, hfi_before;
+    uint32_t ack1, ack2, ack0;
     bool committed, poison;
 };
 
@@ -129,19 +130,24 @@ static bool slWaitReg(unsigned window, uint32_t reg, uint32_t mask, uint32_t goa
     return false;
 }
 
-static bool slGbif(uint32_t halt)
+static bool slGbif(uint32_t halt, uint32_t &ack)
 {
     const auto &io = gGmuDevice.io;
-    uint32_t v = 0;
-    return !io.write32(io.cookie, ShengGmuGpu, REG_GBIF_HALT * 4u, halt) &&
-           !io.barrier(io.cookie) &&
-           slWaitReg(ShengGmuGpu, REG_GBIF_HALT_ACK, halt ? halt : 3u, halt, 10u, v);
+    if (io.write32(io.cookie, ShengGmuGpu, REG_GBIF_HALT * 4u, halt) ||
+        io.barrier(io.cookie)) return false;
+    if (halt) return slWaitReg(ShengGmuGpu, REG_GBIF_HALT_ACK, halt, halt, 10u, ack);
+    // Release is confirmed by HALT readback. ACK may retain the last request.
+    uint32_t v = UINT32_MAX;
+    const bool released = !slWindowRead(ShengGmuGpu, REG_GBIF_HALT, v) && !v;
+    (void)slWindowRead(ShengGmuGpu, REG_GBIF_HALT_ACK, ack);
+    return released;
 }
 
 static int slGmuDown(uintptr_t cc, SlGmu &r)
 {
     using namespace SlGmuReg;
     r = {};
+    r.ack1 = r.ack2 = r.ack0 = UINT32_MAX;
     r.step = 2;
     if (!cc || !gSlOobReleased || gSlOobHeld || gGmuDevice.restart_armed ||
         gGmuDevice.hfi.pending_header || gGmuDevice.hfi.poisoned || gGmuDevice.poisoned ||
@@ -153,9 +159,9 @@ static int slGmuDown(uintptr_t cc, SlGmu &r)
 
     r.step = 3;
     if (slWindowRead(ShengGmuGpu, REG_GBIF_HALT, v) || v) return -301;
-    const bool halted = slGbif(1u) && slGbif(3u);
+    const bool halted = slGbif(1u, r.ack1) && slGbif(2u, r.ack2);
     // Even a timed-out request may have reached GBIF. Always release it.
-    if (!slGbif(0)) { r.poison = true; return -302; }
+    if (!slGbif(0u, r.ack0)) { r.poison = true; return -302; }
     if (!halted) return -303;
 
     r.step = 4;
@@ -235,11 +241,11 @@ static int slGmuUp(uintptr_t cc, bool cold, SlGmu &r)
                          !hfiHealthy(intr) || (intr & 1u))) ||
         hfiCoreRead32(REG_GMU_CM3_DTCM_START + 0xffcu, ver) ||
         ver != 0x20060001u) return -1311;
-    if (slHfiStartup(gSavedHfiCfg, r.start_hdr, r.start_err, r.ackMask, 10u) != AdrenoHfiSuccess ||
+    if (slHfiStartup(gSavedHfiCfg, r.start_hdr, r.start_err, r.ackMask, 50u) != AdrenoHfiSuccess ||
         gGmuDevice.hfi.pending_header || gGmuDevice.hfi.poisoned)
         return -1312;
 
     r.step = 14;
-    if (!sendDcvsVote(1u, nullptr, 10u)) return -1401;
+    if (!sendDcvsVote(1u, nullptr, 50u)) return -1401;
     return slOobSet(cc); // Caller holds this through CP/ZAP and the internal fence.
 }
