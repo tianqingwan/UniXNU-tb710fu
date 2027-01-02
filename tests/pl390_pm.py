@@ -104,7 +104,7 @@ bool failedDown, failedUp, wrongAck, poisoned, unproven, rejected;
 extern "C" {
 int tb710fu_a750_slumber_poisoned(){return poisoned;}
 int tb710fu_a750_slumber_test(unsigned mode) {
-    assert(gPhase==LpmEditing && !gTicket && !gBClaim && mode<=3);
+    assert(gPhase==LpmEditing && !gTicket && !gBClaim && mode<=4);
     if(posted && mode) return 0;
     posted=mode;
     return 1;
@@ -149,7 +149,7 @@ static int current(){
     return readValue;
 }
 static void checkPulse(){
-    assert(!current() && pulse(-1)==EINVAL && pulse(4)==EINVAL);
+    assert(!current() && pulse(-1)==EINVAL && pulse(5)==EINVAL);
     sysctl_req q{};
     assert(!pulse(1) && pulse(1)==EBUSY);
     assert(!slumberTestSysctl(nullptr,nullptr,0,&q) && readValue==0);
@@ -171,11 +171,14 @@ static void checkPulse(){
     for(unsigned t=1;t<=3;++t){
         assert(!pulse(t) && posted==t);
         posted=0;
-        assert(!control(300060) && pulse(1)==EBUSY &&
+        assert(!control(300060) && pulse(1)==EBUSY && pulse(4)==EBUSY &&
                trialGpu(1)==EBUSY && trialGpu(2)==EBUSY);
         assert(!control(0));
         awakeProof|=1u<<(t-1);
     }
+    assert(!pulse(4) && posted==4 && pulse(4)==EBUSY && trialGpu(4)==EINVAL);
+    assert(!slumberTestSysctl(nullptr,nullptr,0,&q) && readValue==0);
+    assert(!pulse(0) && !posted && awakeProof==7);
 }
 static uint64_t shift=20000000000ull;
 constexpr unsigned combo=UsbC|WifiB;

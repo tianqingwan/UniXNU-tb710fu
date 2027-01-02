@@ -13,6 +13,7 @@ MOCK = r'''
 #include <cstring>
 #include <cstdint>
 #include <atomic>
+#include <initializer_list>
 #include <thread>
 #include <chrono>
 #include "SlumberControl.h"
@@ -23,9 +24,12 @@ static std::atomic<uint64_t> now{0};
 uint64_t mach_absolute_time(){return now.load();}
 void absolutetime_to_nanoseconds(uint64_t t,uint64_t *p){*p=t;}
 unsigned sleeps[1600];
+int fault;
+uint64_t gSlTicket;
 void IOSleep(unsigned ms) {
     now+=1000000ull*ms;
     ++sleeps[ms];
+    if(ms==500&&fault==18)assert(move(gSlTicket,pack(0,4,Running),pack(0,4,Waking)));
     if(ms==1)std::this_thread::sleep_for(200us);
 }
 void IODelay(unsigned us){now+=1000ull*us;}
@@ -39,7 +43,7 @@ void clear_wait(int,int){}
 void thread_block(int){std::this_thread::sleep_for(80us);}
 unsigned gSlPoisoned,gSlPause,gGpuWakeFault,gGpuOobBlock,gSlIrqs,gGpuJobs;
 constexpr unsigned kGpuOobLost=2,kSlIrqClosed=1u<<31,kSleepReady=2;
-uint64_t gSlTicket,gGpuGate,gGpuSleepEpoch=4,gGpuSleepAck,gGpuRelease,gGpuWakeDone;
+uint64_t gGpuGate,gGpuSleepEpoch=4,gGpuSleepAck,gGpuRelease,gGpuWakeDone;
 constexpr uint64_t kSlToken=1ull<<62;
 TbGpu::Published<TbGpu::Bind> gGpuBind;
 struct SlDomains {uint64_t epoch;unsigned seq,gx,cx,pad;};
@@ -50,9 +54,8 @@ unsigned gSmmuGlobalFault,gSmmuGpuFault,gSmmuGmuFault;
 bool gpuSleepHealthy(uint64_t e){return e==gGpuSleepEpoch && !gGpuWakeFault;}
 bool hfiHealthy(){return true;}
 unsigned gpuProtocolFaults(){return 0;}
-int fault;
-bool locked,held=true,masked;
-unsigned down,up,init,seqno=55,bcl,scm;
+bool locked,held=true,masked,retained;
+unsigned down,up,init,seqno=55,bcl,scm,coldStarts,forced;
 int tb710fu_a750_publish_try_lock(unsigned){assert(!locked);return locked=fault!=1;}
 void tb710fu_a750_publish_unlock(){assert(locked);locked=false;}
 bool gpuDrained(uint32_t &v){v=seqno;return fault!=2;}
@@ -89,10 +92,13 @@ int slGmuDown(uintptr_t,SlGmu &g){
     g.step=8;return 0;
 }
 int slumberCxDown(ClockWindows&,SlCx &x){x.cx_off=fault!=7;return fault==8?-4:0;}
-int slumberCxUp(ClockWindows&,SlCx &x,bool a){
+int slumberCxUp(ClockWindows&,SlCx &x,bool a,bool forceCold=false){
     ++up;
     if(fault==17){x.stage=6;x.clk_sub=14;x.clk_val=0x80000001u;return -6;}
-    x.tcm_ret_after=x.warm=!a||fault==9;
+    if(forceCold){assert(a&&!seq(gSlTicket)&&mode(gSlTicket)==4);++forced;}
+    x.tcm_ret_after=!a||retained||fault==9;
+    x.forced=forceCold&&x.tcm_ret_after&&fault!=9;
+    x.warm=x.tcm_ret_after&&!x.forced&&fault!=9; // 9: TCM retained, CB context lost
     x.smmu_restored=!x.warm;
     return fault==10?-8:0;
 }
@@ -100,11 +106,12 @@ unsigned gScmApertureSupported=1;
 int gScmAperture;
 struct Secure {int transport;};
 template<typename... A> Secure tb710fuScmCall(uint64_t id,A...){
-    assert(id==0x42002801ull||id==0x42000c1bull);++scm;return {fault==11?-1:0};
+    assert(id==(scm%2 ? 0x42000c1bull : 0x42002801ull));++scm;return {fault==11?-1:0};
 }
-int slWindowRead(int,unsigned reg,unsigned &v){assert(reg==0x400);v=1;return 0;}
+int slWindowRead(int,unsigned reg,unsigned &v){assert(reg==0x400&&scm==2*coldStarts+1);v=1;return 0;}
 int slGmuUp(uintptr_t,bool cold,SlGmu&){
-    if(cold)assert(scm>=2);
+    coldStarts+=cold;
+    assert(scm==2*coldStarts);
     held=true;return fault==12?-13:0;
 }
 struct{unsigned stage=4,route[2];}gLlccGfx;
@@ -188,12 +195,17 @@ int main(int argc,char** argv) {
         auto r=pulse(2);
         bool terminal=fault==5||fault>=10;
         assert(r.fail==1&&r.rc&&r.pass==0);
+        if(fault==9)assert(r.rc==-902&&r.x.tcm_ret_after==1&&r.x.smmu_restored);
         assert(bool(gSlPoisoned)==terminal&&bool(gGpuGate)==terminal);
         if(terminal)assert(!tb710fu_a750_slumber_test(1));
         else assert(!masked&&r.restored);
         if(fault==6||fault==7||fault==8||fault==9)assert(up&&r.fenceOk);
         return 0;
     }
+    for(unsigned off=0;off<3;++off)for(unsigned ret=0;ret<3;++ret)
+        for(unsigned warm=0;warm<3;++warm)for(unsigned saved=0;saved<3;++saved)
+            assert(collapsed(2,off,ret,warm,saved)==(off==1&&
+                ((ret==1&&warm==1&&saved==0)||(ret==0&&warm==0&&saved==1))));
     { SlDispatch::Guard call; assert(call.entered&&!SlDispatch::close(true)); }
     assert(SlDispatch::close(true));
     { SlDispatch::Guard blocked; assert(!blocked.entered&&sleeps[1]==1500); }
@@ -207,12 +219,25 @@ int main(int argc,char** argv) {
     assert(!tb710fu_a750_slumber_qualified(1));
     auto a=pulse(1);assert(a.pass&&a.x.warm&&a.fenceOk&&a.gxOff&&!scm);
     assert(!tb710fu_a750_slumber_test(3));
-    auto b=pulse(2);assert(b.pass&&b.x.smmu_restored&&b.x.cx_off);
+    retained=true;
+    auto hot=pulse(2);assert(hot.pass&&hot.x.cx_off&&hot.x.warm&&!hot.x.smmu_restored&&!scm);
+    assert(gSlCredits==3&&!tb710fu_a750_slumber_test(4));
+    retained=false;
+    auto b=pulse(2);assert(b.pass&&b.x.smmu_restored&&b.x.cx_off&&!b.x.warm&&!b.x.tcm_ret_after);
     auto c=pulse(3);assert(c.pass==10&&c.runs==10&&!c.fail&&gSlCredits==7);
-    assert(sleeps[500]==2&&sleeps[300]==10&&sleeps[200]==9);
-    assert(seqno==67&&bcl==12&&init==12&&scm==22);
+    assert(sleeps[500]==3&&sleeps[300]==10&&sleeps[200]==9);
+    assert(seqno==68&&bcl==13&&init==13&&scm==22&&!forced);
+    assert(tb710fu_a750_slumber_qualified(2)&&!tb710fu_a750_slumber_qualified(4));
+    assert(!tb710fu_a750_slumber_test(5)&&tb710fu_a750_slumber_test(4));
+    assert(tb710fu_a750_slumber_test(0)&&!slWorker(lvl,prev)&&gSlCredits==7);
+    retained=true;
+    auto d=pulse(4);
+    assert(d.test==4&&!d.seq&&d.mode==2&&d.runs==1&&d.pass==1&&!d.fail&&d.restored);
+    assert(d.x.cx_off&&d.x.tcm_ret_after==1&&d.x.forced&&!d.x.warm&&d.x.smmu_restored&&d.fenceOk);
+    assert(forced==1&&sleeps[500]==4&&scm==24&&coldStarts==12&&!d.scm&&d.fuse==1&&gSlCredits==7);
     assert(tb710fu_a750_slumber_qualified(1)&&tb710fu_a750_slumber_qualified(2));
     pm(3,2,0,true);pm(4,1,0,true);pm(5,2,6,false);
+    assert(forced==1&&scm==24&&gSlCredits==7);
     // Pending but unscheduled worker, late callback, stale awake credits.
     gGpuSleepEpoch+=4;
     gGpuSleepAck=gGpuSleepEpoch+kSleepReady;
@@ -227,7 +252,19 @@ int main(int argc,char** argv) {
     assert(gSlTicket==pack(7,2,Waking)&&gSlTimeout==gSlTicket);
     assert(!tb710fu_a750_slumber_restored(7,2));
     gSlTicket=gGpuSleepAck=0;
-    fault=3;auto retry=pulse(1);assert(!retry.pass&&!gSlCredits);
+    // Missing CX-off, failed park or PM cancellation during dwell must not force a rebuild.
+    for(int f:{7,8,18}){
+        gSlCredits=7;fault=f;
+        auto rejected=pulse(4);
+        assert(rejected.fail&&rejected.restored&&rejected.x.warm&&!gSlCredits&&!gSlPoisoned);
+        assert(forced==1&&scm==24&&!tb710fu_a750_slumber_qualified(2)&&!tb710fu_a750_slumber_test(4));
+    }
+    gSlCredits=7;fault=0;retained=false;
+    auto natural=pulse(4);
+    assert(natural.pass&&!natural.x.forced&&!natural.x.tcm_ret_after&&natural.x.smmu_restored);
+    fault=9;auto mixed=pulse(4);
+    assert(mixed.rc==-902&&mixed.fail&&!mixed.x.forced&&mixed.x.smmu_restored&&!gSlCredits);
+    gSlCredits=7;fault=3;auto retry=pulse(1);assert(!retry.pass&&!gSlCredits);
     assert(!tb710fu_a750_slumber_qualified(2));
 }
 '''

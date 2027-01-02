@@ -19,15 +19,19 @@ inline bool move(uint64_t &slot, uint64_t old, uint64_t next) {
 inline uint64_t get(const uint64_t &slot) { return __atomic_load_n(&slot,__ATOMIC_ACQUIRE); }
 constexpr unsigned passes(unsigned test) { return test==3 ? 10u : 1u; }
 constexpr unsigned dwell(unsigned test) { return test==3 ? 300u : 500u; }
-constexpr unsigned required(unsigned test) { return test==1 ? 0u : test==2 ? 1u : 3u; }
+constexpr unsigned required(unsigned test) { return test==1 ? 0u : test==2 ? 1u : test==3 ? 3u : 7u; }
 constexpr bool qualified(unsigned credits,unsigned test) {
-    return test>=1 && test<=3 && (credits&required(test))==required(test);
+    return test>=1 && test<=4 && (credits&required(test))==required(test);
 }
 constexpr bool gxDown(uint32_t cfg,uint32_t spt,uint32_t rscc,uint32_t rpmh) {
     return cfg!=UINT32_MAX && spt!=UINT32_MAX && rscc!=UINT32_MAX && rpmh!=UINT32_MAX &&
         (cfg&0x18000u)==0x8000u && (spt&3u)==3u && (rscc&0x10000u);
 }
-constexpr bool collapsed(unsigned mode,unsigned off,unsigned ret,unsigned warm,unsigned restored) {
-    return mode==1 || (mode==2 && off==1 && ret==0 && !warm && restored==1);
+constexpr bool collapsed(unsigned mode,unsigned off,unsigned ret,unsigned warm,unsigned restored,
+                         bool drill=false,bool forced=false) {
+    if (mode!=2) return mode==1 && !drill && !forced;
+    if (off!=1) return false;
+    if (drill) return !warm && restored==1 && ret==unsigned(forced);
+    return !forced && ((ret==1 && warm==1 && !restored) || (!ret && !warm && restored==1));
 }
 }

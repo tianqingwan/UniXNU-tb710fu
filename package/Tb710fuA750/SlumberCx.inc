@@ -8,6 +8,7 @@ struct SlCx {
     uint32_t tcm_ret_after = UINT32_MAX, warm = 0, smmu_restored = 0;
     uint32_t masked = 0, touched = 0, sctlr1 = UINT32_MAX, sctlr0 = UINT32_MAX, stage = 0;
     uint32_t clk_sub = 0, clk_val = 0;
+    bool forced = false;
 };
 
 namespace SlCxHw {
@@ -291,11 +292,11 @@ int slumberCxDown(ClockWindows &cw, SlCx &s)
         IODelay(1);
     }
     // An independently held CX is not a hardware access failure. Complete
-    // the unwind normally; the test must still demand genuine cold evidence.
+    // the unwind normally; A3 still requires evidence that CX went off.
     return 0;
 }
 
-int slumberCxUp(ClockWindows &cw, SlCx &s, bool a3)
+int slumberCxUp(ClockWindows &cw, SlCx &s, bool a3, bool forceCold=false)
 {
     using namespace SlCxHw;
     s.stage = 6;
@@ -324,6 +325,9 @@ int slumberCxUp(ClockWindows &cw, SlCx &s, bool a3)
         act1 == UINT32_MAX || act0 == UINT32_MAX) return -7;
     s.warm = s.tcm_ret_after && (s.sctlr1 & s.sctlr0 & 1u) &&
              act1 == kStockActlr && act0 == kStockActlr;
+    // Only override an intact retained state. Keep the actual TCM readback.
+    s.forced = forceCold && a3 && s.cx_off && s.warm;
+    if (s.forced) s.warm = 0;
     if (!s.warm) {
         s.stage = 8;
         if (!irqMask(s) || !globalPolicy(base, s, *bank0->streamsHandle()) ||

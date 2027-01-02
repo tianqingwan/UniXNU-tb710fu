@@ -155,7 +155,9 @@ static int slBegin(ClockWindows &cw,SlResult &r) {
 
 static int slRebuild(ClockWindows &cw,SlResult &r,bool cxStarted,unsigned &level,uint32_t &prev) {
     r.step=10;
-    int rc=slumberCxUp(cw,r.x,cxStarted);
+    const bool drill=!r.seq && r.test==4 && cxStarted && !r.rc && r.x.cx_off &&
+        SlControl::get(gSlTicket)==SlControl::pack(0,4,SlControl::Running);
+    int rc=slumberCxUp(cw,r.x,cxStarted,drill);
     if (rc) return rc;
     if (!r.x.warm) {
         const auto init=tb710fuScmCall(0x42002801ull,1u,(1u<<0)|(1u<<3));
@@ -258,7 +260,8 @@ static void slCycle(uint64_t running, SlResult &r,unsigned &level,uint32_t &prev
                 r.rc=r.recover ? r.recover : -1704;
                 slPoison();
             } else if (r.rc) r.step=stopped;
-            else if (!SlControl::collapsed(r.mode,r.x.cx_off,r.x.tcm_ret_after,r.x.warm,r.x.smmu_restored)) {
+            else if (!SlControl::collapsed(r.mode,r.x.cx_off,r.x.tcm_ret_after,r.x.warm,
+                                           r.x.smmu_restored,r.test==4,r.x.forced)) {
                 r.step=9;
                 r.rc=-902;
             } else r.step=0;
@@ -291,7 +294,7 @@ static bool slWorker(unsigned &level,uint32_t &prev) {
         r.test=test;
         r.seq=seq(t);
         r.epoch=epoch;
-        r.mode=mode(t)==3 ? 2u : mode(t);
+        r.mode=(test==3 || test==4) ? 2u : mode(t);
         r.runs=i+1;
         const auto hold=__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE);
         if (get(gSlTicket)!=running || !slLive() ||
@@ -319,7 +322,9 @@ static bool slWorker(unsigned &level,uint32_t &prev) {
     if (test) {
         // Retesting A2 invalidates old A3/stress evidence. A failed stress
         // run cannot leave a previous 10/10 qualification armed.
-        const unsigned credit=required(test) | (good==passes(test) ? (1u<<(test-1)) : 0u);
+        // The optional drill never awards a new PM credit.
+        const unsigned credit=test==4 ? (good==1 ? required(test) : 0u) :
+            required(test) | (good==passes(test) ? (1u<<(test-1)) : 0u);
         __atomic_store_n(&gSlCredits,slLive()?credit:0u,__ATOMIC_RELEASE);
     }
     __atomic_store_n(&gSlTicket,0ull,__ATOMIC_RELEASE);

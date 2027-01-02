@@ -125,9 +125,10 @@ struct NativeAdrenoSmmuContext {
 } cb0;
 extern "C" NativeAdrenoSmmuContext *tb710fu_a750_cb0(){return &cb0;}
 struct NativeAdrenoGpuContext {
+    unsigned switches=0;
     NativeAdrenoGpuContext *vm(){return this;}
     uint64_t ttbr0(){return (2ull<<48)|gc0.table_physical;}
-    int enableSwitching(){cb0.cfg.ttbr0_switched=1;return 0;}
+    int enableSwitching(){++switches;cb0.cfg.ttbr0_switched=1;return 0;}
     int writeTtbr0(uint64_t v){
         ArmSmmu4KProgramResult result{};
         return ArmSmmu4KWriteContextTtbr0(&gSmmuIo,kGpuCbSctlr,v,&result);
@@ -222,6 +223,42 @@ void awake() {
     reset(); s={}; mm[0x21000/4]=0;
     assert(!slumberCxUp(cw,s,false) && !s.warm && s.smmu_restored);
     restored(s);
+}
+void retainedCx() {
+    for (bool force:{false,true}) {
+        reset(); SlCx s{};
+        // Match the retained A3 receipt: TCM=1, both SCTLRs read 0x167.
+        mm[0x21000/4]&=~0x1000u; mm[0x20000/4]&=~0x1000u;
+        assert(!slumberCxDown(cw,s) && s.cx_off);
+        writes.clear(); ctx.switches=0;
+        assert(!slumberCxUp(cw,s,true,force) && s.tcm_ret_after==1 && ctx.switches==1);
+        assert(s.sctlr1==0x167 && s.sctlr0==0x167 && s.forced==force);
+        assert(s.warm==!force && s.smmu_restored==force);
+        assert(!std::count(writes.begin(),writes.end(),smmu)); // SCR0 stays live.
+        for (unsigned cb:{0x21000,0x20000}) {
+            if (!force) { assert(!std::count(writes.begin(),writes.end(),smmu+cb)); continue; }
+            // Fault owned streams, disable and sync, program TTBR, ACTLR, then TLBIALL.
+            assert(at(smmu+(cb==0x21000 ? 0xc14 : 0xc00))<at(smmu+cb));
+            assert(at(smmu+cb)<at(smmu+cb+0x610) && at(smmu+cb+0x610)<at(smmu+cb+0x20));
+            assert(at(smmu+cb+0x20)<at(smmu+cb+4) && at(smmu+cb+4)<at(smmu+cb+0x618));
+        }
+        if (force) assert(at(smmu+0x21618)<at(smmu+0x20000));
+        restored(s);
+    }
+    reset(); SlCx held{}; cxHeld=1;
+    assert(!slumberCxDown(cw,held) && !held.cx_off);
+    assert(!slumberCxUp(cw,held,true,true) && !held.forced && held.warm && !held.smmu_restored);
+    restored(held);
+    reset(); SlCx lost{};
+    assert(!slumberCxDown(cw,lost) && lost.cx_off); forgetBanks();
+    assert(!slumberCxUp(cw,lost,true,true) && !lost.forced && !lost.tcm_ret_after && lost.smmu_restored);
+    restored(lost);
+    for (unsigned cb:{0u,0x21000u,0x20000u}) {
+        reset(); SlCx s{}; assert(!slumberCxDown(cw,s));
+        if (cb) ignored=smmu+cb; else mm[0]=1; // Disable fails or global policy changed.
+        assert(slumberCxUp(cw,s,true,true)==(cb==0x20000 ? -9 : -8));
+        assert(!s.smmu_restored && s.masked==7 && (mm[cb/4]&1u));
+    }
 }
 void rollback() {
     SlCx s{};
@@ -328,6 +365,7 @@ int main(int argc,char **argv) {
     assert(argc==2);
     switch (argv[1][0]) {
     case 'a':awake();break;
+    case 't':retainedCx();break;
     case 'r':rollback();break;
     case 'b':bad();break;
     case 'c':clockFailures();break;
@@ -359,6 +397,9 @@ class CxTests(unittest.TestCase):
 
     def test_cold_warm_and_ten_real_kit_replays(self):
         subprocess.run([self.exe, 'awake'], check=True)
+
+    def test_retained_a3_and_forced_cold_rebuild(self):
+        subprocess.run([self.exe, 'test4'], check=True)
 
     def test_park_pll_irq_and_vote_unwind(self):
         subprocess.run([self.exe, 'rollback'], check=True)

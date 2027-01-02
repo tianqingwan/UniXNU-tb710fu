@@ -1728,7 +1728,7 @@ static int slumberTestSysctl(struct sysctl_oid *oid,void *,int,struct sysctl_req
     int value=0;
     const int err=sysctl_handle_int(oid,&value,0,req);
     if (err || !req->newptr) return err;
-    if (value<0 || value>3) return EINVAL;
+    if (value<0 || value>4) return EINVAL;
     if (!tb710fu_a750_slumber_test || !tb710fu_a750_slumber_status) return ENODEV;
     ControlLock guard;
     if (!guard.lock) return ENODEV;
@@ -2690,7 +2690,7 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_b_status,
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_a_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, GpuA, partsStatus, "A", "GPU_SET evidence");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gpu_slumber_test,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, slumberTestSysctl, "I", "Awake pulse: 1 A2, 2 A3, 3 ten A3 cycles");
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, slumberTestSysctl, "I", "Awake pulse: 1 A2, 2 A3, 3 ten A3 cycles, 4 A3 cold rebuild drill");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_gpu_slumber_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, slumberStatusSysctl, "A", "A750 slumber and rebuild evidence");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_gpu_mode,
