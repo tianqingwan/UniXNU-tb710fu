@@ -344,12 +344,15 @@ template<class IO> struct Transition {
             !bits(Phy,TB710FU_WIFI_PHY_SW_RESET,1,0) ||
             !bits(Phy,TB710FU_WIFI_PHY_START_CONTROL,3,3)) return StartPhy;
         io.sleep(1);
+        const unsigned rc=waitPhy();
+        if (!rc) s.steps |= PhyUp;
+        return rc;
+    }
+    unsigned waitPhy() {
         for (unsigned i=0; i<1000; ++i) {
             s.phyStatus=rd(Phy,TB710FU_WIFI_PHY_PCS_STATUS1);
-            if (!(s.phyStatus & TB710FU_WIFI_PHY_STATUS_BIT)) {
-                s.steps |= PhyUp;
-                return None;
-            }
+            if (s.phyStatus==~0u) return StartPhy;
+            if (!(s.phyStatus & TB710FU_WIFI_PHY_STATUS_BIT)) return None;
             io.delay(10);
         }
         return StartPhy;
@@ -384,9 +387,8 @@ template<class IO> struct Transition {
         if (!fullParf()) return ParfSetup;
         s.steps|=ParfUp;
         s.substep=6;
-        if (s.phyTouched) return restartPhy();
-        s.phyStatus=rd(Phy,TB710FU_WIFI_PHY_PCS_STATUS1);
-        return (s.phyStatus&TB710FU_WIFI_PHY_STATUS_BIT) ? StartPhy : None;
+        // RC reset can transiently report PCS busy even on a retained PHY.
+        return s.phyTouched ? restartPhy() : waitPhy();
     }
     bool restoreRoute(bool held) {
         if (held) {
@@ -456,7 +458,9 @@ template<class IO> struct Transition {
         if (!link() || rd(Cfg,0) != 0x110717cbu ||
             (rd(Cfg,s.pm) & 255u) != 1 || (rd(Cfg,s.pcie) & 255u) != 16 ||
             (rd(Cfg,s.msi) & 255u) != 5) return false;
-        if (rd(Cfg,4) & 4u) {
+        const unsigned command=rd(Cfg,4);
+        if (command==~0u) return false;
+        if (command & 4u) {
             wr(Cfg,4,0);
             return false;
         }

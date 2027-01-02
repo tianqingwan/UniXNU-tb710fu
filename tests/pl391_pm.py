@@ -7,7 +7,11 @@ from pathlib import Path
 fixture = runpy.run_path(str(Path(__file__).with_name("test_tb710fu_pl388_experiment.py")))
 io = r"""
 static bool lostIrq, lostDone, lostWrite, noIdle, iris, denyIris, dirtyWait, missCleanup;
-static bool needRepair, pendingWifi, pendingGpu;
+#define alarm posix_alarm
+#include <sys/wait.h>
+#include <unistd.h>
+#undef alarm
+static bool needRepair, pendingWifi, pendingGpu, stuckEnable, stuckWait;
 static unsigned triggers, restoredBcm, lastCmd, busCredits, awake, failedOnce;
 static unsigned off(unsigned set,unsigned rel){return (0xd00+set*672+rel)/4;}
 """
@@ -21,6 +25,8 @@ pre = fixture["pre"].replace("void writeWord(",io+"void writeWord(").replace(
      return;
    }
    if(lostWrite && off==at+0x38)return;
+   if(stuckEnable && off==0xd00+672*3+0x2c && !val)return;
+   if(stuckWait && off==0xd00+672*5+0x20 && !val)return;
    if(dirtyWait && off==0xd00+672*5+0x20 && val)return;
    if(off==at+0x24 && val==0x1010000u){
      ++triggers;
@@ -118,6 +124,8 @@ void run(unsigned level,unsigned fault) {
  end(true);ticks+=hz;needRepair=false;
  const auto &p=gCycle.wakeProof;
  assert(!iris&&p.restored==(fault?2u:1u));
+ assert(p.returns==gCycle.calls && p.returns==(fault==6?2u:1u));
+ assert(p.repairs==(fault?1u:0u));
  assert(!p.rc && !p.cleanup && !gCycle.expError && (history.passed&(1u<<level)));
  if(fault)assert(p.repair==p.mask);
  assert(!rsc[off(2,0x2c)]&&rsc[off(0,0)]==2 && rsc[off(2,0x20)]==3);
@@ -153,6 +161,7 @@ int main(){
  lostIrq=true;assert(retry()==-6&&!verified);lostIrq=false;
  rsc[off(0,4)]=4;assert(retry()==-2);rsc[off(0,4)]=0;
  rsc[off(2,0x2c)]=1;assert(retry()==-2);rsc[off(2,0x2c)]=0;
+ rsc[off(2,0x24)]=1;assert(retry()==-2);rsc[off(2,0x24)]=0;
  assert(!retry()&&verified==16383);
  missCleanup=true;assert(retry()==-8&&proof.cleanup);missCleanup=false;rsc[off(0,4)]=0;
  // A missing completion during admission cannot arm either table.
@@ -167,12 +176,25 @@ int main(){
  assert(!iris&&!mm&&!sealed&&parks==exits);
  // Terminal proof loss: test the quarantine BEFORE the fatal exit.
  gCycle=approved;history=eligibility;
- ext(5);enter(5);status(5,14);tb710fu_lpm_boundary(1);tb710fu_lpm_boundary(2);
- unsigned up=exits;
- lostDone=true;
- assert(unwindMasked()==1&&gCycle.expError==WakeProof&&gPoison);
- releaseExperiment(gCycle);
- assert(iris && mm && gUfsState.parked && exits==up && !gCycle.wakeProof.restored);
+ for(unsigned kind=0;kind<4;++kind) {
+   const auto pid=fork(); assert(pid>=0);
+   if(!pid) {
+     ext(5);enter(5);status(5,14);tb710fu_lpm_boundary(1);
+     unsigned up=exits;
+     if(kind==0)lostDone=true;
+     if(kind==1)rsc[off(5,0x28)]=0;
+     if(kind==2)stuckEnable=true;
+     if(kind==3)stuckWait=true;
+     assert(unwindMasked()==1&&gCycle.expError==WakeProof&&gPoison);
+     assert(gCycle.wakeProof.rc==(kind==0?-7:kind==1?-10:-12));
+     if(kind<2)assert(!gCycle.wakeProof.restored);
+     releaseExperiment(gCycle);
+     assert(iris && mm && gUfsState.parked && exits==up);
+     _exit(0);
+   }
+   int st=0;
+   assert(waitpid(pid,&st,0)==pid && WIFEXITED(st) && !WEXITSTATUS(st));
+ }
  puts("PL391 7/8/9/14 pairs, IRQ, stale, partial, retry, inline, cancel and UFS order PASS");
 }
 """

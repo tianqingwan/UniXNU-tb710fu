@@ -25,12 +25,13 @@ enum Condition { Pass, ShortRetrain, BadCaps, NoClock, D3Reject, CancelD3, Timeo
     BadAddress, StaleMsi, BadDma, NewSleepBus, FailCfg, DeadRef, BadMask, MissedPipe, FlapLink,
     BadBcr, BadPhyBcr, BadRoute, BadParf, SeizedGpio, BrokenElbi, BadVote, BadWakeVote,
     L0AndBadPerst, L0AndCancel, BadTTBR, BadSMR, BadCtrl, BadQmp, BadWlan, BadCfgQuiet,
-    RetainedVotesLost, StuckCfgClock };
+    RetainedVotesLost, StuckCfgClock, BusyPcs, LostPcs, LostCmd, UnexpectedBme };
 Condition cond;
 unsigned gcc[0x70000/4], ph[0x2000/4], ts[0x40000/4], tl[0x70000/4], pf[0x3000/4], at[1024];
 unsigned writeCount, selection, notices, want, pmeCount, us, gPcieCap=0x70, gMsiCap=0x50;
 unsigned trainStart, linkReads, resets, phyResets, wlanDown, wlanUp, resetAt;
 unsigned drillMode, drillFault;
+unsigned pcsReads, cmdFault, cmdWrites;
 bool replay() {return cond==TimeoutPME || cond==L0AndBadPerst || cond==L0AndCancel;}
 bool waking, shutdown, canceling;
 static unsigned gBusIsolated;
@@ -46,6 +47,7 @@ void initBus(unsigned b, Condition c) {
     gBusRequest=claim;
     cond=c; want=selection=b; clock_ms=notices=writeCount=pmeCount=us=0;
     trainStart=linkReads=resets=phyResets=wlanDown=wlanUp=resetAt=0;
+    pcsReads=cmdFault=cmdWrites=0;
     waking=shutdown=canceling=false;
     std::memset(dbi,0,sizeof(dbi)); std::memset(cfg,0,sizeof(cfg));
     std::memset(gcc,0,sizeof(gcc)); std::memset(ph,0,sizeof(ph));
@@ -128,6 +130,10 @@ void fakeWrite(volatile unsigned *base,Space b,unsigned r,unsigned v) {
     if (b==Tlmm) assert(r==gpio);
     if (b==Cfg) {
         assert(linkState==16 && !shutdown);
+        if (cmdFault) {
+            assert(cond==UnexpectedBme && r==4 && !v);
+            ++cmdWrites;
+        }
         if (r==4) {assert(!(v&4) && !(v>>16)); cmd=v;}
         if (r==0x44) {
             assert(!(v&0x8000));
@@ -187,6 +193,12 @@ void fakeWrite(volatile unsigned *base,Space b,unsigned r,unsigned v) {
     base[r/4]=v;
 }
 unsigned fakeRead(volatile unsigned *base, Space b,unsigned r) {
+    if (b==Phy && r==TB710FU_WIFI_PHY_PCS_STATUS1 && resets) {
+        assert(shutdown && !trainStart);
+        ++pcsReads;
+        if (cond==BusyPcs && pcsReads<1000) return TB710FU_WIFI_PHY_STATUS_BIT;
+        if (cond==LostPcs) return ~0u;
+    }
     if (b==Dbi && r==elbi && cond==BrokenElbi)return ~0u;
     if (b==Dbi && r==TB710FU_WIFI_PCI_PORT_DEBUG1 && trainStart && cond==BadCfgQuiet &&
         clock_ms-trainStart>=100) return ~0u;
@@ -196,6 +208,11 @@ unsigned fakeRead(volatile unsigned *base, Space b,unsigned r) {
         return (++linkReads & 1u) ? 16u : 0u;
     if (b==Cfg) {
         assert(!shutdown && linkState==16 && (!pmeCount || (trainStart && clock_ms-trainStart>=100)));
+        assert(!cmdFault);
+        if (r==4 && trainStart && (cond==LostCmd || cond==UnexpectedBme)) {
+            ++cmdFault;
+            return cond==LostCmd ? ~0u : 4u;
+        }
         if (r==4) return cmd;
     }
     return base[r/4];
@@ -220,7 +237,8 @@ void wifiParkUntilResume(uint32_t req) {
       cond==BadAddress || cond==DeadRef || cond==StaleMsi || cond==NewSleepBus || cond==TimeoutPME ||
       cond==BadBcr || cond==BadPhyBcr || cond==BadRoute || cond==BadParf || cond==BadWakeVote ||
       cond==BadTTBR || cond==BadSMR || cond==BadCtrl || cond==BadWlan || cond==BadQmp || cond==BadCfgQuiet ||
-      cond==RetainedVotesLost || cond==StuckCfgClock);
+      cond==RetainedVotesLost || cond==StuckCfgClock || cond==BusyPcs || cond==LostPcs ||
+      cond==LostCmd || cond==UnexpectedBme);
     if (tb710fu_wifi_sleep_ready()!=int(accepted) ||
         tb710fu_wifi_b_ready(77,want)!=int(accepted && want)) {
         char line[512]; tb710fu_wifi_b_status(line,sizeof(line));
@@ -286,6 +304,14 @@ void exercise(unsigned b,Condition c,bool fatal=false,bool fail=false) {
         if (cond==BadRoute || cond==BadSid)assert(s.busUndo==Route && s.substep==7);
         if (cond==BadCfgQuiet)assert(s.busUndo==Train && s.substep==11);
         if (cond==StuckCfgClock)assert(s.busUndo==StartClocks && s.substep==1 && !resets);
+        if (cond==NoPhy || cond==LostPcs) {
+            assert(s.busUndo==StartPhy && s.substep==6 && !trainStart && shutdown && gBusIsolated);
+            assert(pcsReads==(cond==LostPcs ? 1u : 1000u));
+        }
+        if (cond==LostCmd || cond==UnexpectedBme) {
+            assert(s.busUndo==WakeD0 && s.substep==12 && gBusIsolated && dbi[msiMask/4]==~0u);
+            assert(cmdFault==1 && cmdWrites==unsigned(cond==UnexpectedBme));
+        }
         if (cond==BadDma || cond==BadTTBR || cond==BadSMR || cond==BadCtrl)
             assert(gBusIsolated && dbi[msiMask/4]==~0u && s.busUndo==DmaGuard && s.guardIssue);
         assert(tb710fu_wifi_b_result(77,b)==-1);
@@ -307,6 +333,7 @@ void exercise(unsigned b,Condition c,bool fatal=false,bool fail=false) {
     assert((s.busSteps&Detect)==(cond==DetectOnly ? unsigned(Detect):0u));
     assert(cfg[0x44/4]==(replay()?8u:0x100u) && cfg[0x54/4]==0x98000000 && cfg[0x60/4]==0x22);
     if (b>=2)assert(wlanUp==1 && wlanDown==1 && s.quiet && phyResets==unsigned(b==3));
+    if (cond==BusyPcs)assert(pcsReads==1000 && bool(s.busSteps&PhyUp)==(b==3));
     if (cond==TimeoutPME) {
         assert(s.pmcsr==8 && s.d3==11 && s.ltssm==0x11 && s.pmeUs==10000);
         assert((s.busSteps&(Detect|L2Timeout|L2))==L2Timeout && s.busUndo==0 && s.busError==0);
@@ -328,6 +355,8 @@ int main() {
     for (unsigned b : {2u,3u}) {
         exercise(b,DetectOnly);
         exercise(b,TimeoutPME);
+        exercise(b,BusyPcs);
+        for (auto c : {NoPhy,LostPcs,LostCmd,UnexpectedBme}) exercise(b,c,true);
         exercise(b,StuckCfgClock,true);
         for (auto c : {CancelPME,SeizedGpio,BrokenElbi,L0AndBadPerst,L0AndCancel}) exercise(b,c,false,true);
         for (auto c : {NoTrain,FlapLink,FailCfg,BadAddress,BadSid,BadBcr,BadRoute,BadParf,
@@ -335,7 +364,7 @@ int main() {
     }
     exercise(2,RetainedVotesLost);
     for (auto c : {NoClock,CancelPipe,DropRef,MissedPipe,BadVote}) exercise(3,c,false,true);
-    for (auto c : {NoPhy,DeadRef,BadPhyBcr,BadWakeVote,BadQmp}) exercise(3,c,true);
+    for (auto c : {DeadRef,BadPhyBcr,BadWakeVote,BadQmp}) exercise(3,c,true);
     gBusCredits=0;
     for (unsigned number=1;number<=4;++number) {
         initBus(0,number==1 ? TimeoutPME : Pass);

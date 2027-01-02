@@ -10,7 +10,7 @@ constexpr unsigned Done=1u<<16, Issued=1u<<8, WriteReply=0x10108u;
 constexpr unsigned Active=1u<<16, Trigger=1u<<24, Bit=1u<<2;
 struct Proof {
     unsigned mask, baseline, issued, completed, fresh, preflight, repair, restored;
-    unsigned sample, irq, slot, raw, attempts, cleanup;
+    unsigned sample, irq, slot, raw, attempts, cleanup, returns, repairs, stalled;
     int rc;
 };
 inline unsigned mask(unsigned n) { return n && n<=16 ? (1u<<n)-1u : 0; }
@@ -55,6 +55,21 @@ bool automatic(Io &io,const Layout &l,Proof &p,const Table &t,unsigned calls) {
     return true;
 }
 
+// WAIT is a request, not a completion receipt. An in-flight sleep/wake
+// set may still be changing the same resources as an ACTIVE repair.
+template<class Io,class Layout>
+bool idle(Io &io,const Layout &l,Proof &p) {
+    for (unsigned k=0;k<2000;++k) {
+        unsigned mask=0;
+        for (unsigned t=3;t<=6;++t)
+            if (io.get(l.tcs_stride*t+l.status)!=1) mask|=1u<<t;
+        if (!mask) return true;
+        p.stalled|=mask;
+        io.delay();
+    }
+    return false;
+}
+
 // One complete group of ARC or BCM requests. All writes are read back
 // before trigger. Observe a NEW aggregate IRQ, an idle TCS, and every
 // command ISSUED+COMPLETED. Never clear an IRQ belonging to another set.
@@ -63,7 +78,7 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
     const unsigned at=2*l.tcs_stride, bits=mask(n);
     if (!bits || t.invalid || first>=t.count || n>t.count-first || l.cmd_stride!=24) return -1;
     const unsigned irqEnable=io.get(0), wait=io.get(at+l.wait_for_cmpl);
-    if ((irqEnable&Bit) || (wait>>16) || io.get(at+l.cmd_enable) ||
+    if ((irqEnable&Bit) || (wait>>16) || io.get(at+l.cmd_enable) || io.get(at+l.control) ||
         io.get(at+l.status)!=1 || (io.get(l.irq_status)&Bit)) return -2;
     ++p.attempts;
     io.put(0,irqEnable|Bit);
@@ -111,7 +126,7 @@ int issue(Io &io,const Layout &l,const Table &t,unsigned first,unsigned n,Proof 
     io.put(at+l.wait_for_cmpl,wait);
     io.put(l.irq_clear,Bit);
     io.put(0,irqEnable);
-    if (io.get(0)!=irqEnable || io.get(at+l.cmd_enable) ||
+    if (io.get(0)!=irqEnable || io.get(at+l.cmd_enable) || io.get(at+l.control) ||
         io.get(at+l.wait_for_cmpl)!=wait || io.get(at+l.status)!=1 ||
         (io.get(l.irq_status)&Bit)) { p.cleanup=1; return -8; }
     return rc;

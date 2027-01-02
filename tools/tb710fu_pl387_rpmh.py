@@ -126,7 +126,7 @@ def proof391(raw, seq, grade, count):
     f = fields(raw, "lpm_wake_status")
     p = {k: number(f[k]) for k in ("v", "seq", "grade", "mask", "baseline", "issued", "completed",
                                     "fresh", "preflight", "repair", "restored", "rc", "cleanup",
-                                    "checks", "sends")}
+                                    "checks", "sends", "returns", "repairs", "stalled")}
     mask = (1 << count) - 1
     check((p["v"], p["seq"], p["grade"], p["mask"]) == (1, seq, grade, mask) and
           not p["rc"] and not p["cleanup"] and p["preflight"] == (127 if grade == 5 else 0),
@@ -134,11 +134,14 @@ def proof391(raw, seq, grade, count):
     check(all(not p[k] & ~mask for k in ("baseline", "issued", "completed")) and
           p["fresh"] == p["issued"] & p["completed"] & ~p["baseline"], "impossible WAKE masks")
     minimum = 2 if grade == 5 else 0
+    check(p["returns"] == number(fields(raw, "lpm_journal")["calls"]) > 0 and
+          0 <= p["repairs"] <= p["returns"] <= p["checks"], "missing WAKE receipt")
     if p["restored"] == 1:
-        check(p["fresh"] == mask and not p["repair"] and p["sends"] == minimum and
+        check(p["fresh"] == mask and not p["repairs"] and not p["repair"] and p["sends"] == minimum and
               p["checks"] == number(fields(raw, "lpm_journal")["calls"]) > 0, "stale WAKE")
     else:
-        check(p["restored"] == 2 and p["repair"] == mask and p["sends"] >= minimum+2,
+        check(p["restored"] == 2 and p["repair"] == mask and p["repairs"] and
+              p["sends"] >= minimum + 2*p["repairs"],
               "unproven ACTIVE repair")
     p["path"] = "automatic" if p["restored"] == 1 else "active_repair"
     return p

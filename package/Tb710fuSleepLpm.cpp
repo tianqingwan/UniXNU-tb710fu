@@ -2778,10 +2778,10 @@ static int wakeProofStatus(struct sysctl_oid *,void *,int,struct sysctl_req *req
     int n=snprintf(buf,sizeof(buf),
         "v=1 seq=%u grade=%u mask=%u baseline=%u issued=%u completed=%u fresh=%u"
         " preflight=%u repair=%u restored=%u rc=%d checks=%u sends=%u cleanup=%u irq=%u slot=%u raw=%u"
-        " iris=%u notice_at=%llu notice_done=%llu priority_at=%llu",
+        " returns=%u repairs=%u stalled=%u iris=%u notice_at=%llu notice_done=%llu priority_at=%llu",
         c.seq,c.experiment,p.mask,p.baseline,p.issued,p.completed,p.fresh,
         p.preflight,p.repair,p.restored,p.rc,p.sample,p.attempts,p.cleanup,p.irq,p.slot,p.raw,
-        c.irisState,(unsigned long long)c.noticeStart,(unsigned long long)c.noticeDone,
+        p.returns,p.repairs,p.stalled,c.irisState,(unsigned long long)c.noticeStart,(unsigned long long)c.noticeDone,
         (unsigned long long)PrepareNotice::stamp(c.noticeStart,c.maskedAt));
     if (n<=0 || unsigned(n)>=sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req,buf,unsigned(n)+1);
@@ -3023,6 +3023,50 @@ extern "C" void tb710fu_lpm_notice_done(void) {
         gCycle.noticeDone=qtimerTicks();
 }
 
+// Verify each actual return, including inline retries. The normal call
+// site is the first boot-core return hook, before the PMIC/SMEM reads.
+// There are no locks or sleeping calls here. Only the masked owner can
+// trigger a transfer. Armed SLEEP/WAKE slots stay idle until re-entry.
+static bool quarantine(Cycle &c,int rc) {
+    c.wakeProof.rc=rc;
+    c.expError=WakeProof;
+    c.undo|=LpmVotes;
+    gPoison|=LpmVotes;
+    stop(LpmTcs);
+    return false;
+}
+static bool wakeBeforeClients(Cycle &c) {
+    if (c.expError==WakeProof) return false;
+    auto &p=c.wakeProof;
+    if (!extended(c.experiment) || !c.calls || p.returns==c.calls) return true;
+    if (c.calls!=p.returns+1 || !c.tables || !c.applied || gArmedWake.seq!=c.seq)
+        return quarantine(c,-9);
+    MaskedRsc io;
+    const auto &l=gRscLayout;
+    if (!TbRscWake::idle(io,l,p)) return quarantine(c,-10);
+    if (!TbRscWake::automatic(io,l,p,experimentTable,c.calls)) {
+        // Use the immutable paired plan, never a failing hardware read.
+        // Repair even when the sequencer left stale completions behind.
+        for (unsigned retry=0;retry<2 && !p.cleanup;++retry) {
+            if (!TbRscWake::idle(io,l,p)) return quarantine(c,-10);
+            p.rc=TbRscWake::replay(io,l,experimentTable,p.repair,p);
+            if (!p.rc) break;
+        }
+        if (p.rc || p.cleanup || p.repair!=TbRscWake::mask(experimentTable.count))
+            return quarantine(c,p.rc ? p.rc : -11);
+        ++p.repairs;
+    }
+    ++p.returns;
+    p.restored=p.repairs ? 2u : 1u;
+    return true;
+}
+static void wakeStop(const Cycle &c) {
+    // Recovery is exhausted. Do not return to an OS using this root disk.
+    Journal::publish(Journal::RestoreFailed);
+    panic("TB710FU unsafe RSC resume seq=%u grade=%u fresh=%x repair=%x rc=%d",
+          c.seq,c.experiment,c.wakeProof.fresh,c.wakeProof.repair,c.wakeProof.rc);
+}
+
 // Idempotent restore in the masked owner. An unsuccessful restore prevents
 // any later deep attempt during this boot, including through runtime knobs.
 static int unwindMasked() {
@@ -3031,11 +3075,11 @@ static int unwindMasked() {
         const auto &l=gRscLayout;
         MaskedRsc io;
         auto &p=c.wakeProof;
-        // A cancelled booking did not launch the sequencer. A fallback
-        // after an earlier inline return still has to restore the bus.
-        const bool verify=extended(c.experiment) && c.calls && !p.restored;
-        if (verify && c.applied && gArmedWake.seq==c.seq &&
-            TbRscWake::automatic(io,l,p,experimentTable,c.calls)) p.restored=1;
+        if (!wakeBeforeClients(c)) return 1;
+        if (extended(c.experiment) && !TbRscWake::idle(io,l,p)) {
+            quarantine(c,-10);
+            return 1;
+        }
         bool bad=false;
         for (unsigned n=0;n<2;++n) {
             tcsSetsOff();
@@ -3054,20 +3098,9 @@ static int unwindMasked() {
         if (bad) c.undo |= LpmVotes;
         c.tables=bad;
         gVotesActive=0;
-        if (verify && !p.restored) {
-            // Snapshot before disabling WAKE, then repair from immutable
-            // RAM, never from a register that failed a readback.
-            for (unsigned retry=0;retry<2 && !p.cleanup;++retry) {
-                p.rc=TbRscWake::replay(io,l,experimentTable,p.repair,p);
-                if (!p.rc) { p.restored=2; break; }
-            }
-            if (!p.restored) {
-                c.expError=WakeProof;
-                c.undo|=LpmVotes;
-                gPoison|=LpmVotes;
-                stop(LpmTcs);
-                return 1; // fail closed, no root disk or client access
-            }
+        if (extended(c.experiment) && (bad || !TbRscWake::idle(io,l,p))) {
+            quarantine(c,bad ? -12 : -10);
+            return 1;
         }
     }
     if (c.expError==WakeProof) return 1;
@@ -3151,8 +3184,11 @@ extern "C" void tb710fu_lpm_boundary(unsigned event) {
     auto &c=gCycle;
     if (event==1) {
         if (!c.calls++) c.dispatch=qtimerTicks();
-    } else if (event==2 && !c.inlineAt) c.inlineAt=qtimerTicks();
-    else if (event==3 && !c.resetAt) c.resetAt=qtimerTicks();
+    } else if (event==2 || event==3) {
+        if (event==2 && !c.inlineAt) c.inlineAt=qtimerTicks();
+        if (event==3 && !c.resetAt) c.resetAt=qtimerTicks();
+        if (extended(c.experiment) && !wakeBeforeClients(c)) wakeStop(c);
+    }
 }
 
 // Called once per attempt, including every inline re-entry. ArmCpu owns
@@ -3327,6 +3363,7 @@ extern "C" int tb710fu_lpm_pmic_should_wake(void) {
 extern "C" void tb710fu_lpm_exit_masked(void) {
     if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmMasked) return;
     auto &c=gCycle;
+    if (extended(c.experiment) && !wakeBeforeClients(c)) wakeStop(c);
     c.wake=gPmicWakeReason;
     const unsigned pendingBits=gPmicArmed ? observedChildren() : 0u;
     sample(c.last);
@@ -3345,12 +3382,7 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     if (c.undo) {
         c.ok=false;
         Journal::publish(Journal::RestoreFailed);
-        // Only reachable AFTER an extended trial actually dispatched and
-        // both WAKE evidence and bounded ACTIVE recovery failed. It is
-        // unsafe to let other CPUs issue DMA to an unpowered root path.
-        if (c.expError==WakeProof)
-            panic("TB710FU WAKE unresolved seq=%u grade=%u fresh=%x repair=%x rc=%d",
-                  c.seq,c.experiment,c.wakeProof.fresh,c.wakeProof.repair,c.wakeProof.rc);
+        if (c.expError==WakeProof) wakeStop(c);
     }
     readSocModes(gAfter);
     gHaveDelta=gStatsVa!=nullptr;

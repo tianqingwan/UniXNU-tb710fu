@@ -137,7 +137,8 @@ def replay_wire(folder):
         for k, v in legacy.recompute(plan, legacy.parse_votes(rpmh.fields(b, "rpmh_votes"))).items():
             t[k] = format(v, "x") if k in legacy.MASKS else str(v)
         b["rpmh_trace"] = wire(t)
-        h = dict(v=1, seq=5, grade=grade, mask=mask, checks=1, issued=mask, completed=mask,
+        h = dict(v=1, seq=5, grade=grade, mask=mask, checks=1, returns=1, repairs=0, stalled=0,
+                 issued=mask, completed=mask,
                  baseline=0, fresh=mask, repair=0, restored=1, rc=0, cleanup=0,
                  preflight=127 if grade == 5 else 0, sends=2 if grade == 5 else 0)
         b["lpm_wake_status"] = wire(h)
@@ -147,10 +148,12 @@ def replay_wire(folder):
         hw = readback.hardware(diag, readback.registers(b), newer)
         assert hw["status"] == "readback_verified"
         assert rpmh.compare(a, b, 5)["wake_proof"]["path"] == "automatic"
+        b["lpm_wake_status"] = wire(dict(h, returns=0))
+        rejected(lambda: rpmh.compare(a, b, 5))
         b["lpm_wake_status"] = wire(dict(h, baseline=1))
         rejected(lambda: rpmh.compare(a, b, 5))
         b["lpm_wake_status"] = wire(dict(h, baseline=mask, fresh=0, restored=2, repair=mask,
-                                         sends=h["sends"]+2))
+                                         repairs=1, sends=h["sends"]+2))
         assert rpmh.compare(a, b, 5)["wake_proof"]["path"] == "active_repair"
         b["lpm_wake_status"] = b["lpm_wake_status"].replace(f"repair={mask}", "repair=3")
         rejected(lambda: rpmh.compare(a, b, 5))

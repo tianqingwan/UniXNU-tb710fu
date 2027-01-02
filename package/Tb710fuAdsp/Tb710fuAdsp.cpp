@@ -947,14 +947,26 @@ extern "C" int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *
     if (!words || !count || !gSmemW.va) return -22;
     QcomSmemPartition part = {};
     uint32_t off = 0u, size = 0u;
-    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part) != QcomSmemOk ||
-        qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk) {
-        if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part) != QcomSmemOk)
+    // Iris treats -3 as an unreported CDSP. Never mask a corrupt private
+    // partition with a global fallback, or confuse BadPartition (-3) with absence.
+    const bool cdsp = remote == 5u && item == 607u;
+    int rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, remote, &part);
+    if (rc == QcomSmemOk) rc = qcom_smem_find(&gSmem, &part, item, &off, &size);
+    if (rc != QcomSmemOk) {
+        if (cdsp && rc != QcomSmemNoPartition && rc != QcomSmemMissing) return -22;
+        rc = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part);
+        if (rc != QcomSmemOk) {
+            if (cdsp) return rc == QcomSmemNoPartition ? -3 : -22;
             return -2;
-        if (qcom_smem_find(&gSmem, &part, item, &off, &size) != QcomSmemOk)
+        }
+        rc = qcom_smem_find(&gSmem, &part, item, &off, &size);
+        if (rc != QcomSmemOk) {
+            if (cdsp && rc != QcomSmemMissing) return -22;
             return -3;
+        }
     }
     // A truncated record is not a zero baseline for the first sleep.
+    if (cdsp && (size < 32u || (off & 3u))) return -22;
     if (count > size / 4u) return -22;
     for (uint32_t i = 0u; i < count; ++i)
         words[i] = qcom_smem_read32(&gSmem, off + i * 4u);
