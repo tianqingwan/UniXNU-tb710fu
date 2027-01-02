@@ -46,7 +46,7 @@ unsigned busyTicks, sub, ret, changes, locked, quiet, newJob;
 // branch would be a regression, even if it subsequently reported success.
 unsigned gSlPoisoned;
 void slQuiesceTests() { assert(false); }
-void slPmResume() { assert(false); }
+void slPmResume(uint64_t) { assert(false); }
 bool slMaskedReady() { assert(false); return false; }
 unsigned get_preemption_level() { assert(false); return 0; }
 bool ml_get_interrupts_enabled() { assert(false); return false; }

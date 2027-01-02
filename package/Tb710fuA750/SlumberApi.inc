@@ -42,7 +42,7 @@ extern "C" int tb710fu_a750_slumber_prepare(unsigned sequence,unsigned mode) {
         if (current!=t && current!=at(t,Running)) return 0;
         IOSleep(1);
     }
-    slPmResume();
+    slPmResume(t);
     return 0;
 }
 extern "C" int tb710fu_a750_slumber_restored(unsigned sequence,unsigned mode) {

@@ -117,7 +117,7 @@ void wifi(unsigned parts){
     if(b){bLevel=b;bSeq=seq;bComplete=0;} else assert(!seq);
 }
 void cancel(){
-    tb710fu_lpm_devices_finish();tb710fu_lpm_complete();
+    tb710fu_lpm_devices_finish();tb710fu_lpm_complete(true);
     assert(!cHeld&&!aHeld&&!sealed&&!mm&&!gTicket&&!gDevices&&!gBClaim&&!gFinishDevices);
 }
 uint64_t shift;
@@ -231,7 +231,7 @@ int main(){
     sleepRound(3,all,3,false,2);
     assert(!control(300060) && !part(GpuA,1) && set(gCycle.seq,1)==EINVAL && !control(0));
     for(unsigned err:{3u,4u,5u,6u,7u})sleepRound(2,all,0,true,err);
-    selectParts(all,0);wifi(all);assert(control(0)==EBUSY);tb710fu_lpm_complete();
+    selectParts(all,0);wifi(all);assert(control(0)==EBUSY);tb710fu_lpm_complete(true);
     assert(!gBClaim&&!gDevices&&!pending(nextNotice()));
     selectParts(all,0);clockSec=10;tb710fu_lpm_before_sleep();assert(aHeld&&cHeld);cancel();
     assert(restoreC && restoreA);

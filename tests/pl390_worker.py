@@ -53,7 +53,7 @@ unsigned gpuProtocolFaults(){return 0;}
 int fault;
 bool locked,held=true,masked;
 unsigned down,up,init,seqno=55,bcl,scm;
-int tb710fu_a750_publish_try_lock(){assert(!locked);return locked=fault!=1;}
+int tb710fu_a750_publish_try_lock(unsigned){assert(!locked);return locked=fault!=1;}
 void tb710fu_a750_publish_unlock(){assert(locked);locked=false;}
 bool gpuDrained(uint32_t &v){v=seqno;return fault!=2;}
 struct {
@@ -108,7 +108,10 @@ int slGmuUp(uintptr_t,bool cold,SlGmu&){
 struct{unsigned stage=4,route[2];}gLlccGfx;
 void configureGpuSystemCache(bool replay){assert(replay&&held);if(fault==13)gLlccGfx.stage=3;}
 int enableCpClockGating(){return 0;}
-int initializeCp(bool restart,unsigned done){assert(restart&&done==seqno&&held);++init;return 0;}
+int initializeCp(bool restart,unsigned done,uint32_t *ptr,bool replay){
+    assert(!ptr&&replay&&restart&&done==seqno&&held);++init;
+    configureGpuSystemCache(replay);return gLlccGfx.stage!=4||enableCpClockGating();
+}
 int slumberCxBindTable(){assert(init==up);return 0;}
 int AdrenoPM4Type7(unsigned cmd,unsigned,unsigned* p){*p=cmd;return AdrenoPM4Success;}
 struct {
@@ -126,6 +129,7 @@ int hfiExchange(unsigned id,const uint32_t *v,unsigned n,uint32_t &,uint32_t &,v
     return fault==15?-1:AdrenoHfiSuccess;
 }
 int slumberCxFinish(SlCx&){if(fault==16)gSmmuGpuFault=2;return 0;}
+#include "SlumberDispatch.h"
 #include "SlumberWorker.inc"
 #include "SlumberApi.inc"
 unsigned lvl=5,prev;
@@ -163,7 +167,9 @@ void pm(unsigned s,unsigned m,int f,bool success) {
         assert(!held&&masked&&locked);
         ++gGpuJobs;assert(!slMaskedReady());--gGpuJobs;
     }else assert(!ready);
-    slPmResume();slPmResume();w.join();
+    const auto ticket=get(gSlTicket);
+    slPmResume(pack(s-1,m,Parked));assert(get(gSlTicket)==ticket);
+    slPmResume(ticket);slPmResume(ticket);w.join();
     assert(!locked&&!masked&&!gGpuGate);
     assert(tb710fu_a750_slumber_restored(s,m)==(success?1:2));
     assert(!tb710fu_a750_slumber_restored(s+1,m));
@@ -181,6 +187,12 @@ int main(int argc,char** argv) {
         if(fault==6||fault==7||fault==8||fault==9)assert(up&&r.fenceOk);
         return 0;
     }
+    { SlDispatch::Guard call; assert(call.entered&&!SlDispatch::close(true)); }
+    assert(SlDispatch::close(true));
+    { SlDispatch::Guard blocked; assert(!blocked.entered&&sleeps[1]==1500); }
+    SlDispatch::open();assert(SlDispatch::close(false));
+    { SlDispatch::Guard blocked; assert(!blocked.entered&&sleeps[1]==1500); }
+    SlDispatch::open();
     assert(!tb710fu_a750_slumber_test(4)&&!tb710fu_a750_slumber_test(2));
     assert(tb710fu_a750_slumber_test(1)&&tb710fu_a750_slumber_test(0));
     assert(!slWorker(lvl,prev)&&!down);
@@ -194,12 +206,37 @@ int main(int argc,char** argv) {
     assert(seqno==67&&bcl==12&&init==12&&scm==22);
     assert(tb710fu_a750_slumber_qualified(1)&&tb710fu_a750_slumber_qualified(2));
     pm(3,2,0,true);pm(4,1,0,true);pm(5,2,6,false);
+    // Pending but unscheduled worker, late callback, stale awake credits.
+    gGpuSleepEpoch+=4;
+    gGpuSleepAck=gGpuSleepEpoch+kSleepReady;
+    gGpuBind.store({gGpuSleepEpoch,6,0});
+    const unsigned before=down;
+    assert(!tb710fu_a750_slumber_prepare(6,1));
+    assert(!gSlTicket&&down==before&&tb710fu_a750_slumber_restored(6,1)==2);
+    gSlTicket=pack(7,2,Parked);
+    slPmResume(pack(6,1,Parked));
+    assert(gSlTicket==pack(7,2,Parked));
+    slPmResume(gSlTicket);
+    assert(gSlTicket==pack(7,2,Waking)&&gSlTimeout==gSlTicket);
+    assert(!tb710fu_a750_slumber_restored(7,2));
+    gSlTicket=gGpuSleepAck=0;
     fault=3;auto retry=pulse(1);assert(!retry.pass&&!gSlCredits);
     assert(!tb710fu_a750_slumber_qualified(2));
 }
 '''
 
 class Owner(unittest.TestCase):
+    def test_single_route_replay(self):
+        src=(GPU/"Tb710fuA750Driver.cpp").read_text()
+        body=src[src.index("IOReturn initializeCp("):src.index("IOReturn stageZap(")]
+        self.assertEqual(body.count("configureGpuSystemCache(true)"),1)
+        self.assertEqual(body.count("enableCpClockGating()"),1)
+        self.assertIn("if (!slumber) configureGpuSystemCache();",body)
+        worker=(GPU/"SlumberWorker.inc").read_text()
+        self.assertIn("initializeCp(true,r.completed,nullptr,true)",worker)
+        self.assertNotIn("configureGpuSystemCache(",worker)
+        self.assertNotIn("enableCpClockGating()",worker)
+
     def test_sequences(self):
         def struct(name,unit):
             s=(GPU/unit).read_text()

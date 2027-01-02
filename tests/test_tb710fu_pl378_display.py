@@ -84,7 +84,8 @@ def input_source():
     void reportStandbyResume(bool,bool){}
     void kbd_set_sleeping(bool){} void torchPark(bool){} void torchResume(){} void tb710fu_pen_pairing_set(int){}
     void tb710fu_pen_dock_suspend(int){} void sleepDrainCdc() {} void sleepDrainBegin(){} void sleepDrainEnd(){}
-    void tb710fu_cpu_sleep_cancel(){} void tb710fu_lpm_complete(){}
+    unsigned completed;
+    void tb710fu_cpu_sleep_cancel(){} void tb710fu_lpm_complete(bool cancelled){completed=cancelled?1:2;}
     unsigned (*tb710fu_cdc_usb_session)();
     void (*tb710fu_cdc_sleep_suspend)(), (*tb710fu_a750_sleep_prepare)(), (*tb710fu_audio_sleep_suspend)(),
          (*tb710fu_cpu_sleep_prepare)(), (*tb710fu_lpm_before_sleep)(), (*tb710fu_cdc_sleep_resume)(),
@@ -95,7 +96,12 @@ def input_source():
     src+=part('extern "C" int tb710fu_lpm_cover_open(void)\n{','extern "C" int tb710fu_rtc_get_utctime')
     src+=part("IOLock *gSleepDisplayLock;", "int32_t gStandbyFail =").replace('__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));','hz=19200000;')
     src+="""
-    void notice(unsigned event){standbyNotice(nullptr,nullptr,event,nullptr,nullptr,0);}
+    void notice(unsigned event){
+        completed=0;
+        standbyNotice(nullptr,nullptr,event,nullptr,nullptr,0);
+        assert(completed==(event==kIOMessageSystemWillNotSleep?1u:
+                          event==kIOMessageSystemHasPoweredOn?2u:0u));
+    }
     int main(){
         gSleepDisplayLock=&lock;
         assert(tb710fu_lpm_cover_open());

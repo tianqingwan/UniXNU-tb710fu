@@ -303,7 +303,9 @@ int main(){
     assert(!control(0) && !current());
     assert(!control(300060) && !trialGpu(2) && !control(0) && !current());
     assert(!control(300060) && !trialGpu(2) && !gBClaim);
-    tb710fu_lpm_complete();
+    tb710fu_lpm_complete(false); // old HasPoweredOn after key-worker wake
+    assert(current()==2 && gTicket==300060 && !begins);
+    tb710fu_lpm_complete(true);
     assert(!gGpuMode && !gTicket && !current() && !begins); // cancel before WillSleep
     assert(!control(300060) && !trialGpu(2));ticks+=61*hz;
     assert(!current());tb710fu_lpm_before_sleep();
@@ -311,7 +313,10 @@ int main(){
     cancel();idle();
     assert(!control(300030) && trialGpu(1)==EBUSY && !control(0));
     assert(!control(300060) && !part(WifiB,1) && !trialGpu(1));
-    wifi(WifiB); assert(trialGpu(0)==EBUSY); tb710fu_lpm_complete();
+    wifi(WifiB); assert(trialGpu(0)==EBUSY);
+    tb710fu_lpm_complete(false);
+    assert(gBClaim && current()==1 && gTicket==300060);
+    tb710fu_lpm_complete(true);
     assert(!gBClaim && !current() && !gGpuMode && !gTicket);
     run(3,WifiB); // refresh the reviewed sequence after the expired trial
     run(4,combo,1,3,true);

@@ -3225,13 +3225,14 @@ extern "C" void tb710fu_lpm_devices_finish(void) {
     }
 }
 
-static void complete(bool fromPM) {
+static void complete(bool fromPM,bool cancelled) {
     LpmExclusive end(LpmExited);
     if (!end.owns) {
         if (!fromPM) return;
-        // A cancellation can arrive before this notifier's WillSleep.
-        // Do not leak an unconsumed mode to the next unrelated sleep.
-        if ((gBClaim || gGpuMode) && __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmIdle) {
+        // Only WillNotSleep can cancel an unconsumed reservation. A late
+        // HasPoweredOn may follow key-worker completion and a new booking.
+        if (cancelled && (gBClaim || gGpuMode) &&
+            __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmIdle) {
             stage(0,nextNotice());
             return;
         }
@@ -3276,9 +3277,9 @@ static void complete(bool fromPM) {
         Journal::publish(gCycle.entered ? Journal::Finished : Journal::Cancelled);
     }
 }
-extern "C" void tb710fu_lpm_complete(void) {
+extern "C" void tb710fu_lpm_complete(bool cancelled=false) {
     ControlLock guard;
-    complete(true);
+    complete(true,cancelled);
 #ifdef TB710FU_RPMH_TRACE
     // The worker may have published Finished before the PM notification.
     // Record restored votes here, never while reading a changing cycle.
@@ -3292,4 +3293,4 @@ extern "C" void tb710fu_lpm_complete(void) {
         tb710fu_rpmh_complete(seq,veto,undo);
 #endif
 }
-extern "C" void tb710fu_lpm_after_wake(void) { ControlLock guard; complete(false); }
+extern "C" void tb710fu_lpm_after_wake(void) { ControlLock guard; complete(false,false); }

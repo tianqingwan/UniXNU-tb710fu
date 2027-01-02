@@ -64,9 +64,8 @@ static void slQuiesceTests() {
         IOSleep(1);
     }
 }
-static void slPmResume() {
+static void slPmResume(uint64_t t) {
     using namespace SlControl;
-    const auto t=get(gSlTicket);
     if (!seq(t)) return;
     const auto wake=at(t,Waking);
     for (;;) {
@@ -90,7 +89,7 @@ static bool slLock(uint64_t running,SlResult &r) {
     const auto start=mach_absolute_time();
     for (unsigned i=0;i<50 && slTime(start)<50000u;++i) {
         if (SlControl::get(gSlTicket)!=running || !gpuSleepHealthy(r.epoch)) return false;
-        if (tb710fu_a750_publish_try_lock()) {
+        if (tb710fu_a750_publish_try_lock(r.test)) {
             uint64_t free=0;
             if (__atomic_compare_exchange_n(&gGpuGate,&free,kSlToken,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
                 if (gpuDrained(r.completed) && !gSubmit.retireCompleted() && !gSubmit.outstanding() &&
@@ -174,13 +173,9 @@ static int slRebuild(ClockWindows &cw,SlResult &r,bool cxStarted,unsigned &level
     if (rc) return rc;
     level=1;
     r.step=15;
-    if (gLlccGfx.stage>=3u) {
-        configureGpuSystemCache(true);
-        if (gLlccGfx.stage!=4u) return -1501;
-        r.route=gLlccGfx.route[0];
-    }
-    if (enableCpClockGating() || initializeCp(true,r.completed) ||
-        slumberCxBindTable()) return -1502;
+    // initializeCp owns the single route replay and CGC setup, in boot order.
+    if (initializeCp(true,r.completed,nullptr,true) || slumberCxBindTable()) return -1502;
+    if (gLlccGfx.stage==4u) r.route=gLlccGfx.route[0];
     uint32_t secure[2]={},nop[2]={};
     if (AdrenoPM4Type7(0x66u,1u,secure)!=AdrenoPM4Success ||
         AdrenoPM4Type7(0x10u,1u,nop)!=AdrenoPM4Success ||

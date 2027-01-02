@@ -381,14 +381,34 @@ def main() -> None:
     # A750 shares CB0 between kernel and client VMs. Exclude mapping,
     # deferred retirement and recovery alongside ordinary command writers.
     publish_replacements['static void waitRetireIdleLocked()'] = r"""
-extern "C" int tb710fu_a750_publish_try_lock(void)
+#include "SlumberDispatch.h"
+extern "C" int tb710fu_a750_publish_try_lock(unsigned testing)
 {
-    if (!g.published || !g.submit || !g.lock || !IOLockTryLock(g.lock)) return 0;
-    if (g.retire_in_flight) { IOLockUnlock(g.lock); return 0; }
-    return 1;
+    if (!g.published || !g.submit || !g.lock || !SlDispatch::close(testing!=0)) return 0;
+    if (IOLockTryLock(g.lock)) {
+        if (!g.retire_in_flight) return 1;
+        IOLockUnlock(g.lock);
+    }
+    SlDispatch::open();
+    return 0;
 }
-extern "C" void tb710fu_a750_publish_unlock(void) { IOLockUnlock(g.lock); }
+extern "C" void tb710fu_a750_publish_unlock(void)
+{
+    IOLockUnlock(g.lock);
+    SlDispatch::open();
+}
 static void waitRetireIdleLocked()"""
+    entry = '    if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {'
+    publish_replacements[entry] = (
+        '    SlDispatch::Guard dispatch;\n'
+        '    if (!dispatch.entered) return kIOReturnBusy;\n' + entry)
+    mailbox = '            IOLockLock(g.lock);\n            AGXDeviceUserClient *owner=gMailboxOwner;'
+    publish_replacements[mailbox] = (
+        '            SlDispatch::Guard dispatch;\n'
+        '            if (!dispatch.entered) status=kIOReturnBusy;\n'
+        '            else {\n' + mailbox)
+    mailbox_done = '            if(!status)memcpy(const_cast<uint32_t *>(gMailboxWords)+0x200,output,out_size);'
+    publish_replacements[mailbox_done] = mailbox_done + '\n            }'
     gen_publish = make_compile_view(out, publish_source, publish_replacements)
 
     # Caihong's retirement path synchronizes imported writes while the job

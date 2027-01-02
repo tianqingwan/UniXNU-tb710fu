@@ -152,7 +152,7 @@ int boot_log_export_put(uint32_t generation, uint32_t total, uint32_t offset,
 }
 }
 
-extern "C" int tb710fu_a750_publish_try_lock(void);
+extern "C" int tb710fu_a750_publish_try_lock(unsigned testing);
 extern "C" void tb710fu_a750_publish_unlock(void);
 static bool gpuDrained(uint32_t &fence);
 
@@ -1377,7 +1377,7 @@ IOReturn enableCpClockGating()
     return kIOReturnTimeout;
 }
 
-IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = nullptr)
+IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = nullptr, bool slumber = false)
 {
     auto &io = gGmuDevice.io;
     auto wr = [&](uint32_t r, uint32_t v) { return cpWrite32(&io, r, v); };
@@ -1430,7 +1430,11 @@ IOReturn initializeCp(bool restarting, uint32_t completed, uint32_t *outRbbm = n
             return kIOReturnIOError;
     }
     if (wr(TB_CP_CP_APERTURE_CNTL_HOST, 0u)) return kIOReturnIOError;
-    configureGpuSystemCache();
+    if (!slumber) configureGpuSystemCache();
+    else if (gLlccGfx.stage>=3u) {
+        configureGpuSystemCache(true);
+        if (gLlccGfx.stage!=4u) return kIOReturnIOError;
+    }
 
     if (wr(TB_CP_CP_PROTECT_CNTL, 0x0bu)) return kIOReturnIOError;
     for (unsigned i = 0; i < NATIVE_ADRENO_A740_PROTECT_COUNT; ++i) {
@@ -1881,7 +1885,7 @@ bool readGpuTemperature(uintptr_t base, int &hottest)
 
 static bool slWorker(unsigned &level, uint32_t &prev);
 static void slQuiesceTests();
-static void slPmResume();
+static void slPmResume(uint64_t ticket);
 static bool slMaskedReady();
 
 bool sendDcvsVote(unsigned level, TbGpu::Park *park = nullptr, unsigned timeoutMs = 1000u)
@@ -3178,12 +3182,18 @@ extern "C" int tb710fu_a750_exp_seal(unsigned seq)
 
 extern "C" void tb710fu_a750_sleep_resume(void)
 {
-    if (__atomic_load_n(&gSlTicket,__ATOMIC_ACQUIRE)) slPmResume();
     if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)) return;
     // Cancel and powered-on callbacks may both run. Publish only the
     // release that owns the same hold; do not clear a newer Prepare.
     uint64_t hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
     const uint64_t epoch = hold - hold % kSleepStep;
+    const auto sl=__atomic_load_n(&gSlTicket,__ATOMIC_ACQUIRE);
+    if (sl) {
+        if (!hold || __atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE)!=hold) return;
+        slPmResume(sl);
+        if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)) return;
+        hold=__atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE);
+    }
     while (hold && hold - hold % kSleepStep == epoch) {
         // If another callback released a newer ticket, never publish an
         // obsolete wake on top of it. Pending can only advance to 2 or 3.

@@ -50,7 +50,7 @@
 #include "Tb710fuTorch.h"
 
 extern "C" uint32_t armcpu_gic_spi_status(uint32_t);
-extern "C" void tb710fu_lpm_complete(void);
+extern "C" void tb710fu_lpm_complete(bool cancelled);
 extern "C" void tb710fu_cpu_sleep_cancel(void);
 extern "C" void tb710fu_cpu_sleep_key(void);
 extern "C" int armcpu_sleep_register(const struct armcpu_sleep_board *);
@@ -4658,7 +4658,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         tb710fu_cpu_sleep_cancel();
-        tb710fu_lpm_complete();
+        tb710fu_lpm_complete(true);
     } else if (message == kIOMessageSystemWillPowerOn && restored && root) {
         const char *why = cover ? "TB710FU hall cover"
                                 : (power ? "TB710FU power key" : "TB710FU standby wake");
@@ -4677,7 +4677,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
         if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();
         if (tb710fu_cpu_sleep_resume) tb710fu_cpu_sleep_resume();
-        tb710fu_lpm_complete();
+        tb710fu_lpm_complete(false);
         // An aborted transition can send both power-on messages with a
         // previous sleep's wake reason, key state and elapsed ticks.
         if (!restored) {
