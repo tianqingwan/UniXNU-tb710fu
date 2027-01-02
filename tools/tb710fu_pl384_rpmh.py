@@ -21,7 +21,7 @@ DB = ("db", "corrupt", "db_overflow")
 DDR = ("MC0", "SH0", "ACV")
 TEMPLATES = (0x63FD4FF5, 0x63E80FA0, 0x40000000)
 COMMIT, VALID = 1 << 30, 1 << 29
-EXP_LENGTH = (3, 4, 5, 7)
+EXP_LENGTH = (3, 4, 5, 7, 9, 14, 8)  # internal 6 is MM1-only
 EXP_PLAN = (("MC0", 0x50000, COMMIT), ("SH0", 0x50004, COMMIT), ("ACV", 0x50068, COMMIT),
             ("xo.lvl", 0x300d0, 0), ("MM0", 0x50028, COMMIT), ("cx.lvl", 0x30000, 0),
             ("mx.lvl", 0x30010, 0))
@@ -219,13 +219,40 @@ def boot_candidates(sample):
                 unstable=hx(sample["unstable"]), slots=slots, enabled_count=sum(s["enabled"] for s in slots))
 
 
+def grouped_plan(grade, plan, frozen):
+    """PL391 exports both words by resource in WAKE slot order."""
+    arcs = [("xo.lvl", 0x300d0), ("mx.lvl", 0x30010), ("cx.lvl", 0x30000)]
+    if grade != 6:
+        arcs.append(("mxc.lvl", 0x300a0))
+    buses = dict(MC0=0x50000, SH0=0x50004, ACV=0x50068, MM0=0x50028, MM1=0x5002c)
+    if grade == 5:
+        buses.update(SH1=0x50008, SN0=0x50010, SN2=0x50018, CN0=0x50030, QUP1=0x50040)
+    limit = len(arcs)
+    check([(p["name"], p["addr"]) for p in plan[:limit]] == arcs and
+          all(p["sleep"] == 0 and 0 < p["wake"] <= 15 for p in plan[:limit]), "invalid ARC prefix")
+    bcm = plan[limit:]
+    check({p["name"]: p["addr"] for p in bcm} == buses, "wrong bus set")
+    expected = sorted(buses, key={p["name"]: p["vcd"] for p in bcm}.get)
+    check([p["name"] for p in bcm] == expected, "BCM order or VCD mismatch")
+    for i, p in enumerate(bcm):
+        tail = i + 1 == len(bcm) or p["vcd"] != bcm[i+1]["vcd"]
+        check(p["vcd"] < 255 and p["sleep"] == (COMMIT if tail else 0) and
+              p["wake"] & 0xe0000000 == p["sleep"] | VALID and
+              (p["name"] == "ACV" or p["wake"] & (VALID-1)), "invalid BCM commit or release")
+        if p["name"] in ("MM0", "MM1"):
+            check(p["vcd"] == 4, "unverified multimedia VCD")
+    wake = {p["name"]: p["wake"] for p in plan}
+    check(frozen == (wake["xo.lvl"], wake["MM0"] | COMMIT, wake["cx.lvl"], wake["mx.lvl"])
+          and frozen[0] == 3, "frozen WAKE mismatch")
+
+
 def experiment(raw, seq, plan, rows):
     """PL388 extends DDR tier 1 only. Do not infer a grade from the count."""
     cycle = fields(raw, "lpm_cycle") if "lpm_cycle" in raw else {}
     if "exp" not in cycle:
         check(not any(k.startswith("exp_") for k in cycle), "missing experiment selector")
         return None, 0
-    grade = number(cycle["exp"], maximum=3)
+    grade = number(cycle["exp"], maximum=6)
     error = number(cycle["exp_err"])
     applied = number(cycle["exp_applied"], maximum=1)
     check(number(cycle["seq"]) == seq and applied == bool(grade and plan),
@@ -235,6 +262,9 @@ def experiment(raw, seq, plan, rows):
     check(cycle["rpmh"] == "1" and number(cycle["votes"]) == len(plan) == EXP_LENGTH[grade],
           "unexpected experiment tier or command count")
     frozen = tuple(number(cycle["exp_"+k]) for k in ("xo", "mm", "cx", "mx"))
+    if grade > 3:
+        grouped_plan(grade, plan, frozen)
+        return grade, error
     check(frozen == tuple(p["wake"] for p in plan[3:]) + (0,)*(7-len(plan)),
           "WAKE does not match cycle snapshot")
     for i, p in enumerate(plan):
@@ -342,7 +372,7 @@ def describe(old, new, tier):
         issues.append("experiment_error_or_wrong_tier")
     if grade:
         notes.append("extended_receipts_require_pl387_compare")
-    if tuple(p["name"] for p in plan[:3]) != DDR:
+    if grade <= 3 and tuple(p["name"] for p in plan[:3]) != DDR:
         issues.append("ddr_name_or_order")
     if any(calc[k] for k in ("unknown_vcd", "split", "nonadjacent", "commit_s", "commit_w", "oversize")):
         issues.append("vcd_or_commit_anomaly")
@@ -381,11 +411,12 @@ def describe(old, new, tier):
             issues.append("catalog_row_mismatch")
         if p["name"] == "?" or (p["addr"] >> 16 == 5 and p["vcd"] == 256):
             issues.append("unresolved_plan_resource")
-        if i >= 3:
+        if grade > 3 and p["name"] not in DDR or grade <= 3 and i >= 3:
             continue
-        if p["addr"] >> 16 != 5 or (i < 2 and not (p["width"] and p["unit"])):
+        if p["addr"] >> 16 != 5 or (p["name"] != "ACV" and not (p["width"] and p["unit"])):
             issues.append("invalid_ddr_aux")
-        if p["sleep"] != COMMIT or (p["source"] == "template" and p["wake"] != TEMPLATES[i]):
+        if grade <= 3 and (p["sleep"] != COMMIT or
+                           (p["source"] == "template" and p["wake"] != TEMPLATES[i])):
             issues.append("unexpected_ddr_payload")
         if p["source"] == "active" and not p["wake"] & VALID:
             issues.append("invalid_active_payload")
@@ -396,6 +427,12 @@ def describe(old, new, tier):
         if not cpu or not park or not restore:
             issues.append("missing_cpu_park_or_restore")
             continue
+        if grade > 3:
+            prior = by_src["restore"].get("pre")
+            if prior and prior["ticket"] > cpu["ticket"]:
+                cpu = prior
+            if (p["wake"] ^ cpu["word"]) & ~COMMIT:
+                issues.append("unpaired_ddr_wake")
         if not (cpu["ticket"] < park["ticket"] <= pre and park["ticket"] > cutoff and
                 at < restore["ticket"] <= post):
             issues.append("stale_or_out_of_order_park_restore")

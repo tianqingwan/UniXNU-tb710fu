@@ -128,7 +128,7 @@ int main(){
  stats[18]=0x64736f61;stats[26]=0x64737863;stats[34]=0x20726464;
  gDdrTable.clear();gDdrTable.add(0x50000,kVoteNone,0x63fd4ff5);
  gDdrTable.add(0x50004,kVoteNone,0x63e80fa0);gDdrTable.add(0x50068,kVoteNone,kVoteNone);
- assert(set(1)==EBUSY && set(4)==EINVAL && set(-1)==EINVAL);
+ assert(set(1)==EBUSY && set(4)==EBUSY && set(5)==EBUSY && set(6)==EINVAL && set(-1)==EINVAL);
  assert(!control(300060)&&set(1)==EBUSY&&!control(0));
  assert(control(2,sleepRpmhSysctl)==EINVAL && control(3,sleepRpmhSysctl)==EINVAL);
  good(0);

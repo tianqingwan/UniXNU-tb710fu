@@ -35,6 +35,7 @@ struct pad_iris_clock_state {
     bool configured;        /* the PLLs were configured and the always-on branches turned on */
     bool controller_on;     /* MVS0C domain, bus reset pulsed, AXI and controller clocks */
     bool hardware_on;       /* MVS0 domain and core clock */
+    bool controller_off_done, hardware_off_done; /* last CFG_GDSCR downward polls */
     uint32_t mvs0_hz;       /* the MVS0 root rate programmed */
     uint32_t mvs0_div;      /* the fixed MVS0 core divider read back (divide-by value) */
     uint32_t mvs0c_div;     /* the fixed MVS0C controller divider read back (divide-by value) */

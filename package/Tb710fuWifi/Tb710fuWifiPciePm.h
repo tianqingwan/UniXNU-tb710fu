@@ -2,7 +2,7 @@
 /* Optional TB710FU PCIe0 state transitions.  Only the WLAN worker may run
  * these, after the PL385 MHI stop, MSI disable, BME clear and pending drain.
  * No BAR access while parked. Keep PERST under this driver's ownership,
- * keep BT_EN, WLAN_EN, regulators, root AXI/CFG clocks and RET_ON untouched.
+ * reset only WLAN_EN, leave BT_EN, shared NoC votes, rails and RET_ON alone.
  *
  * References: Linux pcie-qcom.c qcom_pcie_host_pme_turn_off and
  * qcom_pcie_get_ltssm, pcie-designware-host.c dw_pcie_suspend_noirq,
@@ -18,16 +18,25 @@ enum Space { Gcc, Phy, Tcsr, Tlmm, Parf, Dbi, Atu, Cfg };
 enum Step : unsigned {
     Mask = 1u, D3 = 2u, Pme = 4u, L2 = 8u, Reset = 16u, Pipe = 32u,
     Qmp = 64u, Ref = 128u, PhyUp = 256u, Trained = 512u, D0 = 1024u,
-    Restored = 2048u, Detect = 4096u
+    Restored = 2048u, Detect = 4096u, L2Timeout = 8192u, WlanOff = 16384u,
+    RcReset = 32768u, PhyReset = 65536u, ClockOff = 131072u,
+    ClockOn = 262144u, ParfUp = 524288u, WlanOn = 1048576u
 };
 enum Error : unsigned {
     None, Canceled, Domain, Identity, Capability, Endpoint, Root, Pins,
     Clocks, MsiFence, PowerState, TurnOff, Perst, StopPipe, StopPhy, StopRef,
-    StartRef, StartPhy, Route, Train, WakeD0, Config, Interrupts, Ownership
+    StartRef, StartPhy, Route, Train, WakeD0, Config, Interrupts, Ownership,
+    WlanStop, WlanStart, StopClocks, StartClocks, RcBcr, PhyBcr, ParfSetup, DmaGuard
 };
 constexpr unsigned perst = TB710FU_WIFI_GPIO_PERST * TB710FU_WIFI_TLMM_STRIDE;
 constexpr unsigned gpio = perst + TB710FU_WIFI_TLMM_IO_OFFSET;
+constexpr unsigned wlan = TB710FU_WIFI_GPIO_WLAN_EN * TB710FU_WIFI_TLMM_STRIDE;
+constexpr unsigned wlanIo = wlan + TB710FU_WIFI_TLMM_IO_OFFSET;
 constexpr unsigned pipe = 1u << 4;
+// Only the PCIe0 bits from tb710fu_wifi_gcc_plan. Neither the HLOS
+// SN4/CN0/SH1 votes nor the common PCIe/Aggregator branches have a
+// Wi-Fi-exclusive owner on TB710FU. Do not collapse either RET_ON GDSC.
+constexpr unsigned portClocks = 0x2fu, rateClock = 1u << 22;
 constexpr unsigned msiLo = 0x820, msiHi = 0x824, msiEn = 0x828, msiMask = 0x82c, msiStatus = 0x830;
 constexpr unsigned elbi = unsigned(TB710FU_WIFI_PCIE_ELBI_BASE - TB710FU_WIFI_PCIE_DBI_BASE) + 4;
 static_assert(elbi + 4 <= TB710FU_WIFI_PCIE_DBI_BYTES, "ELBI_SYS_CTRL must be mapped");
@@ -37,7 +46,9 @@ struct Image {
     unsigned pm, pcie, msi, command, bar, devCtl, linkCtl, devCtl2, msiCtl;
     unsigned address, upper, data, vectorMask;
     unsigned atu[2][7], ctrl2[2], sidOffset, sid, sidCtl, bus, rootCmd, imsi[3];
-    bool dirty, pmeSent, phyTouched;
+    unsigned pmeUs, substep, dbg0, dbg1, trainMs, trainChanges, halt, quiet;
+    unsigned gdsc, phyGdsc, phyCfg, rcCfg, auxCfg, rateCfg;
+    bool dirty, pmeSent, phyTouched, wlanTouched;
 };
 
 template<class IO> struct Transition {
@@ -55,13 +66,13 @@ template<class IO> struct Transition {
     }
     bool valid() { return io.live(s.request); }
     bool link() {
-        unsigned v = rd(Dbi,TB710FU_WIFI_PCI_PORT_DEBUG1);
-        return (v & ((1u<<29)|16u)) == 16u;
+        s.dbg1 = rd(Dbi,TB710FU_WIFI_PCI_PORT_DEBUG1);
+        return (s.dbg1 & ((1u<<29)|16u)) == 16u;
     }
     bool domains() {
         for (unsigned i = 0; i != 101; ++i) {
-            unsigned a = rd(Gcc,TB710FU_WIFI_GCC_PCIE0_GDSC + 4);
-            unsigned b = rd(Gcc,TB710FU_WIFI_GCC_PCIE0_PHY_GDSC + 4);
+            unsigned a = s.gdsc = rd(Gcc,TB710FU_WIFI_GCC_PCIE0_GDSC + 4);
+            unsigned b = s.phyGdsc = rd(Gcc,TB710FU_WIFI_GCC_PCIE0_PHY_GDSC + 4);
             if (a != ~0u && b != ~0u && (a & b & (1u << 16))) return true;
             io.delay(10);
         }
@@ -146,11 +157,15 @@ template<class IO> struct Transition {
         if (rd(Cfg,0) != 0x110717cbu) return Identity;
         if (!snapshotEndpoint(pcieCap,msiCap,bar)) return Capability;
         if (!snapshotRoute()) return Root;
-        if (level >= 2 && ((rd(Tlmm,perst) & 0x23cu) != 0x200u ||
-            !(rd(Tlmm,gpio) & 2u) || !(rd(Parf,TB710FU_WIFI_PARF_LTSSM) & 256u))) return Pins;
-        if (level == 3 && (!(rd(Gcc,TB710FU_WIFI_GCC_VOTE8) & pipe) ||
-            !(rd(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF) & 1u) ||
-            (rd(Gcc,TB710FU_WIFI_GCC_PIPE_MUX) & 3u) ||
+        if (level >= 2 && (!ownedOutput(perst,true) || !ownedOutput(wlan,true) ||
+            !enabled(Parf,TB710FU_WIFI_PARF_LTSSM,256u))) return Pins;
+        if (level >= 2) {
+            s.auxCfg=rd(Gcc,TB710FU_WIFI_GCC_RCG_AUX+4);
+            s.rateCfg=rd(Gcc,TB710FU_WIFI_GCC_RCG_RCHNG+4);
+            if (s.auxCfg==~0u || s.rateCfg==~0u || !ownedVotes() ||
+                !enabled(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF,1u)) return Clocks;
+        }
+        if (level == 3 && ((rd(Gcc,TB710FU_WIFI_GCC_PIPE_MUX) & 3u) ||
             (rd(Phy,TB710FU_WIFI_PHY_SW_RESET) & 1u) ||
             (rd(Phy,TB710FU_WIFI_PHY_POWER_DOWN) & 3u) != 3u ||
             (rd(Phy,TB710FU_WIFI_PHY_START_CONTROL) & 3u) != 3u)) return Clocks;
@@ -172,27 +187,39 @@ template<class IO> struct Transition {
         // DesignWare's generic outbound MSG iATU window. Do not steal CFG0.
         s.pmeSent=true;
         wr(Dbi,elbi,1u<<4);
+        // Read the local bridge, never remote CFG0 after this point.
+        if (rd(Dbi,elbi)==~0u) return TurnOff;
         s.steps |= Pme;
-        for (unsigned count=0; count<=1000; ++count) {
+        for (;;) {
             unsigned l=rd(Parf,TB710FU_WIFI_PARF_LTSSM);
             if (l == ~0u) return TurnOff;
             s.ltssm=l & 63u;
+            const bool linked=link();
+            if (s.dbg1==~0u) return TurnOff;
             if (s.ltssm == 0x15u) { s.steps |= L2; break; }
+            if (!linked && (s.ltssm==0 || s.ltssm==1 || s.ltssm==5 || s.ltssm==6)) {
+                s.steps |= Detect;
+                break;
+            }
             if (!valid()) return Canceled;
-            io.delay(10);
-        }
-        // A link that has already progressed into Detect can miss L2 in a
-        // sample. Report separately. Never accept polling or a live link.
-        if (!(s.steps & L2)) {
-            if ((s.ltssm != 0 && s.ltssm != 1 && s.ltssm != 5 && s.ltssm != 6) ||
-                link() || rd(Dbi,TB710FU_WIFI_PCI_PORT_DEBUG1) == ~0u) return TurnOff;
-            s.steps |= Detect;
+            if (s.pmeUs>=10000u) break;
+            io.delay(1000);
+            s.pmeUs+=1000;
         }
         io.delay(1);
         if (!valid()) return Canceled;
         if (!hold()) return Perst;
         s.steps |= Reset;
-        if (level == 2) return None;
+        // A timeout is only a warning after the now inert endpoint is
+        // physically isolated. Never turn L0 into a synthetic L2 receipt.
+        if (!(s.steps&(L2|Detect))) s.steps |= L2Timeout;
+        io.delay(1000);
+        if (!valid()) return Canceled;
+        if (!ownedOutput(wlan,true)) return Pins;
+        s.wlanTouched=true;
+        if (!bits(Tlmm,wlanIo,2u,0u)) return WlanStop;
+        s.steps |= WlanOff;
+        if (level == 2) return valid() ? None : Canceled;
         if (!valid()) return Canceled;
         s.phyTouched=true;
         // gcc_pcie_0_pipe_clk uses BRANCH_HALT_SKIP. Drop our vote only.
@@ -206,11 +233,23 @@ template<class IO> struct Transition {
         if (!valid()) return Canceled;
         if (!bits(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF,1,0)) return StopRef;
         s.steps |= Ref;
+        if (!valid()) return Canceled;
+        if (!bits(Gcc,TB710FU_WIFI_GCC_VOTE0,rateClock,0) ||
+            !bits(Gcc,TB710FU_WIFI_GCC_VOTE8,portClocks,0)) return StopClocks;
+        s.steps |= ClockOff;
         return valid() ? None : Canceled;
+    }
+    bool enabled(Space block,unsigned reg,unsigned mask) {
+        const unsigned word=rd(block,reg);
+        return word!=~0u && (word&mask)==mask;
+    }
+    bool ownedOutput(unsigned pin, bool high) {
+        const unsigned ctl=rd(Tlmm,pin), value=rd(Tlmm,pin+TB710FU_WIFI_TLMM_IO_OFFSET);
+        return (ctl&0x23cu)==0x200u && value!=~0u && ((value&2u)!=0)==high;
     }
     bool hold() {
         return bits(Tlmm,gpio,2u,0u) &&
-               bits(Parf,TB710FU_WIFI_PARF_LTSSM,256u,0u);
+               bits(Parf,TB710FU_WIFI_PARF_LTSSM,256u,0u) && ownedOutput(perst,false);
     }
     template<unsigned N>
     void table(const Tb710fuWifiPhyInit (&a)[N], unsigned delta=0) {
@@ -219,12 +258,81 @@ template<class IO> struct Transition {
             if (delta) wr(Phy,a[i].offset+delta,a[i].value);
         }
     }
+    bool restoreParent(unsigned reg,unsigned saved) {
+        const unsigned cmd=rd(Gcc,reg);
+        if (cmd==~0u || (cmd&1u)) return false;
+        if (rd(Gcc,reg+4)==saved) return true;
+        wr(Gcc,reg+4,saved);
+        wr(Gcc,reg,cmd | 1u);
+        for (unsigned i=0;i<100;++i) {
+            if (!(rd(Gcc,reg)&1u)) return rd(Gcc,reg+4)==saved;
+            io.delay(1);
+        }
+        return false;
+    }
+    bool running(unsigned reg) {
+        for (unsigned us=0;us<200;++us) {
+            s.halt=rd(Gcc,reg);
+            if (s.halt==~0u) return false;
+            if (!(s.halt&(1u<<31)) || ((s.halt>>28)&7u)==2u) return true;
+            io.delay(1);
+        }
+        return false;
+    }
+    bool ownedVotes() {
+        return enabled(Gcc,TB710FU_WIFI_GCC_VOTE8,portClocks|pipe) &&
+               enabled(Gcc,TB710FU_WIFI_GCC_VOTE0,rateClock);
+    }
+    bool restartClocks() {
+        if (!restoreParent(TB710FU_WIFI_GCC_RCG_AUX,s.auxCfg) ||
+            !restoreParent(TB710FU_WIFI_GCC_RCG_RCHNG,s.rateCfg)) return false;
+        // Retained B2: leave the live PHY's PIPE mux alone. Reassert only
+        // missing controller votes, before reading the first PARF register.
+        if (s.phyTouched && !bits(Gcc,TB710FU_WIFI_GCC_PIPE_MUX,3,2)) return false;
+        if (s.phyTouched || !ownedVotes()) {
+            if (!bits(Gcc,TB710FU_WIFI_GCC_VOTE8,portClocks|pipe,portClocks|pipe) ||
+                !bits(Gcc,TB710FU_WIFI_GCC_VOTE0,rateClock,rateClock)) return false;
+            io.delay(200);
+        }
+        // PIPE and MSTR are HALT_SKIP on SM8650.
+        return running(TB710FU_WIFI_GCC_HALT_SLV) &&
+               running(TB710FU_WIFI_GCC_HALT_CFG) &&
+               running(TB710FU_WIFI_GCC_HALT_AUX) &&
+               running(TB710FU_WIFI_GCC_HALT_RCHNG) &&
+               running(TB710FU_WIFI_GCC_HALT_Q2A);
+    }
+    bool pulse(unsigned reg,unsigned &word) {
+        if (!bits(Gcc,reg,1,1)) return false;
+        io.delay(1000);
+        if (!bits(Gcc,reg,1,0)) return false;
+        io.delay(1000);
+        word=rd(Gcc,reg);
+        return !(word&1);
+    }
+    bool fullParf() {
+        // Board boot recipe, with PERST held. Restore the local apertures
+        // before touching DBI/iATU, never the other 255 SID entries.
+        wr(Parf,TB710FU_WIFI_PARF_DEVICE_TYPE,TB710FU_WIFI_PARF_DEVICE_TYPE_RC);
+        if (!bits(Parf,TB710FU_WIFI_PARF_PHY_CTRL,TB710FU_WIFI_PARF_PHY_TEST_PWR_DOWN,0)) return false;
+        wr(Parf,TB710FU_WIFI_PARF_DBI_BASE_V2,unsigned(TB710FU_WIFI_PCIE_DBI_BASE));
+        wr(Parf,TB710FU_WIFI_PARF_DBI_BASE_V2_HI,0);
+        wr(Parf,TB710FU_WIFI_PARF_ATU_BASE,unsigned(TB710FU_WIFI_PCIE_ATU_BASE));
+        wr(Parf,TB710FU_WIFI_PARF_ATU_BASE_HI,0);
+        wr(Parf,TB710FU_WIFI_PARF_SLV_SPACE_V2,0);
+        wr(Parf,TB710FU_WIFI_PARF_SLV_SPACE_V2_HI,0x80000000u);
+        return bits(Parf,TB710FU_WIFI_PARF_SYS_CTRL,1u<<29,0) &&
+            bits(Parf,TB710FU_WIFI_PARF_MHI_CLOCK_RESET_CTRL,1u,1u) &&
+            bits(Parf,TB710FU_WIFI_PARF_PM_CTRL,1u<<5,0) &&
+            bits(Parf,TB710FU_WIFI_PARF_AXI_MSTR_WR_ADDR_HALT_V2,1u<<31,1u<<31) &&
+            bits(Parf,TB710FU_WIFI_PARF_LTSSM,256u,0u) &&
+            (rd(Parf,TB710FU_WIFI_PARF_DEVICE_TYPE)&0xfu)==TB710FU_WIFI_PARF_DEVICE_TYPE_RC &&
+            rd(Parf,TB710FU_WIFI_PARF_DBI_BASE_V2)==unsigned(TB710FU_WIFI_PCIE_DBI_BASE) &&
+            rd(Parf,TB710FU_WIFI_PARF_ATU_BASE)==unsigned(TB710FU_WIFI_PCIE_ATU_BASE) &&
+            !rd(Parf,TB710FU_WIFI_PARF_DBI_BASE_V2_HI) &&
+            !rd(Parf,TB710FU_WIFI_PARF_ATU_BASE_HI);
+    }
     unsigned restartPhy() {
-        if (!bits(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF,1,1)) return StartRef;
-        io.delay(200);
-        if (!bits(Gcc,TB710FU_WIFI_GCC_PIPE_MUX,3,2) ||
-            !bits(Gcc,TB710FU_WIFI_GCC_VOTE8,pipe,pipe) ||
-            !bits(Phy,TB710FU_WIFI_PHY_SW_RESET,1,1) ||
+        if (!bits(Phy,TB710FU_WIFI_PHY_SW_RESET,1,1) ||
             !bits(Phy,TB710FU_WIFI_PHY_START_CONTROL,3,0) ||
             !bits(Phy,TB710FU_WIFI_PHY_POWER_DOWN,3,3)) return StartPhy;
         table(tb710fu_wifi_phy_serdes);
@@ -246,8 +354,40 @@ template<class IO> struct Transition {
         }
         return StartPhy;
     }
-    // RC domains retain their state. Restore the two owned iATUs and our
-    // own SID route if lost. Never clear the rest of the requester table.
+    // Called after a PME write even on cancellation or partial shutdown.
+    // No DBI/PARF read while local controller votes are down.
+    unsigned restartRc() {
+        s.substep=1;
+        if (!restartClocks()) return StartClocks;
+        if (s.phyTouched || !enabled(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF,1u)) {
+            if (!bits(Tcsr,TB710FU_WIFI_TCSR_CLKREF_OFF,1,1)) return StartRef;
+            io.delay(200);
+        }
+        s.steps|=ClockOn;
+        s.substep=2;
+        if (!hold()) return Perst;
+        if (s.wlanTouched) {
+            io.sleep(100); // cancellation may follow WLAN_EN low immediately
+            if ((rd(Tlmm,wlan)&0x23cu)!=0x200u || !bits(Tlmm,wlanIo,2,2)) return WlanStart;
+            io.sleep(150);
+            s.steps|=WlanOn;
+        }
+        s.substep=3;
+        if (!pulse(TB710FU_WIFI_GCC_PCIE0_BCR,s.rcCfg)) return RcBcr;
+        s.steps|=RcReset;
+        if (s.phyTouched) {
+            s.substep=4;
+            if (!pulse(TB710FU_WIFI_GCC_PCIE0_PHY_BCR,s.phyCfg)) return PhyBcr;
+            s.steps|=PhyReset;
+        }
+        s.substep=5;
+        if (!fullParf()) return ParfSetup;
+        s.steps|=ParfUp;
+        s.substep=6;
+        if (s.phyTouched) return restartPhy();
+        s.phyStatus=rd(Phy,TB710FU_WIFI_PHY_PCS_STATUS1);
+        return (s.phyStatus&TB710FU_WIFI_PHY_STATUS_BIT) ? StartPhy : None;
+    }
     bool restoreRoute(bool held) {
         if (held) {
             wr(Dbi,msiMask,~0u);
@@ -278,22 +418,34 @@ template<class IO> struct Transition {
     }
     bool train() {
         // Also covers cancellation immediately after PERST assertion.
-        io.sleep(100);
+        s.substep=8;
+        if (!(s.steps&WlanOn)) io.sleep(100);
         if (!bits(Tlmm,gpio,2,2)) return false;
         io.delay(1000);
+        s.substep=9;
         if (!bits(Parf,TB710FU_WIFI_PARF_LTSSM,256,256)) return false;
         // Debit the mandatory 100 ms configuration quiet period from the
         // same one-second training budget, even on a flapping link.
         unsigned remaining=1000;
         while (remaining) {
+            s.substep=10;
+            const unsigned debug=rd(Dbi,TB710FU_WIFI_PCI_PORT_DEBUG0);
+            if (debug==~0u) return false;
+            if (debug!=s.dbg0) ++s.trainChanges;
+            s.dbg0=debug;
             if (link()) {
+                s.substep=11;
                 if (remaining<100) return false;
                 io.sleep(100);  // no config requests until the device is ready
                 remaining-=100;
-                if (link()) return true;
+                s.trainMs+=100;
+                if (link()) { s.quiet=1; return true; }
+                if (s.dbg1==~0u) return false;
             } else {
+                if (s.dbg1==~0u) return false;
                 io.sleep(1);
                 --remaining;
+                ++s.trainMs;
             }
         }
         return false;
@@ -348,12 +500,10 @@ template<class IO> struct Transition {
         if (s.pmeSent) {
             // PME may have completed between a timeout and cancellation.
             // Never issue CFG0 on a link in an ambiguous L2 state.
-            if (!hold()) return Perst;
-            if (s.phyTouched) {
-                unsigned rc=restartPhy();
-                if (rc) return rc;
-            }
+            const unsigned rc=restartRc();
+            if (rc) return rc;
         }
+        s.substep=7;
         if (!restoreRoute(s.pmeSent)) return Route;
         if (s.pmeSent) {
             if (!train()) return Train;
@@ -361,13 +511,21 @@ template<class IO> struct Transition {
         } else {
             for (unsigned i=0; i<20 && !link(); ++i) io.sleep(1);
         }
+        s.substep=12;
         if (!restoreEndpoint()) return (s.steps & D0) ? Config : WakeD0;
+        s.substep=13;
         s.stale=rd(Dbi,msiStatus);
         if (s.stale) wr(Dbi,msiStatus,s.stale);
         if (rd(Dbi,msiStatus)) return Interrupts;
+        // Worker verifies the retained SMMU mapping before unmasking.
+        s.substep=14;
+        return None;
+    }
+    unsigned unmask() {
         wr(Dbi,msiMask,0);
         if (rd(Dbi,msiMask)) return Interrupts;
         s.steps |= Restored;
+        s.substep=0;
         s.dirty=false;
         return None;
     }

@@ -276,11 +276,13 @@ int main() {
         parking = (board[board.index("static uint32_t gSleepGeneration;"):
                          board.index("static int wifi_sleep_mode_sysctl")] +
                    board[board.index("static void wifiParkUntilResume"):
+                         board.index("static void wifiWorkerStandby(uint32_t);")] +
+                   board[board.index("IOReturn wifiSleepNotice("):
                          board.index("static bool wifiRootRetained")])
         self.run_cpp([
             IDLE_HARNESS, helpers, parking,
             "void iteration(bool tx) {",
-            worker[start:worker.index("if (request & 1u)")],
+            worker[start:worker.index("if ((request & 1u) || tb710fu_wifi_b_busy())")],
             "assert(!(request & 1u)); unsigned waitMs = 5; if (tx) wifiIdleWake();",
             "struct { unsigned state; } idle{NW_STA_UP}; bool dark = false; unsigned stage = 4;",
             worker[wait:worker.index(";", wait) + 1],

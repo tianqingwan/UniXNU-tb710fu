@@ -267,7 +267,8 @@ int main(void) {
                        board.index('int stageAth12k(')]
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'fixture.cpp'
-            p.write_text('#include <initializer_list>\n' + PREAMBLE + policy + WORKER + worker + CASES)
+            p.write_text('#include <initializer_list>\n' + PREAMBLE + policy + WORKER +
+                         'void IOSleep(unsigned) { assert(false); }\n' + worker + CASES)
             exe = p.with_suffix('.out')
             subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-O2',
                             '-I', str(MODULE/'src'), '-I', str(MODULE/'include'),

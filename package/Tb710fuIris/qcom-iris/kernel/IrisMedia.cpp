@@ -140,6 +140,7 @@ void noteBuffer(Media *m, uint32_t type, uint32_t index, const Slot &slot, uint3
     note(n);
 }
 
+static decltype(gTail) deliveredTail;
 void eventThread(void *, wait_result_t) {
     IOLock *l = lock();
     IOLockLock(l);
@@ -162,6 +163,7 @@ void eventThread(void *, wait_result_t) {
             sink(context, bytes, size);
         }
         IOLockLock(l);
+        deliveredTail = gTail;
     }
 }
 
@@ -445,9 +447,18 @@ void iris_media_set_sink(unsigned device, void (*sink)(void *, const uint8_t *, 
     }
 }
 
+// Called under the shared core lock. An open without an HFI session
+// still owns its slots and must not race a sleep reservation.
+extern "C" bool tb710fu_iris_media_idle_locked(void) {
+    if (gHead != gTail || gTail != deliveredTail) return false;
+    for (const Media &m : gTable) if (m.used) return false;
+    return true;
+}
+
 int iris_media_open(unsigned device, uint32_t *session) {
     if (!iris_media_is_up(device) || !session) return Enodev;
     IOLockLock(lock());
+    if (!QcomIrisDeviceReady()) { IOLockUnlock(lock()); return Ebusy; }
     Media *m = nullptr;
     for (Media &candidate : gTable) if (!candidate.used) { m = &candidate; break; }
     if (m) {

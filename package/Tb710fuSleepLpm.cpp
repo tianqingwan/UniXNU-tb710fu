@@ -6,6 +6,7 @@
 // Modelled on GuangYiDing/OPPO-Pad-Mini-macOS-Release Opd2515Lpm.cpp &
 // Opd2515SleepVotes.h, adapted for SM8650Q-AB (qcom,rpmh-stats-v4 & cmd-db).
 #include <IOKit/IODeviceMemory.h>
+#include <kern/debug.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMessage.h>
@@ -71,6 +72,14 @@ int tb710fu_lpm_unplugged(void);
 int tb710fu_lpm_mm_hold(void) __attribute__((weak_import));
 int tb710fu_lpm_mm_idle(void) __attribute__((weak_import));
 void tb710fu_lpm_mm_release(void) __attribute__((weak_import));
+int tb710fu_lpm_iris_hold(unsigned) __attribute__((weak_import));
+int tb710fu_lpm_iris_idle(void) __attribute__((weak_import));
+void tb710fu_lpm_iris_release(void) __attribute__((weak_import));
+unsigned tb710fu_lpm_iris_status(void) __attribute__((weak_import));
+int tb710fu_wifi_b_test(unsigned) __attribute__((weak_import));
+int tb710fu_wifi_b_busy(void) __attribute__((weak_import));
+int tb710fu_wifi_b_qualified(unsigned) __attribute__((weak_import));
+int tb710fu_a750_slumber_busy(void) __attribute__((weak_import));
 int tb710fu_audio_sleep_ready(void);
 int tb710fu_audio_sleep_fault(void);
 int tb710fu_wifi_sleep_ready(void) __attribute__((weak_import));
@@ -79,6 +88,7 @@ void tb710fu_cdc_log_tap_append(const char *, size_t) __attribute__((weak_import
 }
 
 #include "Tb710fuLpmExperiment.h"
+#include "Tb710fuWakeProof.h"
 extern "C" int tb710fu_rpmh_exp_votes(unsigned,unsigned,TbExp::Votes *);
 #include "Tb710fuSleepWire.h"
 #include "Tb710fuSleepUfsWire.h"
@@ -335,6 +345,10 @@ struct Cycle {
     bool gpuAttempt, gpuRestored;
     bool phyHeld, oobBound;
     bool mmHeld, gpuHeld, applied;
+    bool irisHeld;
+    unsigned irisState;
+    uint64_t noticeStart, noticeDone;
+    TbRscWake::Proof wakeProof;
     TbExp::Votes expVotes;
     unsigned rtcStart, rtcNow, rtcGoal, checks, reject, irqBits;
     int armRc;
@@ -356,8 +370,10 @@ unsigned gPoison;
 // Owned by the existing PM phase machine, never changed from a reader.
 TbExp::Progress history{};
 SleepVoteTable experimentTable{};
+constexpr unsigned kMm1Preview=6; // Private wire id. Public selectors are MM1 once or grades 1..5.
+static bool extended(unsigned grade) { return grade>=4 && grade<=kMm1Preview; }
 enum ExperimentError : unsigned {
-    WrongPolicy=1, Cable, Multimedia, Provenance, GpuSeal, ActiveConflict, TicketExpired, Hardware
+    WrongPolicy=1, Cable, Multimedia, Provenance, GpuSeal, ActiveConflict, TicketExpired, Hardware, WakeProof, ActiveProof
 };
 void stop(unsigned why) {
     if (!gCycle.veto) gCycle.veto=why;
@@ -1380,14 +1396,25 @@ uint32_t tcsMask(unsigned count, unsigned set) {
     return (1u << (n < kPerSet ? n : kPerSet)) - 1u;
 }
 
+struct MaskedRsc {
+    unsigned get(unsigned offset) const { return rd32(gRscVa,kRscTcs+offset); }
+    void put(unsigned offset,unsigned value) { wr32(gRscVa,kRscTcs+offset,value); }
+    void delay() const { spinUs(10); }
+};
+static unsigned commandSlot(unsigned i,unsigned count,bool wake) {
+    if (wake || !extended(gCycle.experiment)) return i;
+    return TbRscWake::sleepIndex(i,count,gCycle.experiment==kMm1Preview ? 3u : 4u);
+}
+
 int rpmhVerifyPayload(const SleepVoteTable &table) {
     if (gArmedWake.seq != gCycle.seq || table.invalid || !table.count ||
         table.count > SleepVoteTable::kCap) return -18;
     const auto &l = gRscLayout;
     for (uint32_t i = 0; i < table.count; ++i) {
         for (uint32_t wake = 0; wake < 2; ++wake) {
-            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (i / kPerSet);
-            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (i % kPerSet);
+            const unsigned slot=commandSlot(i,table.count,wake);
+            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (slot / kPerSet);
+            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (slot % kPerSet);
             if (rd32(gRscVa, cmd + l.cmd_msgid) != (kMsgWrite | (wake ? kMsgAnswer : 0u)) ||
                 rd32(gRscVa, cmd + l.cmd_addr) != table.v[i].addr ||
                 rd32(gRscVa, cmd + l.cmd_data) != (wake ? gArmedWake.value[i] : table.v[i].sleepVal))
@@ -1425,7 +1452,21 @@ int tcsSetsWrite() {
     const auto &table = rpmhTemplate(gCycle.tier);
     const int rc = snapshotWakeVotes(table, gArmedWake);
     if (rc) return rc;
-    if (gCycle.experiment) {
+    if (extended(gCycle.experiment)) {
+        if (gRscLayout.cmd_stride!=24 || table.count!=(gCycle.experiment==5 ? 14u :
+                gCycle.experiment==4 ? 9u : 8u)) return -18;
+        for (unsigned i=0;i<table.count;++i) {
+            const auto &v=table.v[i];
+            if ((gCycle.rscClear&(1u<<i)) ||
+                !TbExp::samePayload(v.addr,gArmedWake.value[i],v.wakeVal)) {
+                gCycle.expError=ActiveConflict;
+                return -18;
+            }
+            // ACTIVE may have been committed alone. Only use this table's
+            // group boundaries after checking all payload bits.
+            gArmedWake.value[i]=v.wakeVal;
+        }
+    } else if (gCycle.experiment) {
         // No foreign clear or conflicting ACTIVE level may replace the
         // independently checked WAKE values. Do not edit ACTIVE itself.
         for (unsigned i=3;i<table.count;++i) {
@@ -1442,14 +1483,26 @@ int tcsSetsWrite() {
         gWaitSaved[t-kSleepSet]=rd32(gRscVa,at+l.wait_for_cmpl);
         if (gWaitSaved[t-kSleepSet] >> kPerSet) return -16;
     }
+    if (gCycle.experiment==5) {
+        SleepVoteTable confirm{};
+        MaskedRsc io;
+        auto &p=gCycle.wakeProof;
+        if (!TbExp::confirmPlan(confirm,5,gCycle.expVotes) ||
+            (p.rc=TbRscWake::replay(io,l,confirm,p.preflight,p))!=0) {
+            if (p.cleanup) gCycle.undo|=LpmVotes;
+            gCycle.expError=ActiveProof;
+            return -21;
+        }
+    }
     gCycle.tables=true;
     for (uint32_t t = kSleepSet; t < kWakeSet + kSetsEach; ++t) {
         wr32(gRscVa, kRscTcs + l.tcs_stride * t + l.wait_for_cmpl, 0u);
     }
     for (uint32_t i = 0u; i < table.count; ++i) {
         for (uint32_t wake = 0u; wake < 2u; ++wake) {
-            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (i / kPerSet);
-            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (i % kPerSet);
+            const unsigned slot=commandSlot(i,table.count,wake);
+            const uint32_t tcs = (wake ? kWakeSet : kSleepSet) + (slot / kPerSet);
+            const uint32_t cmd = kRscTcs + l.tcs_stride * tcs + l.cmd_stride * (slot % kPerSet);
             wr32(gRscVa, cmd + l.cmd_msgid, kMsgWrite | (wake ? kMsgAnswer : 0u));
             wr32(gRscVa, cmd + l.cmd_addr, table.v[i].addr);
             wr32(gRscVa, cmd + l.cmd_data, wake ? gArmedWake.value[i] : table.v[i].sleepVal);
@@ -1461,8 +1514,14 @@ int tcsSetsWrite() {
     for (uint32_t t = 0u; t < kSetsEach; ++t) {
         const uint32_t mask = tcsMask(table.count, t);
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.wait_for_cmpl, mask);
+        const auto w=kRscTcs+l.tcs_stride*(kWakeSet+t);
+        if (extended(gCycle.experiment)) {
+            wr32(gRscVa,w+l.cmd_enable,mask);
+            if (rd32(gRscVa,w+l.wait_for_cmpl)!=mask || rd32(gRscVa,w+l.cmd_enable)!=mask) return -17;
+        }
         wr32(gRscVa, kRscTcs + l.tcs_stride * (kSleepSet + t) + l.cmd_enable, mask);
-        wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.cmd_enable, mask);
+        if (!extended(gCycle.experiment))
+            wr32(gRscVa, kRscTcs + l.tcs_stride * (kWakeSet + t) + l.cmd_enable, mask);
     }
     if (const int error = rpmhVerifyArmed()) return error;
 #ifdef TB710FU_RPMH_TRACE
@@ -1560,6 +1619,9 @@ int recoveryFaults() {
            (gpuPoisoned() ? 8 : 0);
 }
 
+static bool wifiDrillBusy() {
+    return tb710fu_wifi_b_busy && tb710fu_wifi_b_busy()!=0;
+}
 enum class Control { Trial, Depth, Timer };
 int editTrial(struct sysctl_oid *oid, struct sysctl_req *req, Control which) {
     const unsigned epoch=nextNotice(), prior=pending(epoch), policy=defaultDepth();
@@ -1572,7 +1634,7 @@ int editTrial(struct sysctl_oid *oid, struct sysctl_req *req, Control which) {
     if (!guard.lock) return ENODEV;
     LpmExclusive edit;
     if (!edit.owns || epoch!=nextNotice() || prior!=pending(epoch) || policy!=defaultDepth() ||
-        (gBClaim && (prior || val))) return EBUSY;
+        (gBClaim && (prior || val)) || (val && wifiDrillBusy())) return EBUSY;
     if (which == Control::Depth) {
         if (val > 3) return EINVAL;
         if (prior && val) return EBUSY;
@@ -1670,8 +1732,13 @@ static void settleDevices() {
 static bool qualified(unsigned parts) {
     return parts && (proofs.singles&unitMask(parts))==unitMask(parts);
 }
+static bool busAllowed(unsigned level) {
+    if (level<=1) return true;
+    return level<=3 && (proofs.singles&unitMask((level-1u)*WifiB)) &&
+        tb710fu_wifi_b_qualified && tb710fu_wifi_b_qualified(level)==1;
+}
 static bool devicePolicy(unsigned code,unsigned parts,unsigned grade) {
-    if (!parts || parts>15 || grade>3 || (code!=300060 && code!=301800) ||
+    if (!parts || parts>15 || grade>kMm1Preview || (code!=300060 && code!=301800) ||
         defaultDepth()!=3 || gSleepRpmhMode!=1 || gSleepUfsMode!=2 ||
         gSleepWakeIrq!=1 || !gPmicArmed || gPmicStorm || gPoison || recoveryFaults() ||
         !tb710fu_lpm_cover_open() || !(history.passed&1)) return false;
@@ -1681,7 +1748,7 @@ static bool devicePolicy(unsigned code,unsigned parts,unsigned grade) {
                           !tb710fu_a750_oob_finish)) return false;
     const unsigned b=wifiLevel(parts);
     if (b && (!tb710fu_wifi_b_ready || !tb710fu_wifi_b_result)) return false;
-    if (b>1) return false; // B2 recovery failed on PL389. No PME/L2 or PHY trials.
+    if (!busAllowed(b)) return false;
     if ((!singleDevice(parts) || grade) && !qualified(parts)) return false;
     return code==300060 || (proofs.lastSeq && proofs.lastCode==parts && proofs.lastGrade==grade);
 }
@@ -1735,9 +1802,32 @@ static int slumberTestSysctl(struct sysctl_oid *oid,void *,int,struct sysctl_req
     LpmExclusive edit;
     if (!edit.owns || epoch!=nextNotice() || gBClaim ||
         __atomic_load_n(&gTicket,__ATOMIC_ACQUIRE)) return EBUSY;
-    if (value && (!checkRestart() || gPoison || recoveryFaults() ||
+    if (value && (wifiDrillBusy() || !checkRestart() || gPoison || recoveryFaults() ||
                   !tb710fu_lpm_cover_open())) return EBUSY;
     return tb710fu_a750_slumber_test(unsigned(value))==1 ? 0 : EBUSY;
+}
+
+// Awake PCIe drills never consume a PM ticket. Use the same edit lock as
+// awake GPU tests. A successful drill cannot mint a sleep receipt.
+static int wifiTestSysctl(struct sysctl_oid *oid,void *,int,struct sysctl_req *req) {
+    const unsigned epoch=nextNotice();
+    int value=0;
+    const int err=sysctl_handle_int(oid,&value,0,req);
+    if (err || !req->newptr) return err;
+    if (value<0 || value>4) return EINVAL;
+    if (!tb710fu_wifi_b_test || !tb710fu_wifi_b_busy || !tb710fu_a750_slumber_busy) return ENODEV;
+    ControlLock guard;
+    if (!guard.lock) return ENODEV;
+    LpmExclusive edit;
+    if (!edit.owns || epoch!=nextNotice()) return EBUSY;
+    if (value) {
+        if (gBClaim || gGpuMode || gDevices || gExperiment || gPoison || !checkRestart() ||
+            __atomic_load_n(&gTicket,__ATOMIC_ACQUIRE) || tb710fu_a750_slumber_busy() ||
+            wifiDrillBusy() || recoveryFaults() || !tb710fu_lpm_cover_open()) return EBUSY;
+        settleDevices();
+        if (!(proofs.singles&unitMask((value<3 ? 1u : 2u)*WifiB))) return EBUSY;
+    }
+    return tb710fu_wifi_b_test(unsigned(value))==1 ? 0 : EBUSY;
 }
 
 static int slumberStatusSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) {
@@ -1754,7 +1844,7 @@ static int slumberStatusSysctl(struct sysctl_oid *,void *,int,struct sysctl_req 
 // A2 and A3 are separate from the PL389 A1 bit. Their proof is a boot-local
 // sequence of awake tests, not an A1 receipt or a previous RPMh grade.
 static bool slumberPolicy(unsigned code,unsigned parts,unsigned mode) {
-    return mode && mode<=2 && !(parts&GpuA) && wifiLevel(parts)<=1 &&
+    return mode && mode<=2 && !(parts&GpuA) && busAllowed(wifiLevel(parts)) &&
         (code==300060 || code==301800) && defaultDepth()==3 &&
         gSleepRpmhMode==1 && gSleepUfsMode==2 && gSleepWakeIrq==1 &&
         gPmicArmed && !gPmicStorm && !gPoison && !recoveryFaults() &&
@@ -1822,11 +1912,28 @@ extern "C" unsigned tb710fu_lpm_b_request(unsigned *seq) {
     return wifiLevel(gDevices);
 }
 
+// Fresh, same-profile proof. Never infer an extended test from a previous
+// boot or from an armed but unexecuted selector. Preview is a distinct
+// operation: setting 4 always means nine votes.
+static bool extendedProof(unsigned code,unsigned level,unsigned parts,unsigned mode) {
+    const auto &c=gCycle;
+    if (!extended(level) || (code!=300060 && code!=301800) ||
+        !c.seq || !c.ok || c.veto || c.undo || c.expError || c.deviceError ||
+        !c.applied || c.seconds!=60 || c.devices!=parts || c.gpuMode!=mode) return false;
+    const unsigned previous=code==301800 ? level :
+        level==5 ? 4u : level==4 ? kMm1Preview : 3u;
+    if (c.experiment!=previous && c.experiment!=level) return false;
+    if (parts || mode) return proofs.lastSeq==c.seq && proofs.lastGrade==c.experiment &&
+        proofs.lastCode==parts && proofs.lastGpu==mode;
+    return (history.passed&(1u<<c.experiment))!=0;
+}
+
 bool experimentPolicy(unsigned code,unsigned grade,unsigned parts=0) {
     if (parts) return devicePolicy(code,parts,grade);
     return code/kUnit==3 && defaultDepth()==3 && gSleepRpmhMode==1 && gSleepUfsMode==2 &&
            gSleepWakeIrq==1 && gPmicArmed && !gPmicStorm && !gPoison && !recoveryFaults() &&
-           tb710fu_lpm_cover_open() && history.allow(grade,code%kUnit);
+           tb710fu_lpm_cover_open() && (extended(grade) ?
+            (code==300060 || code==301800) : history.allow(grade,code%kUnit));
 }
 
 constexpr uint64_t kConsentTicks=15ull*19200000ull;
@@ -1835,7 +1942,8 @@ bool confirmed() {
 }
 
 void reviewDelayed();
-int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *req) {
+int expSysctl(struct sysctl_oid *oid, void *, int control, struct sysctl_req *req) {
+    const bool confirm=control==1, preview=control==2;
     unsigned epoch, prior, selected, parts, mode;
     uint64_t issued;
     int value;
@@ -1846,11 +1954,12 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
         if (!view.owns) return EBUSY;
         epoch=nextNotice(); prior=pending(epoch); selected=gExperiment; parts=gDevices; mode=gGpuMode;
         issued=__atomic_load_n(&gIssued,__ATOMIC_RELAXED);
-        value=!prior ? 0 : int(confirm ? (confirmed() ? gConfirmedSeq : 0u) : selected);
+        value=!prior ? 0 : int(confirm ? (confirmed() ? gConfirmedSeq : 0u) :
+            preview ? unsigned(selected==kMm1Preview) : selected==kMm1Preview ? 0u : selected);
     }
     const int err=sysctl_handle_int(oid,&value,0,req);
     if (err || !req->newptr) return err;
-    if (value<0 || (!confirm && value>3)) return EINVAL;
+    if (value<0 || (!confirm && value>(preview ? 1 : 5))) return EINVAL;
     ControlLock guard;
     if (!guard.lock) return ENODEV;
     LpmExclusive edit;
@@ -1858,12 +1967,13 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
         parts!=gDevices || mode!=gGpuMode || gBClaim ||
         issued!=__atomic_load_n(&gIssued,__ATOMIC_RELAXED)) return EBUSY;
     if (!value) {
-        if (!confirm || gExperiment==3) gExperiment=0;
+        if (confirm ? gExperiment>=3 : !preview || gExperiment==kMm1Preview) gExperiment=0;
         gConfirmedSeq=0;
         return 0;
     }
-    const unsigned level=confirm ? 3u : unsigned(value);
-    if (parts) settleDevices();
+    const unsigned level=confirm ? (extended(gCycle.experiment) ? gCycle.experiment : 3u) :
+        preview ? kMm1Preview : unsigned(value);
+    if (parts || mode) settleDevices();
     if (level==3 && !selected && prior && !parts) reviewDelayed();
     if (selected || !experimentPolicy(prior,level,parts) || !gpuProfile(prior,parts,level,mode)) return EBUSY;
     if (confirm) {
@@ -1874,14 +1984,15 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
         const bool reviewed=parts ? (qualified(parts) && (proofs.lastSeq==gCycle.seq ||
             (prior==301800 && proofs.baselineAfter==gCycle.seq && proofs.lastGrade==3 &&
              proofs.lastCode==parts))) :
-            (gCycle.experiment==2 || (gCycle.experiment==3 && gCycle.seconds==60 && prior==301800));
+            (gCycle.experiment==2 || (gCycle.experiment>=3 && gCycle.applied && gCycle.seconds==60));
         if (unsigned(value)!=gCycle.seq || !reviewed || !gCycle.ok ||
             gCycle.veto || gCycle.undo || gCycle.expError || gCycle.deviceError ||
             (!parts && !gCycle.applied)) return EINVAL;
         gConfirmedAt=qtimerTicks(); gConfirmedSeq=gCycle.seq;
         return 0;
     }
-    if (level==3 && !confirmed()) return EPERM;
+    if (level>=3 && !confirmed()) return EPERM;
+    if (extended(level) && !extendedProof(prior,level,parts,mode)) return EBUSY;
     gConfirmedSeq=0;
     gExperiment=level;
     return 0;
@@ -1897,7 +2008,13 @@ void releaseGpu(Cycle &c) {
     }
 }
 void releaseExperiment(Cycle &c) {
+    if (c.expError==WakeProof) return;
     releaseGpu(c);
+    if (c.irisHeld) {
+        c.irisState=tb710fu_lpm_iris_status();
+        tb710fu_lpm_iris_release();
+        c.irisHeld=false;
+    }
     if (c.mmHeld) { tb710fu_lpm_mm_release(); c.mmHeld=false; }
 }
 
@@ -1914,6 +2031,15 @@ bool beginExperiment(Cycle &c) {
             !tb710fu_lpm_mm_hold()) return expFail(c,Multimedia);
         c.mmHeld=true;
     }
+    if (extended(c.experiment)) {
+        if (!tb710fu_lpm_iris_hold || !tb710fu_lpm_iris_idle || !tb710fu_lpm_iris_release ||
+            !tb710fu_lpm_iris_status || !tb710fu_lpm_iris_hold(c.experiment!=kMm1Preview)) {
+            if (tb710fu_lpm_iris_status) c.irisState=tb710fu_lpm_iris_status();
+            return expFail(c,Multimedia);
+        }
+        c.irisHeld=true;
+        c.irisState=tb710fu_lpm_iris_status();
+    }
     return true;
 }
 
@@ -1923,6 +2049,7 @@ bool expCheck(Cycle &c,bool frozen) {
     if (c.depth!=3 || c.tier!=1 || c.ufs!=2 || !c.armed) return expFail(c,WrongPolicy);
     if (!tb710fu_lpm_unplugged()) return expFail(c,Cable);
     if (c.experiment>=2 && (!c.mmHeld || !tb710fu_lpm_mm_idle())) return expFail(c,Multimedia);
+    if (extended(c.experiment) && (!c.irisHeld || !tb710fu_lpm_iris_idle())) return expFail(c,Multimedia);
     if (!frozen) return true;
     if (!gUfsState.parked || gUfsParkRc || !(c.ready&AdspRest)) return expFail(c,Hardware);
     const unsigned current=subsAwakeMask();
@@ -1930,7 +2057,7 @@ bool expCheck(Cycle &c,bool frozen) {
     TbExp::Votes live{};
     if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&live) || !(c.expVotes==live))
         return expFail(c,Provenance);
-    if (c.experiment==3) {
+    if (c.experiment>=3) {
         unsigned cx=0,mx=0;
         // A2/A3 retain the worker's submission gate across the entire
         // masked interval. Never reacquire GPU_SET from a powered-off GMU.
@@ -1947,7 +2074,7 @@ bool expCheck(Cycle &c,bool frozen) {
 bool freezeExperiment(Cycle &c) {
     if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&c.expVotes) ||
         !TbExp::extend(experimentTable,gDdrTable,c.experiment,c.expVotes)) return expFail(c,Provenance);
-    if (c.experiment==3 && !c.gpuMode && !c.gpuHeld) {
+    if (c.experiment>=3 && !c.gpuMode && !c.gpuHeld) {
         if (!tb710fu_a750_exp_seal(c.seq)) return expFail(c,GpuSeal);
         c.gpuHeld=true;
     }
@@ -2071,7 +2198,7 @@ void takeTrial(unsigned epoch,bool restarted=true) {
         }
         if (c.experiment) c.required|=StorageParked|AdspRest;
         if (gPoison) stop(LpmPoison);
-        else if (!restarted) stop(LpmCohort);
+        else if (!restarted || wifiDrillBusy()) stop(LpmCohort);
         else if (const unsigned veto=driverVeto(c.prepared,false)) stop(veto);
         else if (!gPmicArmed || gPmicStorm || gSleepWakeIrq!=1) stop(LpmRoute);
         else if ((c.required&StorageParked) && !c.ufs) stop(LpmPark);
@@ -2641,8 +2768,27 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ddr_raw,
 
 // No device I/O or state promotion on read. Module-specific records carry
 // their own sequence, so a retained record never serves as a new ACK.
+static int wakeProofStatus(struct sysctl_oid *,void *,int,struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    ControlLock guard;
+    if (!guard.lock || __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)!=LpmIdle) return EBUSY;
+    const auto &c=gCycle;
+    const auto &p=c.wakeProof;
+    char buf[768];
+    int n=snprintf(buf,sizeof(buf),
+        "v=1 seq=%u grade=%u mask=%u baseline=%u issued=%u completed=%u fresh=%u"
+        " preflight=%u repair=%u restored=%u rc=%d checks=%u sends=%u cleanup=%u irq=%u slot=%u raw=%u"
+        " iris=%u notice_at=%llu notice_done=%llu priority_at=%llu",
+        c.seq,c.experiment,p.mask,p.baseline,p.issued,p.completed,p.fresh,
+        p.preflight,p.repair,p.restored,p.rc,p.sample,p.attempts,p.cleanup,p.irq,p.slot,p.raw,
+        c.irisState,(unsigned long long)c.noticeStart,(unsigned long long)c.noticeDone,
+        (unsigned long long)PrepareNotice::stamp(c.noticeStart,c.maskedAt));
+    if (n<=0 || unsigned(n)>=sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req,buf,unsigned(n)+1);
+}
+
 static int partsStatus(struct sysctl_oid *,void *,int part,struct sysctl_req *req) {
-    char buf[640]{};
+    char buf[2048]{};
     int n=0;
     if (!part) {
         ControlLock guard;
@@ -2675,10 +2821,14 @@ static int partsStatus(struct sysctl_oid *,void *,int part,struct sysctl_req *re
     if (n<0 || unsigned(n)>=sizeof(buf)) return EINVAL;
     return SYSCTL_OUT(req,buf,unsigned(n)+1);
 }
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_wake_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, wakeProofStatus, "A", "Last RSC WAKE proof and PM callback times");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_c_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, UsbC, deviceSysctl, "I", "One unplugged USB2 PHY park");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_b_test,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, wifiTestSysctl, "I", "Awake PCIe0 drill 1/2 B2 normal/cancel, 3/4 B3 normal/cancel");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_b_once,
-    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, WifiB, deviceSysctl, "I", "One WCN PCIe0 D3hot park (B1 only)");
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, WifiB, deviceSysctl, "I", "One WCN PCIe0 park 1 D3hot, 2 controller, 3 PHY");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_a_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, GpuA, deviceSysctl, "I", "One reversible GPU_SET release");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_devices,
@@ -2698,10 +2848,13 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_gpu_mode,
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_once,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    nullptr, 0, expSysctl, "I", "One pending E3 experiment: 0 off, 1 XO, 2 +MM0, 3 +CX/MX");
+    nullptr, 0, expSysctl, "I", "One pending E3 experiment: 0 off, 1 XO, 2 +MM0, 3 +CX/MX, 4 +MM1/MXC, 5 +NoC");
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_mm1_once,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 2, expSysctl, "I", "One MM1-only addition to level 3 (eight votes)");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_exp_confirm,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    nullptr, 1, expSysctl, "I", "Separate attended level-3 confirmation for this trial only");
+    nullptr, 1, expSysctl, "I", "Separate attended level 3-5 confirmation for this trial only");
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_trial,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, trialSysctl, "I", "One timed trial: depth*100000 + seconds, 0 cancels, expires after 60 s");
@@ -2803,6 +2956,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     proofs.pendingSeq=0;
     const unsigned seq=c.seq+1;
     c={};
+    c.noticeStart=qtimerTicks();
     c.seq=seq; c.tier=gSleepRpmhMode; c.ufs=gSleepUfsMode;
 #ifdef TB710FU_RPMH_TRACE
     tb710fu_rpmh_prepare(seq);
@@ -2863,12 +3017,25 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     prepare.hand(LpmPrepared);
 }
 
+// Returning from the board notifier is not an ACK from WindowServer.
+extern "C" void tb710fu_lpm_notice_done(void) {
+    if (__atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmPrepared && !gCycle.noticeDone)
+        gCycle.noticeDone=qtimerTicks();
+}
+
 // Idempotent restore in the masked owner. An unsuccessful restore prevents
 // any later deep attempt during this boot, including through runtime knobs.
 static int unwindMasked() {
     auto &c=gCycle;
     if (c.tables) {
         const auto &l=gRscLayout;
+        MaskedRsc io;
+        auto &p=c.wakeProof;
+        // A cancelled booking did not launch the sequencer. A fallback
+        // after an earlier inline return still has to restore the bus.
+        const bool verify=extended(c.experiment) && c.calls && !p.restored;
+        if (verify && c.applied && gArmedWake.seq==c.seq &&
+            TbRscWake::automatic(io,l,p,experimentTable,c.calls)) p.restored=1;
         bool bad=false;
         for (unsigned n=0;n<2;++n) {
             tcsSetsOff();
@@ -2887,7 +3054,23 @@ static int unwindMasked() {
         if (bad) c.undo |= LpmVotes;
         c.tables=bad;
         gVotesActive=0;
+        if (verify && !p.restored) {
+            // Snapshot before disabling WAKE, then repair from immutable
+            // RAM, never from a register that failed a readback.
+            for (unsigned retry=0;retry<2 && !p.cleanup;++retry) {
+                p.rc=TbRscWake::replay(io,l,experimentTable,p.repair,p);
+                if (!p.rc) { p.restored=2; break; }
+            }
+            if (!p.restored) {
+                c.expError=WakeProof;
+                c.undo|=LpmVotes;
+                gPoison|=LpmVotes;
+                stop(LpmTcs);
+                return 1; // fail closed, no root disk or client access
+            }
+        }
     }
+    if (c.expError==WakeProof) return 1;
     if (c.deadline) {
         wr32(gRscVa,kRscCtlDataLo,c.lo);
         wr32(gRscVa,kRscCtlDataHi,c.hi);
@@ -2991,6 +3174,10 @@ extern "C" int tb710fu_lpm_entry_ok(void) {
         }
     }
     if (c.ok) (void)wakeReady(c);
+    if (c.ok && extended(c.experiment)) {
+        MaskedRsc io;
+        TbRscWake::sample(io,gRscLayout,c.wakeProof,experimentTable.count,true);
+    }
     if (c.ok && c.checks==1) Journal::publish(Journal::Allowed);
     else Journal::publish(c.checks==1 ? Journal::Entry : Journal::Allowed,true);
     return c.ok;
@@ -3158,6 +3345,12 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     if (c.undo) {
         c.ok=false;
         Journal::publish(Journal::RestoreFailed);
+        // Only reachable AFTER an extended trial actually dispatched and
+        // both WAKE evidence and bounded ACTIVE recovery failed. It is
+        // unsafe to let other CPUs issue DMA to an unpowered root path.
+        if (c.expError==WakeProof)
+            panic("TB710FU WAKE unresolved seq=%u grade=%u fresh=%x repair=%x rc=%d",
+                  c.seq,c.experiment,c.wakeProof.fresh,c.wakeProof.repair,c.wakeProof.rc);
     }
     readSocModes(gAfter);
     gHaveDelta=gStatsVa!=nullptr;
@@ -3198,6 +3391,10 @@ static void recordExperiment(const Cycle &c) {
         proofs.baselineAfter=(ok && proofs.lastSeq && proofs.lastSeq+1u==c.seq) ? c.seq : 0;
         return;
     }
+    if (extended(level)) {
+        history.record(level,ok,false,false);
+        return;
+    }
     if (!ok) { history.record(level,false,false,false); return; }
     const auto &s=Journal::statsCycle;
     bool flat=true, growth=false;
@@ -3231,7 +3428,7 @@ static void complete(bool fromPM,bool cancelled) {
         if (!fromPM) return;
         // Only WillNotSleep can cancel an unconsumed reservation. A late
         // HasPoweredOn may follow key-worker completion and a new booking.
-        if (cancelled && (gBClaim || gGpuMode) &&
+        if (cancelled && (gBClaim || gGpuMode || gDevices || gExperiment || gConfirmedSeq) &&
             __atomic_load_n(&gPhase,__ATOMIC_ACQUIRE)==LpmIdle) {
             stage(0,nextNotice());
             return;

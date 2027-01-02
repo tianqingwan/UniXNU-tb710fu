@@ -35,6 +35,9 @@ IOLock *tb710fu_rpmh_tcs2_lock(void);
 IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
 uint32_t tb710fu_rpmh_irq_update(uintptr_t, uint32_t, uint32_t);
 int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
+int tb710fu_adsp_smem_peek(uint16_t,uint16_t,uint32_t *,uint32_t) __attribute__((weak_import));
+int tb710fu_lpm_mm_mxc_prepare(void) __attribute__((weak_import));
+bool tb710fu_iris_media_idle_locked(void);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 int vt_paravirt_attach(void) __attribute__((weak_import));
@@ -198,6 +201,11 @@ struct Video {
     uint64_t suspendAt, recoveryAt;
     uint32_t workPending;
 } v;
+
+// The reservation survives dropping v.lock for system sleep. No mutex
+// is owned across a PM callback or taken in the masked admission check.
+unsigned irisFrozen, irisEvidence;
+bool irisHeld() { return __atomic_load_n(&irisFrozen,__ATOMIC_ACQUIRE)!=0; }
 
 uint32_t vpuRead(void *, uint32_t offset) { return rd(v.vpu, offset); }
 void vpuWrite(void *, uint32_t offset, uint32_t value) { wr(v.vpu, offset, value); }
@@ -514,7 +522,7 @@ void disableIrq(void *) { irqDepth(1); }
 void primary(void *)
 {
     irqDepth(1);
-    tb710fu_video_stats[3] = tb710fu_video_stats[3] + 1;
+    __atomic_add_fetch(&tb710fu_video_stats[3],1,__ATOMIC_RELEASE);
     __atomic_store_n(&v.irqPending, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&v.irqPending);
 }
@@ -584,8 +592,9 @@ void irqThread(void *, wait_result_t)
             __atomic_store_n(&v.irqPending, 0u, __ATOMIC_RELEASE);
         }
         IOLockLock(v.lock);
+        while (irisHeld()) IOLockSleep(v.lock,&irisFrozen,THREAD_UNINT);
         const bool enable = qcom_iris_core_thread(&v.core);
-        tb710fu_video_stats[4] = tb710fu_video_stats[4] + 1;
+        __atomic_add_fetch(&tb710fu_video_stats[4],1,__ATOMIC_RELEASE);
         note();
         IOLockUnlock(v.lock);
         if (enable) irqDepth(-1);
@@ -597,6 +606,7 @@ void workThread(void *, wait_result_t)
     thread_set_thread_name(current_thread(), "tb710fu-iris33-work");
     for (;;) {
         IOLockLock(v.lock);
+        while (irisHeld()) IOLockSleep(v.lock,&irisFrozen,THREAD_UNINT);
         const uint64_t now = nowMs();
         if (v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
@@ -777,7 +787,9 @@ void probeWorker(void *, wait_result_t)
 }
 }  // namespace
 
-bool QcomIrisDeviceReady(void) { return __atomic_load_n(&v.ready, __ATOMIC_ACQUIRE); }
+#include "IrisSleep.inc"
+
+bool QcomIrisDeviceReady(void) { return __atomic_load_n(&v.ready, __ATOMIC_ACQUIRE) && !irisHeld(); }
 IOLock *QcomIrisDeviceLock(void) { return v.lock; }
 struct qcom_iris_core *QcomIrisDeviceCore(void) { return QcomIrisDeviceReady() ? &v.core : nullptr; }
 

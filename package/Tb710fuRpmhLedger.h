@@ -5,8 +5,8 @@
 #include "Tb710fuA750/QcomRpmh.h"
 #include <string.h>
 
-// Observations only. Nothing in this file programs an RSC or participates in
-// the decision to enter sleep. All grouping/formatting is deferred to readers.
+// Snapshots only. No RSC writes. The experimental planner consumes the
+// frozen typed catalog and ledger. Formatting remains deferred to readers.
 namespace TbRpmh {
 constexpr unsigned MaxRows=64, MaxCatalog=256, MaxPlan=32, MaxSlots=48;
 constexpr unsigned Unknown=256;
@@ -18,7 +18,8 @@ constexpr Watched Watch[]={
     {"MC4",5,false},{"SH5",5,false},{"cx.lvl",3,false},{"mx.lvl",3,false},
     {"xo.lvl",3,false},{"mxc.lvl",3,false},{"mmcx.lvl",3,false},{"MC0",5,false},
     {"SH0",5,false},{"ACV",5,true},{"CN0",5,true},{"SN2",5,false},
-    {"MM0",5,false},{"MM1",5,true},{"ldob15",4,false},{"ldoi3",4,false}
+    {"MM0",5,false},{"MM1",5,true},{"ldob15",4,false},{"ldoi3",4,false},
+    {"SH1",5,true},{"SN0",5,false},{"QUP1",5,false}
 };
 constexpr unsigned Targets=sizeof(Watch)/sizeof(*Watch);
 enum Match : unsigned { Missing, Unique, Alias, BadName, BadAux, Incomplete };

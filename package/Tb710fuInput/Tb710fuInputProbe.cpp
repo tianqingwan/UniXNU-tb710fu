@@ -82,6 +82,7 @@ extern "C" void tb710fu_audio_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_init_boot(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_notice_done(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_devices_finish(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
@@ -4643,6 +4644,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         TB710FU_LOG("standby: system will sleep (entries=%u cover=%d)\n",
                     armcpu_sleep_stats.entries,
                     (int)__atomic_load_n(&gCoverClosed, __ATOMIC_RELAXED));
+        if (tb710fu_lpm_notice_done) tb710fu_lpm_notice_done();
     } else if (message == kIOMessageSystemWillNotSleep) {
         __atomic_store_n(&gSleepDrain.pending, 0u, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gStandbyCancelled, 1u, __ATOMIC_RELAXED);

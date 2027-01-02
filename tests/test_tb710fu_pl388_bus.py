@@ -314,7 +314,7 @@ int main(){
         code = r"""
 #include <cstdint>
 #include <cassert>
-struct { bool streamThreadExited=true; int stopRc=0; } gCam;
+struct { bool streamThreadExited=true,subsysMapped=true,clocksInit=true; int stopRc=0; } gCam;
 """ + part(cam, "enum : uint32_t { MmFree", "enum : uint32_t { kCameraIdle") + \
             part(cam, 'extern "C" void tb710fu_lpm_mm_release(', 'extern "C" void tb710fu_camera_start(') + r"""
 int main(){
@@ -334,7 +334,9 @@ int main(){
     assert(!tb710fu_lpm_mm_hold()); gCam.streamThreadExited=true;
     gCam.stopRc=1; assert(!tb710fu_lpm_mm_hold()); gCam.stopRc=0;
     gMmStopped=false; assert(!tb710fu_lpm_mm_hold());
-    gMmStopped=true; assert(tb710fu_lpm_mm_hold()); tb710fu_lpm_mm_release();
+    gMmStopped=true; assert(tb710fu_lpm_mm_hold());
+    assert(tb710fu_lpm_mm_mxc_prepare() && !gCam.clocksInit);
+    tb710fu_lpm_mm_release(); assert(!tb710fu_lpm_mm_mxc_prepare());
 }
 """
         replay(code)

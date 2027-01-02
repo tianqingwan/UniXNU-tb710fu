@@ -1747,6 +1747,16 @@ extern "C" int tb710fu_lpm_mm_hold(void)
     return 0;
 }
 
+// Called in the schedulable prepare pass with MmSleep held. The camera
+// owns these settings until the last vfe/CSI stop has completed. A lost
+// MXC rail must not let the next open reuse a stale CAMCC/CCI setup.
+extern "C" int tb710fu_lpm_mm_mxc_prepare(void)
+{
+    if (!tb710fu_lpm_mm_idle() || !gCam.subsysMapped) return 0;
+    gCam.clocksInit = false;
+    return 1;
+}
+
 extern "C" void tb710fu_camera_start(void)
 {
     if (!ensureCameraLock()) { gCam.err = ENOMEM; return; }

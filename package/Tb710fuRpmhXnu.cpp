@@ -271,7 +271,8 @@ extern "C" void tb710fu_rpmh_complete(unsigned seq, unsigned veto, unsigned undo
 // Non-blocking, also used by the final boot-core check.
 extern "C" int tb710fu_rpmh_exp_votes(unsigned seq,unsigned level,TbExp::Votes *out) {
     if (!out || __atomic_load_n(&catalogState,__ATOMIC_ACQUIRE)!=2) return 0;
+    const First *boot=level==5 && __atomic_load_n(&firstState,__ATOMIC_ACQUIRE)==2 ? &initial : nullptr;
     Access guard(false);
     return guard.ok && !__atomic_load_n(&missed,__ATOMIC_ACQUIRE) &&
-           TbExp::snapshot(catalog,book,extra,seq,level,*out);
+           TbExp::snapshot(catalog,book,extra,seq,level,*out,boot);
 }

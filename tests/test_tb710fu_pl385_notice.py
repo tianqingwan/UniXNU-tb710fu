@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT/'package/Tb710fuWifi/Tb710fuWifiDriver.cpp').read_text()
-ACK = SOURCE[SOURCE.index('static bool wifiAckComplete('):SOURCE.index('IOReturn wifiSleepNotice(')]
+ACK = SOURCE[SOURCE.index('static bool wifiAckComplete('):SOURCE.index('static void wifiWorkerStandby(uint32_t);')]
 PROBE = SOURCE[SOURCE.index('static int wifiBootLive('):SOURCE.index('} /* namespace */')]
 
 
@@ -105,8 +105,9 @@ int main() {
 """)
 
     def test_signal_pairing(self):
-        self.assertIn('__atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);\n'
-                      '    thread_wakeup((event_t)&gSleepAck);', SOURCE)
+        self.assertIn('if (!drill) {\n'
+                      '        __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);\n'
+                      '        thread_wakeup((event_t)&gSleepAck);', SOURCE)
         self.assertIn('if (wifiWaitForAck(request)) return kIOReturnSuccess;', SOURCE)
         self.assertIn('bootCheckPending = false;\n                wifiBootCheck();', SOURCE)
         self.assertEqual(SOURCE.count('wifiBootCheck();'), 1)

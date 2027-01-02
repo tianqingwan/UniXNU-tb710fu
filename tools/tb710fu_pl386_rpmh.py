@@ -43,7 +43,10 @@ def hardware(j, registers, endpoint):
     active = [hw["a%d" % i] for i in range(3)]
     check(all(m <= 0xffff for m in active), "ACTIVE enable outside 16 slots")
     seen, clear = hw["seen"], hw["clear"]
-    if endpoint.get("experiment"):
+    grouped = (endpoint.get("experiment") or 0) > 3
+    if grouped:
+        check(not clear and not endpoint["calculated"]["commit_w"], "conflicting ACTIVE or malformed VCD")
+    elif endpoint.get("experiment"):
         check(not clear & ~7, "ACTIVE clear conflicts with experiment WAKE")
     slots = sum(bin(m).count("1") for m in active)
     matched = bin(seen | clear).count("1")
@@ -53,7 +56,7 @@ def hardware(j, registers, endpoint):
     for i, p in enumerate(plan):
         bit = 1 << i
         if seen & bcm & bit:
-            check(p["wake"] & votes.VALID and p["wake"] & votes.COMMIT,
+            check(p["wake"] & votes.VALID and (grouped or p["wake"] & votes.COMMIT),
                   "ACTIVE BCM lacks VALID or normalized COMMIT")
     masks = [(1 << min(16, max(len(plan) - start, 0))) - 1 for start in (0, 16)]
     enable = [hw["en%d" % i] for i in range(4)]
@@ -144,6 +147,8 @@ def inspect(directory, seen, boots, previous):
         check(hw["status"] == "readback_verified", "missing experiment readback")
         comparison = extended.compare(a, b, seq)
         check(comparison["status"] == "observed", "incomplete experiment receipts")
+        if "wake_proof" in comparison:
+            row["wake_proof"] = comparison["wake_proof"]
         row["notes"].remove("extended_receipts_require_pl387_compare")
         row["notes"].append("wake_matches_frozen_local_requests")
     session = after["item"]["session"]

@@ -88,7 +88,7 @@ def input_source():
     void tb710fu_cpu_sleep_cancel(){} void tb710fu_lpm_complete(bool cancelled){completed=cancelled?1:2;}
     unsigned (*tb710fu_cdc_usb_session)();
     void (*tb710fu_cdc_sleep_suspend)(), (*tb710fu_a750_sleep_prepare)(), (*tb710fu_audio_sleep_suspend)(),
-         (*tb710fu_cpu_sleep_prepare)(), (*tb710fu_lpm_before_sleep)(), (*tb710fu_cdc_sleep_resume)(),
+         (*tb710fu_cpu_sleep_prepare)(), (*tb710fu_lpm_before_sleep)(), (*tb710fu_lpm_notice_done)(), (*tb710fu_cdc_sleep_resume)(),
          (*tb710fu_a750_sleep_resume)(), (*tb710fu_audio_sleep_resume)(), (*tb710fu_cpu_sleep_resume)();
     extern "C" int tb710fu_lpm_cover_open(void);
     """

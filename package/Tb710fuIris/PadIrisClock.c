@@ -208,10 +208,12 @@ static bool gdsc_poll(const struct pad_iris_clock_io *io, uint32_t gdscr, bool o
 {
     const uint32_t bit = on ? GDSC_POWER_UP_COMPLETE : GDSC_POWER_DOWN_COMPLETE;
     for (unsigned i = 0; i < GDSC_POLL_US; ++i) {
-        if (rd(io, PadIrisVideoCc, gdscr + GDSC_CFG) & bit) return true;
+        const uint32_t cfg = rd(io, PadIrisVideoCc, gdscr + GDSC_CFG);
+        if ((on || cfg != UINT32_MAX) && (cfg & bit)) return true;
         io->delay_us(io->context, 1);
     }
-    return (rd(io, PadIrisVideoCc, gdscr + GDSC_CFG) & bit) != 0;
+    const uint32_t cfg = rd(io, PadIrisVideoCc, gdscr + GDSC_CFG);
+    return (on || cfg != UINT32_MAX) && (cfg & bit);
 }
 /* gdsc_enable: collapse bit cleared, power-up polled, 1 us before clocks, flip-flop retention on (RETAIN_FF_ENABLE). */
 static bool gdsc_on(const struct pad_iris_clock_io *io, uint32_t gdscr)
@@ -255,6 +257,7 @@ bool pad_iris_clock_controller_on(const struct pad_iris_clock_io *io, struct pad
 {
     if (!io || !s || !s->configured) return false;
     if (s->controller_on) return true;
+    s->controller_off_done = false;
     if (!gdsc_on(io, Mvs0cGdscr)) return fail(s, PadIrisVideoStepMvs0cGdsc, rd(io, PadIrisVideoCc, Mvs0cGdscr + GDSC_CFG));
     update(io, PadIrisVideoGcc, GccVideoAxi0Cbcr, CBCR_ARES, CBCR_ARES);
     update(io, PadIrisVideoCc, Mvs0cCbcr, CBCR_ARES, CBCR_ARES);
@@ -275,6 +278,7 @@ bool pad_iris_clock_hardware_on(const struct pad_iris_clock_io *io, struct pad_i
 {
     if (!io || !s || !s->controller_on) return false;
     if (s->hardware_on) return true;
+    s->hardware_off_done = false;
     if (!gdsc_on(io, Mvs0Gdscr)) return fail(s, PadIrisVideoStepMvs0Gdsc, rd(io, PadIrisVideoCc, Mvs0Gdscr + GDSC_CFG));
     if (!branch(io, PadIrisVideoCc, Mvs0Cbcr, true, true, true))
         return fail(s, PadIrisVideoStepHwClock, rd(io, PadIrisVideoCc, Mvs0Cbcr));
@@ -297,7 +301,7 @@ void pad_iris_clock_hardware_off(const struct pad_iris_clock_io *io, struct pad_
     if (!io || !s || !s->hardware_on) return;
     pad_iris_clock_hardware_mode(io, s, false);
     branch(io, PadIrisVideoCc, Mvs0Cbcr, false, true, true);
-    gdsc_off(io, Mvs0Gdscr);
+    s->hardware_off_done = gdsc_off(io, Mvs0Gdscr);
     s->hardware_on = false;
 }
 
@@ -329,7 +333,7 @@ void pad_iris_clock_controller_off(const struct pad_iris_clock_io *io, struct pa
     branch(io, PadIrisVideoCc, Mvs0cCbcr, false, false, false);
     rcg_park(io, Mvs0Rcg);
     pll_disable(io, Pll0);
-    gdsc_off(io, Mvs0cGdscr);
+    s->controller_off_done = gdsc_off(io, Mvs0cGdscr);
     branch(io, PadIrisVideoGcc, GccVideoAxi0Cbcr, false, true, true);
     s->controller_on = false;
 }

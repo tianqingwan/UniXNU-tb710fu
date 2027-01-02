@@ -7,10 +7,26 @@
 // the running typed CMD-DB must independently agree with every address.
 namespace TbExp {
 constexpr uint32_t Xo=0x300d0, Mm=0x50028, Cx=0x30000, Mx=0x30010;
+constexpr uint32_t Mxc=0x300a0, Mm1=0x5002c;
+constexpr uint32_t Commit=1u<<30, Valid=1u<<29;
+constexpr uint32_t Bus[]={0x50000,0x50004,0x50068,Mm,Mm1,0x50008,0x50010,0x50018,0x50030,0x50040};
+constexpr unsigned BusCount=sizeof(Bus)/sizeof(*Bus);
+constexpr bool isBcm(uint32_t a) { return (a>>16)==5; }
+constexpr bool samePayload(uint32_t a,uint32_t x,uint32_t y) {
+    return !((x^y)&~(isBcm(a) ? Commit : 0u));
+}
 struct Votes {
     uint32_t xo, mm, cx, mx;
+    // Freeze all source words, not just the resulting SLEEP/WAKE pair.
+    // A tag of 6 is the MM1-only preview of 4. Never a further escalation.
+    uint32_t mm1, mxc, sh1, sn0, sn2, cn0, qup1, mc0, sh0, acv;
+    uint8_t vcd[BusCount];
     bool operator==(const Votes &v) const {
-        return xo==v.xo && mm==v.mm && cx==v.cx && mx==v.mx;
+        for (unsigned i=0;i<BusCount;++i) if (vcd[i]!=v.vcd[i]) return false;
+        return xo==v.xo && mm==v.mm && cx==v.cx && mx==v.mx &&
+               mm1==v.mm1 && mxc==v.mxc && sh1==v.sh1 && sn0==v.sn0 &&
+               sn2==v.sn2 && cn0==v.cn0 && qup1==v.qup1 &&
+               mc0==v.mc0 && sh0==v.sh0 && acv==v.acv;
     }
 };
 struct Progress {
@@ -25,8 +41,13 @@ struct Progress {
     // A zero MUST be a valid, comparable measurement. Do not allow a
     // later repeat to erase evidence that a lower level already worked.
     void record(unsigned grade, bool success, bool validZero, bool positive) {
-        if (grade>3) return;
+        if (grade>6) return;
         const unsigned bit=1u<<grade;
+        if (grade>3) {
+            if (success) passed|=bit;
+            else passed&=~(grade==6 ? 0x70u : grade==4 ? 0x30u : 0x20u);
+            return;
+        }
         if (positive) changed|=bit;
         if (!success) { passed&=bit-1; quiet&=bit-1; return; }
         passed|=bit;
@@ -34,7 +55,55 @@ struct Progress {
         else quiet&=~bit;
     }
 };
+// Sort complete BCM groups inside a single TCS. MM0/MM1 stay adjacent even
+// if the catalog contains additional resources in their VCD. A BCM with
+// VALID clear releases demand. The last command still needs COMMIT.
+template<class Table> bool group(Table &out,const Votes &v,unsigned start,unsigned end) {
+    constexpr unsigned capacity=16;
+    const uint32_t data[]={v.mc0,v.sh0,v.acv,v.mm,v.mm1,v.sh1,v.sn0,v.sn2,v.cn0,v.qup1};
+    unsigned order[BusCount],n=0,at=out.count;
+    if (end>BusCount || start>=end || at+end-start>capacity) return false;
+    for (unsigned i=start;i<end;++i) {
+        if (v.vcd[i]==255 || (data[i]&(0x80000000u|Valid))!=Valid ||
+            (i!=2 && !(data[i]&(Valid-1u)))) return false;
+        unsigned pos=n++;
+        while (pos && v.vcd[order[pos-1]]>v.vcd[i]) {
+            order[pos]=order[pos-1];
+            --pos;
+        }
+        order[pos]=i;
+    }
+    for (unsigned i=0;i<n;++i) {
+        const unsigned b=order[i];
+        const uint32_t tail=(i+1==n || v.vcd[b]!=v.vcd[order[i+1]]) ? Commit : 0u;
+        if (out.add(Bus[b],tail,(data[b]&~Commit)|tail)!=int(at+i)) return false;
+    }
+    return !out.invalid && out.count==at+n;
+}
+
+// Grade 5 explicitly reasserts the disabled boot remnants and USB's
+// delay-only requests. Cover the GPU's required MX floor too: camera can
+// write MX after GPU boot. This ACTIVE subset has its own VCD boundaries.
+// Its consumer must obtain a fresh acknowledged transfer before arming.
+template<class Table> bool confirmPlan(Table &out,unsigned level,const Votes &v) {
+    out.clear();
+    return level==5 && v.xo==3 && v.mx && v.mx<=15 &&
+           out.add(Xo,0,v.xo)==0 && out.add(Mx,0,v.mx)==1 &&
+           group(out,v,5,BusCount) && out.count==7;
+}
+
 template<class Table> bool extend(Table &out,const Table &base,unsigned grade,const Votes &v) {
+    if (grade==4 || grade==5 || grade==6) {
+        out.clear();
+        if (base.invalid || base.count!=3 || v.xo!=3 || !v.mx || v.mx>15 || !v.cx || v.cx>15 ||
+            v.vcd[3]!=4 || v.vcd[4]!=4 || (grade!=6 && (!v.mxc || v.mxc>15))) return false;
+        for (unsigned i=0;i<3;++i)
+            if (base.v[i].addr!=Bus[i] || base.v[i].sleepVal!=Commit) return false;
+        if (out.add(Xo,0,v.xo)!=0 || out.add(Mx,0,v.mx)!=1 || out.add(Cx,0,v.cx)!=2 ||
+            (grade!=6 && out.add(Mxc,0,v.mxc)!=3)) return false;
+        return group(out,v,0,grade==5 ? BusCount : 5u) &&
+               out.count==(grade==5 ? 14u : grade==4 ? 9u : 8u);
+    }
     if (grade<1 || grade>3 || base.invalid || base.count!=3 || v.xo!=3) return false;
     // Preserve the proven three-command prefix, including the ACV commit.
     constexpr uint32_t ddr[]={0x50000,0x50004,0x50068};

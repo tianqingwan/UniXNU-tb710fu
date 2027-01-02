@@ -11,6 +11,7 @@ from tb710fu_pl384_rpmh import check, entries, evidence, fields, hx, number
 
 WATCH = ("MC4", "SH5", "cx.lvl", "mx.lvl", "xo.lvl", "mxc.lvl", "mmcx.lvl",
          "MC0", "SH0", "ACV", "CN0", "SN2", "MM0", "MM1", "ldob15", "ldoi3")
+WATCH391 = WATCH + ("SH1", "SN0", "QUP1")
 RECEIPT = dict(gpu="irq_cmd", iris="irq_idle_cmd", irisboot="irq_idle_cmd", camera="irq_idle")
 FAIL = ("timeout", "cleanup", "refused", "invalid_irq")
 BASE = {"version", "seq", "serial", *legacy.LOSS}
@@ -23,10 +24,11 @@ def directory(obj):
     stats = {k: number(obj[k]) for k in ("db", "corrupt", "db_overflow", "bounds", "type", "alignment", "aux")}
     check(0 < stats["db"] <= 256 and stats["corrupt"] == sum(stats[x] for x in
           ("bounds", "type", "alignment", "aux")), "catalog counts")
-    check(number(obj["targets"]) == len(WATCH), "catalog target count")
+    watch = WATCH391 if number(obj["targets"]) == len(WATCH391) else WATCH
+    check(number(obj["targets"]) == len(watch), "catalog target count")
     result = {}
     incomplete = bool(stats["bounds"] or stats["db_overflow"])
-    for key, line in zip(WATCH, entries(obj, "d", len(WATCH), len(WATCH))):
+    for key, line in zip(watch, entries(obj, "d", len(watch), len(watch))):
         name, state, raw, unit, width, vcd, hits, aliases = line.split(":")
         addr = hx(raw)
         unit, width, vcd, hits, aliases = map(number, (unit, width, vcd, hits, aliases))
@@ -42,7 +44,7 @@ def directory(obj):
             check(hits == 1 and addr >> 16 == kind and addr % 4 == 0 and aliases > 0 and
                   (state == "alias") == (aliases > 1), "invalid resource identity")
             if kind == 5 and state != "alias":
-                good = bool(unit and (width or name in ("CN0", "ACV", "MM1")) and vcd < 255)
+                good = bool(unit and (width or name in ("CN0", "ACV", "MM1", "SH1")) and vcd < 255)
                 check(good == (state == "ok"), "invalid BCM metadata")
             if kind != 5:
                 check(not unit and not width and vcd == 256 and state != "bad_aux", "unexpected metadata")
@@ -119,6 +121,29 @@ def decode(raw, seq):
     return base, extra, meta, number(db["serial"])
 
 
+def proof391(raw, seq, grade, count):
+    """A read-back alone cannot prove a WAKE. Keep ACTIVE replay separate."""
+    f = fields(raw, "lpm_wake_status")
+    p = {k: number(f[k]) for k in ("v", "seq", "grade", "mask", "baseline", "issued", "completed",
+                                    "fresh", "preflight", "repair", "restored", "rc", "cleanup",
+                                    "checks", "sends")}
+    mask = (1 << count) - 1
+    check((p["v"], p["seq"], p["grade"], p["mask"]) == (1, seq, grade, mask) and
+          not p["rc"] and not p["cleanup"] and p["preflight"] == (127 if grade == 5 else 0),
+          "unverified WAKE transaction")
+    check(all(not p[k] & ~mask for k in ("baseline", "issued", "completed")) and
+          p["fresh"] == p["issued"] & p["completed"] & ~p["baseline"], "impossible WAKE masks")
+    minimum = 2 if grade == 5 else 0
+    if p["restored"] == 1:
+        check(p["fresh"] == mask and not p["repair"] and p["sends"] == minimum and
+              p["checks"] == number(fields(raw, "lpm_journal")["calls"]) > 0, "stale WAKE")
+    else:
+        check(p["restored"] == 2 and p["repair"] == mask and p["sends"] >= minimum+2,
+              "unproven ACTIVE repair")
+    p["path"] = "automatic" if p["restored"] == 1 else "active_repair"
+    return p
+
+
 def verify_wake(base, extra, db):
     """Check PL388 WAKE against this trial's frozen local requests, never live data."""
     grade = base.get("experiment")
@@ -126,6 +151,9 @@ def verify_wake(base, extra, db):
         return
     check(base["plan"] and not base["exp_error"], "failed or unapplied experiment")
     wanted = {"xo.lvl": {"usb"}, "MM0": {"camera"}, "cx.lvl": {"gpu"}, "mx.lvl": {"gpu"}}
+    if grade == 5:
+        wanted.update(SN2={"usb"}, CN0={"usb"})
+    multimedia = {}
     gpu_ticket = None
     for p in base["plan"]:
         name, addr = p["name"], p["addr"]
@@ -133,6 +161,28 @@ def verify_wake(base, extra, db):
         check(target["address"] == addr and (target["unit"], target["width"], target["vcd"]) ==
               (p["unit"], p["width"], None if p["vcd"] == 256 else p["vcd"]),
               "experiment catalog or metadata mismatch")
+        ignore = legacy.COMMIT if grade > 3 and addr >> 16 == 5 else 0
+        if grade > 3 and name in ("MM1", "mxc.lvl", "SH1", "QUP1", "SN0"):
+            owners = {r["source"]: r for book in (base, extra) for r in book["rows"].values()
+                      if r["pre"] and r["addr"] == addr}
+            if name in ("MM1", "mxc.lvl"):
+                check("camera" in owners and owners.keys() <= {"camera", "iris"} and
+                      all(r["pre"] == r["pre_checked"] and not r["suspect"] for r in owners.values()),
+                      "unverified multimedia owners")
+                latest = max((r["pre"] for r in owners.values()), key=lambda c: c["ticket"])
+                check(not (latest["word"] ^ p["wake"]) & ~ignore, "stale multimedia WAKE")
+                if name == "mxc.lvl":
+                    check(all(r["pre"]["word"] == p["wake"] for r in owners.values()), "MXC mismatch")
+                multimedia[name] = {s: r["pre"]["ticket"] for s, r in owners.items()}
+            else:
+                b = base["boot"]
+                check(b and not owners and b["drv"] == 0x30200 and
+                      not any(b[k] for k in ("preceding", "after", "invalid", "unstable")),
+                      "bad boot provenance")
+                slots = [s for s in b["slots"] if s["addr"] == addr]
+                check(len(slots) == 1 and b["controls"][slots[0]["set"]]["status"] == 1 and
+                      not (slots[0]["word"] ^ p["wake"]) & ~ignore, "unpaired boot BCM")
+            continue
         if name not in wanted:
             continue
         sources = set()
@@ -149,12 +199,15 @@ def verify_wake(base, extra, db):
                 if name == "mx.lvl" and source == "camera":
                     check(pre["word"] <= p["wake"], "MX below camera request")
                     continue
-                check(source in wanted[name] and pre["word"] == p["wake"],
+                check(source in wanted[name] and not (pre["word"] ^ p["wake"]) & ~ignore and
+                      (source != "usb" or pre["receipt"] in ("delay", "irq_idle")),
                       "experiment WAKE disagrees with frozen request")
                 if source == "gpu":
                     check(gpu_ticket in (None, pre["ticket"]), "GPU rails from different batches")
                     gpu_ticket = pre["ticket"]
         check(wanted[name] <= sources, "missing experiment WAKE request")
+    if grade in (4, 5):
+        check(multimedia["MM1"] == multimedia["mxc.lvl"], "mixed camera or Iris tickets")
 
 
 def compare(a, b, seq):
@@ -162,9 +215,12 @@ def compare(a, b, seq):
     new, after, db, _ = decode(b, seq)
     check(db0 == db and latest <= after["pre"], "catalog changed or stale baseline")
     check(old["boot"] == new["boot"], "first sample changed")
+    proof = None
     if new.get("experiment"):
         check(not any(legacy.history(old, new).values()), "experiment ledger loss")
         verify_wake(new, after, db)
+        if new["experiment"] > 3:
+            proof = proof391(b, seq, new["experiment"], len(new["plan"]))
     rows, prior = after["rows"], before["rows"]
     check(list(rows)[:len(prior)] == list(prior), "address history dropped or reordered")
     by_addr = {}
@@ -206,7 +262,8 @@ def compare(a, b, seq):
                           differs_from_checked=checked["word"] != wake if checked and wake is not None else None)
     return dict(status="incomplete" if problems or not observed else "observed", seq=seq,
                 catalog=db, extended_sources=observed, unseen_sources=sorted(set(RECEIPT)-set(observed)),
-                issues=problems, records=list(rows.values()), limits=list(LIMITS), confirmed_blocker=None)
+                issues=problems, records=list(rows.values()), limits=list(LIMITS), confirmed_blocker=None,
+                **({"wake_proof": proof} if proof else {}))
 
 
 def audit(folder):

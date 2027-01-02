@@ -1,7 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Sole writer: the DCVS kernel thread. The PM thread trades a ticket and
 // observes a frozen response. Neither ioctl/sysctl nor ArmCpu runs the sequence.
+#include "SlumberGate.h"
+static SlGate::Recorder gSlGate{};
+static uint64_t slGateTicks() {
+#if defined(__aarch64__) || defined(__arm64__)
+    uint64_t ticks;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+#else
+    return mach_absolute_time();
+#endif
+}
 struct SlResult {
+    SlGate::Trace dispatch{};
     SlGmu g{};
     SlCx x{};
     uint64_t epoch = 0;
@@ -87,6 +99,7 @@ static void slPmResume(uint64_t t) {
 
 static bool slLock(uint64_t running,SlResult &r) {
     const auto start=mach_absolute_time();
+    if (r.seq) gSlGate.begin();
     for (unsigned i=0;i<50 && slTime(start)<50000u;++i) {
         if (SlControl::get(gSlTicket)!=running || !gpuSleepHealthy(r.epoch)) return false;
         if (tb710fu_a750_publish_try_lock(r.test)) {
@@ -274,6 +287,8 @@ static void slCycle(uint64_t running, SlResult &r,unsigned &level,uint32_t &prev
             __atomic_store_n(&gGpuGate,0ull,__ATOMIC_RELEASE);
         __atomic_store_n(&gSlPause,0u,__ATOMIC_RELEASE);
         tb710fu_a750_publish_unlock();
+        if (r.seq) r.dispatch=gSlGate.finish(r.restored || !__atomic_load_n(&gSlPoisoned,__ATOMIC_ACQUIRE) ?
+                                             slGateTicks() : 0u);
     }
     OSSafeReleaseNULL(cc);
     OSSafeReleaseNULL(gcc);

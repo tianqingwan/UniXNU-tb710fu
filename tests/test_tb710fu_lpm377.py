@@ -23,6 +23,7 @@ IOLock *IOLockAlloc(){static IOLock gate{};return &gate;}
 void IOLockLock(IOLock *p){assert(!p->held);p->held=true;}
 void IOLockUnlock(IOLock *p){assert(p->held);p->held=false;}
 #define SYSCTL_PROC(...)
+#define panic(...) abort()
 struct sysctl_req { int *newptr; size_t newlen; char text[2560]; };
 struct sysctl_oid {};
 int readValue;

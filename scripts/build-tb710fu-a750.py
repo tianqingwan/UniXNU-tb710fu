@@ -61,6 +61,10 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_oob_status',
     '_tb710fu_a750_slumber_test',
     '_tb710fu_a750_slumber_status',
+    '_tb710fu_a750_slumber_busy',
+    '_tb710fu_a750_dispatch_accepted',
+    '_tb710fu_a750_dispatch_closed',
+    '_tb710fu_a750_dispatch_busy',
     '_tb710fu_a750_slumber_qualified',
     '_tb710fu_a750_slumber_prepare',
     '_tb710fu_a750_slumber_ready',
@@ -382,9 +386,17 @@ def main() -> None:
     # deferred retirement and recovery alongside ordinary command writers.
     publish_replacements['static void waitRetireIdleLocked()'] = r"""
 #include "SlumberDispatch.h"
+extern "C" void tb710fu_a750_dispatch_closed(void);
+extern "C" void tb710fu_a750_dispatch_accepted(void);
+extern "C" void tb710fu_a750_dispatch_busy(bool,bool,bool);
+static inline bool tbIsSubmit(uint32_t m) {
+    return m==NativeAdrenoMethodSubmit || m==NativeAdrenoMethodSubmitManifest ||
+           m==NativeAdrenoMethodSubmitManifestFlex;
+}
 extern "C" int tb710fu_a750_publish_try_lock(unsigned testing)
 {
     if (!g.published || !g.submit || !g.lock || !SlDispatch::close(testing!=0)) return 0;
+    if (!testing) tb710fu_a750_dispatch_closed();
     if (IOLockTryLock(g.lock)) {
         if (!g.retire_in_flight) return 1;
         IOLockUnlock(g.lock);
@@ -401,11 +413,21 @@ static void waitRetireIdleLocked()"""
     entry = '    if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {'
     publish_replacements[entry] = (
         '    SlDispatch::Guard dispatch;\n'
-        '    if (!dispatch.entered) return kIOReturnBusy;\n' + entry)
+        '    if (!dispatch.entered) {\n'
+        '        tb710fu_a750_dispatch_busy(connection && !connection->kernel_ &&\n'
+        '            isRenderServer(connection->name_,sizeof(connection->name_)),false,tbIsSubmit(method));\n'
+        '        return kIOReturnBusy;\n'
+        '    }\n' + entry)
+    accepted = '        if(is_submit || method==NativeAdrenoMethodWaitFence)\n            publishSharedStatus();'
+    publish_replacements[accepted] = (
+        '        if(is_submit && !status) tb710fu_a750_dispatch_accepted();\n' + accepted)
     mailbox = '            IOLockLock(g.lock);\n            AGXDeviceUserClient *owner=gMailboxOwner;'
     publish_replacements[mailbox] = (
         '            SlDispatch::Guard dispatch;\n'
-        '            if (!dispatch.entered) status=kIOReturnBusy;\n'
+        '            if (!dispatch.entered) {\n'
+        '                tb710fu_a750_dispatch_busy(true,true,tbIsSubmit(method));\n'
+        '                status=kIOReturnBusy;\n'
+        '            }\n'
         '            else {\n' + mailbox)
     mailbox_done = '            if(!status)memcpy(const_cast<uint32_t *>(gMailboxWords)+0x200,output,out_size);'
     publish_replacements[mailbox_done] = mailbox_done + '\n            }'
