@@ -271,7 +271,9 @@ def participation(raw, seq, r):
             expected |= 512
         if r["depth"] == 3 and r["tier"]:
             expected |= 2048
-            if r["tier"] >= 2:
+            # PL388 retains the DDR base tier and adds ADSP readiness for
+            # each optional experiment. Earlier journals have no selector.
+            if r["tier"] >= 2 or r.get("experiment"):
                 expected |= 1024
         require(required == expected and prepared == 31 and not (required & ~ready),
                 "admitted without required gates")
@@ -298,7 +300,13 @@ def guarded_cycle(raw, c, r):
     if r["depth"] and r["ufs"]:
         require(0 < g["hcs"] < MASK and g["hcs"] & 11 == 11, "UFS link not restored")
     if r["depth"] == 3 and r["wake_s"]:
-        require((r["tier"], r["ufs"], n(c, "votes")) == (1, 2, 3), "unexpected E3 vote profile")
+        grade = r.get("experiment", 0)
+        require(grade in range(4) and (not grade or r["wake_s"] in (60, 1800)) and
+                (r["tier"], r["ufs"], n(c, "votes")) == (1, 2, (3, 4, 5, 7)[grade]),
+                "unexpected E3 vote profile")
+        if "exp" in c or "exp_applied" in c or "exp_err" in c:
+            require(n(c, "exp") == grade and n(c, "exp_applied") == int(bool(grade)) and
+                    not n(c, "exp_err"), "incomplete experiment")
         require(g["irq_bits"] == 2, "RTC child missing, ambiguous or unreadable")
         require(g["arm_done"] == 1 and not g["armed_rc"] and
                 1 <= g["rtc_start"] <= g["rtc_now"] <= g["rtc_goal"]-2 and
@@ -407,6 +415,8 @@ def report(item, before=None, *, expected_kernel=None):
         r["veto"] = VETO[r["veto"]]
     if r["depth"] in range(len(STATES)):
         r["state"] = ("WFI", "C4", "D4", "E3")[r["depth"]]
+    if "exp" in c:
+        r["experiment"] = check("exp", lambda: n(c, "exp"))
     check("cohort", lambda: participation(raw, seq, r))
     check("guard", lambda: guarded_cycle(raw, c, r))
     if r["undo"] or r["blocked"] or (r["guard"] or {}).get("stage") == 8:

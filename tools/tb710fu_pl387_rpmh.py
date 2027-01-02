@@ -119,11 +119,52 @@ def decode(raw, seq):
     return base, extra, meta, number(db["serial"])
 
 
+def verify_wake(base, extra, db):
+    """Check PL388 WAKE against this trial's frozen local requests, never live data."""
+    grade = base.get("experiment")
+    if not grade:
+        return
+    check(base["plan"] and not base["exp_error"], "failed or unapplied experiment")
+    wanted = {"xo.lvl": {"usb"}, "MM0": {"camera"}, "cx.lvl": {"gpu"}, "mx.lvl": {"gpu"}}
+    gpu_ticket = None
+    for p in base["plan"]:
+        name, addr = p["name"], p["addr"]
+        target = db["targets"][name]
+        check(target["address"] == addr and (target["unit"], target["width"], target["vcd"]) ==
+              (p["unit"], p["width"], None if p["vcd"] == 256 else p["vcd"]),
+              "experiment catalog or metadata mismatch")
+        if name not in wanted:
+            continue
+        sources = set()
+        for table in (base, extra):
+            for (source, key), row in table["rows"].items():
+                pre = row["pre"]
+                if key != addr or not pre:
+                    continue
+                check(not row["suspect"] and row["name"] == name and source not in sources,
+                      "suspect or conflicting experiment request")
+                sources.add(source)
+                if source != "usb":
+                    check(pre == row.get("pre_checked"), "unchecked experiment request")
+                if name == "mx.lvl" and source == "camera":
+                    check(pre["word"] <= p["wake"], "MX below camera request")
+                    continue
+                check(source in wanted[name] and pre["word"] == p["wake"],
+                      "experiment WAKE disagrees with frozen request")
+                if source == "gpu":
+                    check(gpu_ticket in (None, pre["ticket"]), "GPU rails from different batches")
+                    gpu_ticket = pre["ticket"]
+        check(wanted[name] <= sources, "missing experiment WAKE request")
+
+
 def compare(a, b, seq):
     old, before, db0, latest = decode(a, seq - 1)
     new, after, db, _ = decode(b, seq)
     check(db0 == db and latest <= after["pre"], "catalog changed or stale baseline")
     check(old["boot"] == new["boot"], "first sample changed")
+    if new.get("experiment"):
+        check(not any(legacy.history(old, new).values()), "experiment ledger loss")
+        verify_wake(new, after, db)
     rows, prior = after["rows"], before["rows"]
     check(list(rows)[:len(prior)] == list(prior), "address history dropped or reordered")
     by_addr = {}
@@ -160,9 +201,9 @@ def compare(a, b, seq):
         target["pre_sources"] = by_addr.get(addr, []) if addr else None
         if key in ("cx.lvl", "mx.lvl"):
             checked = rows.get(("gpu", addr), {}).get("pre_checked")
-            wake = 6 if key == "cx.lvl" else 7
-            target.update(gpu_checked=checked, tier3_static_wake=wake,
-                          differs_from_static=checked["word"] != wake if checked else None)
+            wake = next((p["wake"] for p in new["plan"] if p["addr"] == addr), None)
+            target.update(gpu_checked=checked, programmed_wake=wake,
+                          differs_from_checked=checked["word"] != wake if checked and wake is not None else None)
     return dict(status="incomplete" if problems or not observed else "observed", seq=seq,
                 catalog=db, extended_sources=observed, unseen_sources=sorted(set(RECEIPT)-set(observed)),
                 issues=problems, records=list(rows.values()), limits=list(LIMITS), confirmed_blocker=None)

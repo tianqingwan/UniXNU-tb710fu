@@ -9,6 +9,7 @@ import sys
 
 import tb710fu_pl384_rpmh as votes
 import tb710fu_pl385_rpmh as prior
+import tb710fu_pl387_rpmh as extended
 from tb710fu_pl384_rpmh import check, evidence, fields, number
 
 
@@ -42,6 +43,8 @@ def hardware(j, registers, endpoint):
     active = [hw["a%d" % i] for i in range(3)]
     check(all(m <= 0xffff for m in active), "ACTIVE enable outside 16 slots")
     seen, clear = hw["seen"], hw["clear"]
+    if endpoint.get("experiment"):
+        check(not clear & ~7, "ACTIVE clear conflicts with experiment WAKE")
     slots = sum(bin(m).count("1") for m in active)
     matched = bin(seen | clear).count("1")
     bcm = sum(1 << i for i, p in enumerate(plan) if p["addr"] >> 16 == 5)
@@ -135,6 +138,14 @@ def inspect(directory, seen, boots, previous):
     check((first is None) == (final is None), "mixed journal versions")
     hardware(j0, first, old)
     hw = hardware(j1, final, new)
+    if new.get("experiment") is not None:
+        row["experiment"] = new["experiment"]
+    if new.get("experiment"):
+        check(hw["status"] == "readback_verified", "missing experiment readback")
+        comparison = extended.compare(a, b, seq)
+        check(comparison["status"] == "observed", "incomplete experiment receipts")
+        row["notes"].remove("extended_receipts_require_pl387_compare")
+        row["notes"].append("wake_matches_frozen_local_requests")
     session = after["item"]["session"]
     if session in previous:
         prev_seq, prior_regs, prior_frozen = previous[session]

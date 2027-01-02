@@ -21,6 +21,10 @@ DB = ("db", "corrupt", "db_overflow")
 DDR = ("MC0", "SH0", "ACV")
 TEMPLATES = (0x63FD4FF5, 0x63E80FA0, 0x40000000)
 COMMIT, VALID = 1 << 30, 1 << 29
+EXP_LENGTH = (3, 4, 5, 7)
+EXP_PLAN = (("MC0", 0x50000, COMMIT), ("SH0", 0x50004, COMMIT), ("ACV", 0x50068, COMMIT),
+            ("xo.lvl", 0x300d0, 0), ("MM0", 0x50028, COMMIT), ("cx.lvl", 0x30000, 0),
+            ("mx.lvl", 0x30010, 0))
 LIMITS = ("requests_are_not_merged_votes", "no_proof_of_tcs_execution",
           "other_drivers_and_firmware_not_covered", "no_power_or_blocker_attribution")
 
@@ -215,6 +219,43 @@ def boot_candidates(sample):
                 unstable=hx(sample["unstable"]), slots=slots, enabled_count=sum(s["enabled"] for s in slots))
 
 
+def experiment(raw, seq, plan, rows):
+    """PL388 extends DDR tier 1 only. Do not infer a grade from the count."""
+    cycle = fields(raw, "lpm_cycle") if "lpm_cycle" in raw else {}
+    if "exp" not in cycle:
+        check(not any(k.startswith("exp_") for k in cycle), "missing experiment selector")
+        return None, 0
+    grade = number(cycle["exp"], maximum=3)
+    error = number(cycle["exp_err"])
+    applied = number(cycle["exp_applied"], maximum=1)
+    check(number(cycle["seq"]) == seq and applied == bool(grade and plan),
+          "experiment identity or arm mismatch")
+    if not plan:  # The preceding endpoint may be a cancelled or rejected trial.
+        return grade, error
+    check(cycle["rpmh"] == "1" and number(cycle["votes"]) == len(plan) == EXP_LENGTH[grade],
+          "unexpected experiment tier or command count")
+    frozen = tuple(number(cycle["exp_"+k]) for k in ("xo", "mm", "cx", "mx"))
+    check(frozen == tuple(p["wake"] for p in plan[3:]) + (0,)*(7-len(plan)),
+          "WAKE does not match cycle snapshot")
+    for i, p in enumerate(plan):
+        check((p["name"], p["addr"], p["sleep"]) == EXP_PLAN[i], "wrong experiment command")
+        wake = p["wake"]
+        if i < 3:
+            check(wake == TEMPLATES[i] if p["source"] == "template" else
+                  wake & 0xe0000000 == COMMIT | VALID, "unexpected DDR WAKE")
+        elif i == 3:
+            usb = rows.get(("usb", p["addr"]), {})
+            pre = usb.get("pre")
+            check(wake == 3 and pre and pre["word"] == wake and usb["name"] == p["name"] and
+                  pre["receipt"] in ("delay", "irq_idle") and not usb["suspect"], "unverified XO WAKE")
+        elif i == 4:
+            check(p["vcd"] == 4 and wake & 0xe0000000 == COMMIT | VALID and
+                  wake & 0x1fffffff, "invalid MM0 WAKE")
+        else:
+            check(0 < wake <= 15, "invalid rail WAKE")
+    return grade, error
+
+
 def endpoint(raw, seq):
     trace, votes, boot = [fields(raw, "rpmh_" + k) for k in ("trace", "votes", "boot")]
     serials = []
@@ -238,7 +279,9 @@ def endpoint(raw, seq):
     calculated = recompute(plan, rows)
     for k in MASKS + STATS:
         check(calculated[k] == number(trace[k], 16 if k in MASKS else 10), "ledger mismatch " + k)
+    grade, error = experiment(raw, seq, plan, rows)
     return dict(trace=trace, rows=rows, plan=plan, calculated=calculated, serials=serials,
+                experiment=grade, exp_error=error,
                 boot=boot_candidates(boot), db={k: number(trace[k]) for k in DB},
                 loss={k: [number(obj[k]) for obj in (trace, votes, boot)] for k in LOSS},
                 pre=pre, at=at, post=post)
@@ -292,8 +335,13 @@ def describe(old, new, tier):
         notes.append("template_wake_is_not_an_observed_active_vote")
     if calc["shared_mask"] & calc["weak_mask"]:
         notes.append("historical_shared_address_with_weak_receipt")
-    if len(plan) < 3 or (tier == 1 and len(plan) != 3):
+    grade = new.get("experiment") or 0
+    if len(plan) < 3 or (tier == 1 and len(plan) != EXP_LENGTH[grade]):
         issues.append("incomplete_ddr_plan")
+    if new.get("exp_error") or (grade and tier != 1):
+        issues.append("experiment_error_or_wrong_tier")
+    if grade:
+        notes.append("extended_receipts_require_pl387_compare")
     if tuple(p["name"] for p in plan[:3]) != DDR:
         issues.append("ddr_name_or_order")
     if any(calc[k] for k in ("unknown_vcd", "split", "nonadjacent", "commit_s", "commit_w", "oversize")):
