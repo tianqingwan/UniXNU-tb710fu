@@ -256,6 +256,7 @@ int tb710fu_gop_sleep_ready() { return scanout; }
 namespace BoardTrace { void finish() {} }
 void tb710fu_cpu_sleep_cancel() {}
 void tb710fu_lpm_complete() {}
+void (*tb710fu_lpm_devices_finish)();
 void (*tb710fu_gop_sleep_suspend)() = [] {
     assert(!locked && drains == gStandbyWill && gTouchResume.parked(gTouchResume.ticket()));
     scanout = false;

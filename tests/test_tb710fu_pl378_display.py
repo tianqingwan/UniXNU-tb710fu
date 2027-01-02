@@ -80,6 +80,7 @@ def input_source():
     struct Tb710fuPenSleep {enum End {Waking,Cancelled};};
     void beginPenSleep(){} void endPenSleep(Tb710fuPenSleep::End){}
     void (*tb710fu_lpm_after_wake)();
+    void (*tb710fu_lpm_devices_finish)();
     void reportStandbyResume(bool,bool){}
     void kbd_set_sleeping(bool){} void torchPark(bool){} void torchResume(){} void tb710fu_pen_pairing_set(int){}
     void tb710fu_pen_dock_suspend(int){} void sleepDrainCdc() {} void sleepDrainBegin(){} void sleepDrainEnd(){}

@@ -14,6 +14,11 @@
 
 #define GPB_CC_CX_GDSCR          0x9108u
 #define GPB_CC_GX_GDSCR          0x905cu
+/* SM8650 gpucc-sm8650.c and gdsc.c. GX belongs to the GMU.
+ * Observe power completion in CFG, never toggle the GDSCR or clamp. */
+#define GPB_CC_GX_CFG_GDSCR      (GPB_CC_GX_GDSCR + 4u)
+#define GPB_GX_POWER_UP_COMPLETE (1u << 16)
+#define GPB_GX_POWER_DOWN_COMPLETE (1u << 15)
 #define GPB_CC_AHB_CLK           0x911cu
 #define GPB_CC_CX_GMU_CLK        0x913cu
 #define GPB_CC_CXO_CLK           0x9144u

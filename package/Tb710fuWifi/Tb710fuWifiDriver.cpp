@@ -42,6 +42,7 @@
 #include "Tb710fuWifiMhi.h"
 #include "Tb710fuWifiManifest.h"
 #include "Tb710fuWifiPcie.h"
+#include "Tb710fuWifiPciePm.h"
 #include "Tb710fuWifiRegs.h"
 #include "../Tb710fuPowerPolicy.h"
 #include "nw_abi.h"
@@ -59,6 +60,7 @@ extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 extern "C" IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
+extern "C" unsigned tb710fu_lpm_b_request(unsigned *) __attribute__((weak_import));
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* Same public layout as the other TB710FU drivers, so the merge only adds a weak call. */
@@ -118,6 +120,10 @@ static int wifi_region_preference(struct sysctl_oid *oid, void *, int, struct sy
 namespace { uint64_t pBootNs(void); }
 static uint32_t gBootCheck, gBootIssue, gBootDetail;
 static uint32_t gSleepGeneration;
+// Only the general notifier books a bus tier, before publishing the odd
+// generation. The LPM ticket is the sole owner of expiry and cancellation.
+static uint32_t gBusGeneration, gBusSeq, gBusLevel, gBusCanceled;
+static unsigned (*gBusRequest)(unsigned *);
 static uint32_t gSleepAck;
 static uint32_t gSleepArmed, gSleepTimeout, gSleepOnline, gSleepFatal;
 static int gWifiSleepMode; // persistent mode 0 or 1
@@ -144,7 +150,9 @@ struct WifiPmState {
     uint32_t request, mode, phase, steps, msi, pending, duration;
     int park, restore;
     uint32_t pre, off, on, enter_err, detail, exit_err, exit_detail;
+    uint32_t bus, seq, busSteps, busError, busUndo, pmcsr, d3, ltssm, pcs, stale;
 };
+static int (*gBusStep)(WifiPmState &, bool);
 static WifiPmState gSleepStats;
 static uint32_t gSleepVersion;
 
@@ -155,6 +163,8 @@ static void wifiPublish(const WifiPmState &s)
     SAVE(request); SAVE(mode); SAVE(phase); SAVE(steps); SAVE(msi);
     SAVE(pending); SAVE(duration); SAVE(park); SAVE(restore);
     SAVE(pre); SAVE(off); SAVE(on); SAVE(enter_err); SAVE(detail); SAVE(exit_err); SAVE(exit_detail);
+    SAVE(bus); SAVE(seq); SAVE(busSteps); SAVE(busError); SAVE(busUndo);
+    SAVE(pmcsr); SAVE(d3); SAVE(ltssm); SAVE(pcs); SAVE(stale);
 #undef SAVE
     __atomic_add_fetch(&gSleepVersion, 1u, __ATOMIC_RELEASE);
 }
@@ -167,6 +177,8 @@ static bool wifiSnapshot(WifiPmState &s)
     GET(request); GET(mode); GET(phase); GET(steps); GET(msi);
     GET(pending); GET(duration); GET(park); GET(restore);
     GET(pre); GET(off); GET(on); GET(enter_err); GET(detail); GET(exit_err); GET(exit_detail);
+    GET(bus); GET(seq); GET(busSteps); GET(busError); GET(busUndo);
+    GET(pmcsr); GET(d3); GET(ltssm); GET(pcs); GET(stale);
 #undef GET
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return version == __atomic_load_n(&gSleepVersion, __ATOMIC_RELAXED);
@@ -253,6 +265,49 @@ static int wifi_sleep_status(struct sysctl_oid *, void *, int, struct sysctl_req
         boot, boot ? gBootIssue : 0u, boot ? gBootDetail : 0u);
     if (len < 0 || size_t(len) >= sizeof(text)) return EOVERFLOW;
     return SYSCTL_OUT(req, text, size_t(len) + 1);
+}
+
+static bool wifiBusApplied(const WifiPmState &s)
+{
+    using namespace TbWifiBus;
+    unsigned mask=Mask|D3;
+    if (s.bus>=2) {
+        if (!(s.busSteps&(L2|Detect))) return false;
+        mask|=Pme|Reset;
+    }
+    if (s.bus==3) mask|=Pipe|Qmp|Ref;
+    return s.bus && s.bus<=3 && s.seq && s.mode==2 && !s.park && !s.busError &&
+           (s.busSteps&mask)==mask;
+}
+
+extern "C" int tb710fu_wifi_b_ready(unsigned seq,unsigned level)
+{
+    WifiPmState s={};
+    return wifiSnapshot(s) && s.seq==seq && s.bus==level && s.phase==2 &&
+           wifiBusApplied(s) && wifiRequestLive(s.request) && tb710fu_wifi_sleep_ready();
+}
+extern "C" int tb710fu_wifi_b_result(unsigned seq,unsigned level)
+{
+    WifiPmState s={};
+    if (!wifiSnapshot(s) || s.seq!=seq || s.bus!=level) return 0;
+    if (s.restore || s.busUndo || s.phase==5) return -1;
+    if (s.phase!=4 || !s.on ||
+        __atomic_load_n(&gBusCanceled,__ATOMIC_ACQUIRE)==s.request) return 0;
+    const unsigned mask=TbWifiBus::D0 | TbWifiBus::Restored |
+        (level>=2 ? unsigned(TbWifiBus::Trained) : 0u) |
+        (level==3 ? unsigned(TbWifiBus::PhyUp) : 0u);
+    return wifiBusApplied(s) && (s.busSteps&mask)==mask &&
+           (s.steps&NW_PM_RESTORED) ? 1 : -1;
+}
+extern "C" int tb710fu_wifi_b_status(char *dst,unsigned n)
+{
+    WifiPmState s={};
+    if (!wifiSnapshot(s)) return snprintf(dst,n,"b_busy=1");
+    return snprintf(dst,n,"b_seq=%u b_level=%u b_gen=%u b_phase=%u b_steps=%u b_error=%u "
+                    "b_undo=%u b_pm=%x b_d3=%x b_ltssm=%x b_pcs=%x b_stale=%x "
+                    "b_park=%d b_restore=%d b_on=%u b_hif=%u",
+                    s.seq,s.bus,s.request,s.phase,s.busSteps,s.busError,s.busUndo,
+                    s.pmcsr,s.d3,s.ltssm,s.pcs,s.stale,s.park,s.restore,s.on,s.steps);
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_wifi_sleep_status,
@@ -1009,8 +1064,12 @@ void pSleep(unsigned int ms) { IOSleep(ms); }
 void pBusyDelayUs(unsigned int us) { IODelay(us); }
 void pHalt(void) { for (;;) IOSleep(1000); }
 
+// The Linux shim runs only on this worker. Hold its DBI poll and config
+// callbacks across D3/retrain, including nested calls during cancellation.
+static uint32_t gBusIsolated;
 void pPoll(void)
 {
+    if (__atomic_load_n(&gBusIsolated, __ATOMIC_ACQUIRE)) return;
     if (gWifi.pci.dbi) {
         const uint32_t status = gWifi.pci.dbi[kDbiMsiStatus0 >> 2];
         if (status) {
@@ -1191,6 +1250,7 @@ bool findPciCaps(void)
 
 int pCfgRead(int off, int size, uint32_t *v)
 {
+    if (__atomic_load_n(&gBusIsolated, __ATOMIC_ACQUIRE)) return -EIO;
     uint32_t o = (uint32_t)off;
     if (o & 0x80000000u) {
         o = gPcieCap + (o & 0x7fffffffu);
@@ -1203,6 +1263,7 @@ int pCfgRead(int off, int size, uint32_t *v)
 
 int pCfgWrite(int off, int size, uint32_t v)
 {
+    if (__atomic_load_n(&gBusIsolated, __ATOMIC_ACQUIRE)) return -EIO;
     uint32_t o = (uint32_t)off;
     if (o & 0x80000000u) {
         o = gPcieCap + (o & 0x7fffffffu);
@@ -1217,6 +1278,48 @@ int pCfgWrite(int off, int size, uint32_t v)
     gWifi.pci.cfg[(o & ~3u) >> 2] = (gWifi.pci.cfg[(o & ~3u) >> 2] & ~mask) | ((v << shift) & mask);
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
+}
+
+// Board glue. No new MMIO mappings, DMA allocations or register accesses
+// on the default path. The endpoint's HIF remains down across both calls.
+struct WifiBusIo {
+    volatile uint32_t *base[8];
+    unsigned read(TbWifiBus::Space b, unsigned r) { return base[b][r/4]; }
+    void write(TbWifiBus::Space b, unsigned r, unsigned value) {
+        base[b][r/4]=value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void delay(unsigned us) { IODelay(us); }
+    void sleep(unsigned ms) { IOSleep(ms); }
+    bool live(unsigned gen) { return wifiRequestLive(gen); }
+};
+static TbWifiBus::Image gBusImage;
+static int wifiBusStep(WifiPmState &state, bool wake)
+{
+    auto &p=gWifi.pci;
+    auto &s=gBusImage;
+    WifiBusIo io={{p.gcc,p.phy,p.tcsr,p.tlmm,p.parf,p.dbi,p.atu,p.cfg}};
+    TbWifiBus::Transition<WifiBusIo> t={io,s};
+    if (!wake) {
+        if (s.dirty) { state.busError=TbWifiBus::Ownership; return -EIO; }
+        s={};
+        s.request=state.request;
+        __atomic_store_n(&gBusIsolated,1u,__ATOMIC_RELEASE);
+        if (!p.config_window || !p.memory_window || !p.used_clkref ||
+            !p.gcc || !p.phy || !p.tcsr || !p.tlmm || !p.parf || !p.dbi || !p.atu || !p.cfg)
+            s.error=TbWifiBus::Ownership;
+        else s.error=t.enter(state.bus,gPcieCap,gMsiCap,(unsigned)p.bar0);
+    } else {
+        if (s.request!=state.request) { state.busUndo=TbWifiBus::Ownership; return -EIO; }
+        s.undo=t.leave();
+        // Leave isolated on any bus error. The worker will fence this
+        // generation permanently. On success PL385 rechecks SMMU before BME.
+        if (!s.undo) __atomic_store_n(&gBusIsolated,0u,__ATOMIC_RELEASE);
+    }
+    state.busSteps=s.steps; state.busError=s.error; state.busUndo=s.undo;
+    state.pmcsr=s.pmcsr; state.d3=s.slept; state.ltssm=s.ltssm;
+    state.pcs=s.phyStatus; state.stale=s.stale;
+    return (wake ? s.undo : s.error) ? -EIO : 0;
 }
 
 int pMsiTarget(uint32_t *lo, uint32_t *hi, uint32_t *data)
@@ -1957,6 +2060,15 @@ IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *,
     if (tb710fu_wifi_sleep_fault() && sleep) return kIOReturnSuccess;
     uint32_t previous = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
     while ((previous & 1u) != (uint32_t)sleep) {
+        if (!sleep && message==kIOMessageSystemWillNotSleep)
+            __atomic_store_n(&gBusCanceled,previous,__ATOMIC_RELEASE);
+        if (sleep && gBusRequest) {
+            unsigned seq = 0;
+            const unsigned level = gBusRequest(&seq);
+            __atomic_store_n(&gBusSeq, seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&gBusLevel, level, __ATOMIC_RELAXED);
+            __atomic_store_n(&gBusGeneration, previous+1u, __ATOMIC_RELEASE);
+        }
         if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             wifiIdleWake();
@@ -2033,10 +2145,14 @@ static int wifiDmaRetained(nw_wifi_pm *pm) { return wifiRootRetained(pm) ? 1 : 0
 
 static void wifiWorkerStandby(uint32_t request)
 {
-    const bool trial = wifiTrialTicket(request, true) != 0;
+    const bool booked = __atomic_load_n(&gBusGeneration,__ATOMIC_ACQUIRE)==request;
+    const unsigned bus = booked ? __atomic_load_n(&gBusLevel,__ATOMIC_RELAXED) : 0;
+    const unsigned seq = bus ? __atomic_load_n(&gBusSeq,__ATOMIC_RELAXED) : 0;
+    const bool trial = wifiTrialTicket(request, true) != 0 || bus != 0;
     const uint32_t mode = trial ? 2u : (uint32_t)__atomic_load_n(&gWifiSleepMode, __ATOMIC_ACQUIRE);
     WifiPmState s = {};
     s.request = request; s.mode = mode; s.phase = 1;
+    s.bus = bus; s.seq = seq;
     wifiPublish(s);
     nw_wifi_pm pm = {};
     const uint64_t start = pNow();
@@ -2057,6 +2173,14 @@ static void wifiWorkerStandby(uint32_t request)
     }
     if (!s.park && trial)
         s.park = nw_wifi_pm_suspend(&pm, request, wifiRequestLive, wifiDmaRetained, 0);
+    bool busStarted = false;
+    if (bus && !s.park) {
+        if (!gBusStep || !seq || !wifiRequestLive(request)) s.park = -ECANCELED;
+        else {
+            busStarted = true;
+            s.park = gBusStep(s, false);
+        }
+    }
     if (!s.park && !wifiRequestLive(request)) {
         nw_pm_note(&pm, NW_PMI_REQUEST, 0);
         s.park = -ECANCELED;
@@ -2068,7 +2192,8 @@ static void wifiWorkerStandby(uint32_t request)
     // Undo partial work immediately. No register access by the notifier,
     // even when its deadline expires while a Linux completion is pending.
     if (s.park && pm.steps) {
-        s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
+        if (busStarted) s.restore = gBusStep(s, true);
+        if (!s.restore) s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
@@ -2092,7 +2217,8 @@ static void wifiWorkerStandby(uint32_t request)
     // Restore on wake AND cancellation, including a new WillSleep which
     // overtook the previous wake. Never hand an old HIF to a new generation.
     if (!s.park && trial) {
-        s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
+        if (busStarted) s.restore = gBusStep(s, true);
+        if (!s.restore) s.restore = nw_wifi_pm_resume(&pm, wifiDmaRetained);
         if (s.restore) __atomic_store_n(&gSleepFatal, 1u, __ATOMIC_RELEASE);
         s.steps = pm.steps;
     }
@@ -2194,6 +2320,8 @@ int stageAth12k(uint32_t mode)
     }
     gAth12kActive = true;
     native_tb710fu_wifi_stats[0] = 3;
+    gBusStep = wifiBusStep;
+    gBusRequest = tb710fu_lpm_b_request;
     if (!registerSleepWakeInterest(wifiSleepNotice, nullptr, nullptr))
         printf("TB710FU Wifi: sleep notification registration failed\n");
     else __atomic_store_n(&gSleepOnline, 1u, __ATOMIC_RELEASE);

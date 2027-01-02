@@ -146,6 +146,9 @@ struct tb710fu_cdc_xnu {
 };
 
 static struct tb710fu_cdc_xnu gCdc;
+// Reuse the boot mappings for the same, already resolved PM8550B APID.
+static vm_offset_t gRepeaterChannels, gRepeaterObservers;
+static uint32_t gPhyRestartPending, gPhyRestarted;
 static uint32_t gUsb3LdoAddress;
 
 vm_offset_t tb710fu_cdc_smmu_va(void)
@@ -550,6 +553,8 @@ static int cdc_pm8550b_repeater_start(void)
         cdc_refuse("spmi-data-map");
         return 0;
     }
+    gRepeaterChannels = channels;
+    gRepeaterObservers = observers;
 
     cdc_mark("rptr-enable");
     cdc_checkpoint("rptr-en");
@@ -1800,7 +1805,10 @@ static int cdc_queue_display_thread(const char *reason)
 // A successful yield covers both requesters. Test for no owners and
 // revoke the acknowledgement in ONE operation before touching DWC3 again.
 // A host arriving during reclaim cannot accept a stale acknowledgement.
-enum { kCdcHost = 1u, kCdcSleep = 2u, kCdcParked = 4u };
+// Under the PHY lease the worker's HALT is still valid, but cannot be
+// borrowed by OTG until the clocks, PHY and DMA route have been verified.
+enum { kCdcHost = 1u, kCdcSleep = 2u, kCdcParked = 4u, kCdcPhyLease = 8u };
+static int (*gCdcLeaseUndo)(void);
 static uint32_t gCdcPark;
 static uint32_t gCdcNeedsPark;
 static uint32_t gCdcSleepResult; // zero until the first completed suspend request
@@ -1882,6 +1890,7 @@ static int cdc_park_status(uint32_t owner)
 {
     const uint32_t state = cdc_park_state();
     if (!(state & owner) || __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return -1;
+    if (state & kCdcPhyLease) return 0;
     return (state & kCdcParked) != 0;
 }
 
@@ -2117,6 +2126,8 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                                             gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001"))
                         break;
                 }
+                const uint32_t phy_restart = __atomic_exchange_n(&gPhyRestartPending, 0u, __ATOMIC_ACQ_REL);
+                if (phy_restart) __atomic_store_n(&gPhyRestarted, phy_restart, __ATOMIC_RELEASE);
                 previous = rounds = beats = 0;
                 bus_seen = setup_seen = 0;
                 last_events = 0;
@@ -2429,6 +2440,12 @@ void tb710fu_cdc_sleep_suspend(void)
 
 void tb710fu_cdc_sleep_resume(void)
 {
+    // Cover cancellation before the outer coordinator observes success.
+    // On a failed restore hold both owner bits to isolate the parked core.
+    if (cdc_park_state() & kCdcPhyLease) {
+        int (*undo)(void) = __atomic_load_n(&gCdcLeaseUndo, __ATOMIC_ACQUIRE);
+        if (!undo || undo() != 1) return;
+    }
     __atomic_store_n(&gCdcParkCable, 0u, __ATOMIC_RELEASE);
     cdc_release_park(kCdcSleep);
 }
@@ -2439,7 +2456,7 @@ int tb710fu_cdc_detached_park(void)
 {
     const uint32_t cable = __atomic_load_n(&gCdcParkCable, __ATOMIC_ACQUIRE);
     return cable && __atomic_load_n(&gCdcSleepResult, __ATOMIC_ACQUIRE) == 1u &&
-           cdc_park_state() == (kCdcSleep | kCdcParked) &&
+           (cdc_park_state() & ~(uint32_t)kCdcPhyLease) == (kCdcSleep | kCdcParked) &&
            __atomic_load_n(&gCdcNeedsPark, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&gUsbSession, __ATOMIC_ACQUIRE) &&
@@ -2461,6 +2478,8 @@ int tb710fu_cdc_smmu_settled(void)
     return !tb710fu_cdc_owns_display() || __atomic_load_n(&gSmmuSettled, __ATOMIC_ACQUIRE);
 }
 
+#include "CdcPhyPark.h"
+
 /*
  * Panic hand-over.
  *
@@ -2474,7 +2493,7 @@ int tb710fu_cdc_smmu_settled(void)
  */
 static int cdc_panic_channel_live(void)
 {
-    if (cdc_park_state() & kCdcHost) return 0;
+    if (cdc_park_state() & (kCdcHost | kCdcPhyLease)) return 0;
     return gCdc.controller.dma != NULL && gCdc.controller.adopted &&
            gCdc.controller.ops.read32 != NULL && gCdc.controller.ops.write32 != NULL;
 }

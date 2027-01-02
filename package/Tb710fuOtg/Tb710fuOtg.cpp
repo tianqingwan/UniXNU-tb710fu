@@ -38,6 +38,8 @@ int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *
                       uint32_t *out_flags, uint64_t *out_token) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t intid, bool mask) __attribute__((weak_import));
 int tb710fu_cdc_yield_to_host(void) __attribute__((weak_import));
+int tb710fu_cdc_phy_busy(void) __attribute__((weak_import));
+void tb710fu_cdc_cable_event(void) __attribute__((weak_import));
 void tb710fu_cdc_reclaim_from_host(void) __attribute__((weak_import));
 int tb710fu_cdc_hw_ready(void) __attribute__((weak_import));
 int tb710fu_cdc_usb3_supply(int enable) __attribute__((weak_import));
@@ -1682,7 +1684,11 @@ static void otgWorker(void *, wait_result_t)
             gRoleApplied = enterHostMode();
             if (gRoleApplied != kRoleHost) {
                 IOLockLock(gRoleLock);
-                gRoleWanted = gRoleApplied;
+                // A late role change must wait for a private USB2 park.
+                // Never enter the SMMU/PHY handoff using its HALT ACK.
+                const bool deferred = gOtgStage == -12 && !gCableDetached &&
+                                      tb710fu_cdc_phy_busy && tb710fu_cdc_phy_busy() == 1;
+                if (!deferred) gRoleWanted = gRoleApplied;
                 IOLockUnlock(gRoleLock);
             }
         } else if (targetRole == kRoleDevice && gRoleApplied == kRoleHost) {
@@ -1704,6 +1710,25 @@ static void otgWorker(void *, wait_result_t)
 } // namespace
 
 extern "C" void tb710fu_otg_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuOtg.cpp");
+
+// Called only in the blocking PM phase, with the CDC worker exclusively
+// parked. Role acquisition itself is serialized by the CDC owner word.
+extern "C" int tb710fu_otg_usb2_idle(void)
+{
+    if (gRoleLock) {
+        IOLockLock(gRoleLock);
+        const bool device = gRoleWanted == kRoleDevice;
+        IOLockUnlock(gRoleLock);
+        if (!device) return 0;
+    }
+    auto &dp = DpCtrl::gDp;
+    if (!dp.lock) return 1;
+    IOLockLock(dp.lock);
+    const bool active = dp.scanoutActive || dp.bistActive ||
+                        (dp.svid == 0xff01u && dp.hpdState && dp.muxCtrl);
+    IOLockUnlock(dp.lock);
+    return !active;
+}
 
 extern "C" void tb710fu_otg_ucsi_update(int connected, int usb, int partner, uint32_t status)
 {
@@ -1736,6 +1761,9 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                           uint16_t svid, uint8_t pin_assignment,
                                           uint8_t hpd_state, uint8_t hpd_irq)
 {
+    if (svid == 0xff01u && hpd_state && mux_ctrl &&
+        tb710fu_cdc_phy_busy && tb710fu_cdc_phy_busy() == 1 && tb710fu_cdc_cable_event)
+        tb710fu_cdc_cable_event();
     if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
         DpCtrl::gDp.port = port;
         DpCtrl::gDp.orientation = orientation;

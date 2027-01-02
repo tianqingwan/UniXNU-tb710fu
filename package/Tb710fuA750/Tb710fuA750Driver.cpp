@@ -160,7 +160,8 @@ constexpr uint64_t kGpuCcBase       = 0x03d90000ull;
 constexpr uint64_t kGpuCcBytes      = 0x9800ull;
 constexpr unsigned kCxGdscr         = 0x9108u;
 constexpr unsigned kCxHwCtrl        = 0x9168u;
-constexpr unsigned kGxCfgGdsc       = 0x9060u;
+constexpr unsigned kGxCfgGdsc       = GPB_CC_GX_CFG_GDSCR;
+static_assert(GPB_CC_GX_GDSCR == 0x905cu && kGxCfgGdsc == 0x9060u, "GPUCC GX control/status");
 constexpr uint64_t kSmmuBase        = 0x03da0000ull;
 constexpr uint64_t kSmmuBytes       = 0x40000ull;
 constexpr unsigned kGpuCbSctlr      = 0x20000u;
@@ -1784,6 +1785,15 @@ static TbGpu::Published<TbGpu::Bind> gGpuBind{};
 static TbGpu::Published<TbGpu::Park> gGpuPark{};
 static TbGpu::Published<TbGpu::Resume> gGpuWake{};
 static constexpr uint32_t kGpuBusyLo = 0x1f844u;
+// The synchronous LPM owner binds these operations only while the A1
+// read-only map is wired. No extra work on a normal submit or interrupt.
+struct GpuOobOps {
+    bool (*drop)(unsigned, uint64_t);
+    bool (*restore)(unsigned);
+};
+static GpuOobOps gGpuOobOps{};
+enum : unsigned { kGpuOobAway=1, kGpuOobLost=2 };
+static uint32_t gGpuOobBlock = 0;
 
 bool gpuHardwareHealthy(uint64_t epoch)
 {
@@ -2070,6 +2080,7 @@ void dcvsWorker(void *, wait_result_t)
         gDcvsPeerThermal.update(0, false, false, true);
     };
     for (;;) {
+        if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)==kGpuOobLost) break;
         const auto hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);
         if (hold % kSleepStep != kSleepPending && (hold ||
             __atomic_load_n(&gGpuRelease, __ATOMIC_ACQUIRE) == __atomic_load_n(&gGpuWakeDone, __ATOMIC_ACQUIRE))) {
@@ -2725,8 +2736,230 @@ extern "C" void tb710fu_a750_cmd(const char *arg)
     tb710fu_a750_report();
 }
 
+// PL389 A1. Follow the Gen7, non-legacy GPU_SET protocol in Linux
+// drivers/gpu/drm/msm/adreno/a6xx_gmu.c (4282ca8931bb), not a Slumber
+// sequence. Stage 7 owns one persistent OOB. Its incoming ACK and the
+// outgoing release are both bit 31, on *different* registers.
+//
+// Only the one LPM owner writes this state. Prepare and finish own the
+// mapping lifetime. The sealed interval runs with sibling CPUs stopped.
+// The sysctl reader can only see the published event, never the mapping.
+extern "C" int tb710fu_a750_exp_release(unsigned seq);
+namespace TbA1 {
+inline uint64_t ticks()
+{
+    uint64_t value;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));
+    return value;
+}
+
+constexpr uint32_t kSet = 1u << 30, kClear = 1u << 31, kAck = 1u << 31;
+constexpr uint64_t kBudget = 384000u; // 20 ms on TB710FU's 19.2 MHz always-on timer
+enum Stage : unsigned {
+    None, Prepared, Refused, Dropping, Dropped, Restoring, Restored, Cancelled, Isolated
+};
+enum Error : unsigned {
+    Ok, WrongOwner, Mapping, Health, StaleAck, NoGx, Fenced, ClearWrite,
+    AfterClear, SetWrite, SetTimeout, AckClear, LostState
+};
+struct Event {
+    uint64_t epoch;
+    unsigned seq, phase, error, undo, finished;
+    unsigned sentClear, sentSet, ack, cleared, stale, polls, elapsed;
+    uint32_t gxBefore, gxAfter, gxWake, gxFinal, intr, fence;
+};
+static Event e{};
+static TbGpu::Published<Event> record{};
+static IOMemoryMap *mapping = nullptr;
+static uintptr_t base = 0;
+
+static bool owned(unsigned seq, uint64_t epoch)
+{
+    TbGpu::Bind bind{};
+    return seq && epoch && gGpuBind.read(bind) && bind.sequence==seq &&
+           bind.epoch==epoch && gpuSleepHealthy(epoch) &&
+           __atomic_load_n(&gGpuSleepAck,__ATOMIC_ACQUIRE)==epoch+kSleepReady;
+}
+
+static bool refuse(unsigned error)
+{
+    e.phase=Refused;
+    e.error=error;
+    record.store(e);
+    return false;
+}
+
+static bool isolate(unsigned error)
+{
+    // An ambiguous SET is never repeated. Leave submit/restart and DVFS
+    // parked. Make the existing ShengGmu bounds check fail closed for
+    // future CP timer and RBBM IRQ reads too. No access to the GX window
+    // is permitted until reboot. GMU, GPUCC and page tables are retained.
+    gGmuMmio.windows[ShengGmuGpu].bytes=0;
+    __atomic_store_n(&gGpuWakeFault,1u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuOobBlock,kGpuOobLost,__ATOMIC_RELEASE);
+    e.phase=Isolated;
+    e.undo=error;
+    record.store(e);
+    return false;
+}
+
+static bool freshAckLine()
+{
+    // HFI ownership is parked. Drain only an outstanding GPU_SET ACK.
+    // Require low before the new SET; never mistake stale bit 31 for it.
+    if (!hfiHealthy(e.intr)) return false;
+    if (!(e.intr & kAck)) return true;
+    ++e.stale;
+    return !hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR,kAck) &&
+           hfiHealthy(e.intr) && !(e.intr & kAck);
+}
+
+static bool drop(unsigned seq, uint64_t epoch)
+{
+    if (e.seq!=seq || e.epoch!=epoch || e.phase!=Prepared) return false;
+    if (!base || !owned(seq,epoch)) return refuse(WrongOwner);
+    if (!freshAckLine()) return refuse((e.intr & kAck) ? StaleAck : Health);
+    e.gxBefore=mmioRead32(base,kGxCfgGdsc);
+    if (e.gxBefore==UINT32_MAX || !(e.gxBefore & GPB_GX_POWER_UP_COMPLETE))
+        return refuse(NoGx);
+    if (hfiCoreRead32(REG_GMU_AO_AHB_FENCE_CTRL,e.fence) || e.fence)
+        return refuse(Fenced);
+
+    // From this instruction forward every exit must attempt the matching
+    // SET, even if the barrier or the very first readback fails.
+    e.phase=Dropping;
+    __atomic_store_n(&gGpuOobBlock,kGpuOobAway,__ATOMIC_RELEASE);
+    if (hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET,kClear)) e.error=ClearWrite;
+    else {
+        e.sentClear=1; // delivery attempt only; CLEAR has no ACK
+        e.gxAfter=mmioRead32(base,kGxCfgGdsc);
+        if (e.gxAfter==UINT32_MAX || !hfiHealthy(e.intr) || !owned(seq,epoch))
+            e.error=AfterClear;
+        else e.phase=Dropped;
+    }
+    record.store(e);
+    return e.phase==Dropped;
+}
+
+static bool restore(unsigned seq)
+{
+    if (e.phase==Prepared || e.phase==Refused || e.phase==Restored) return true;
+    if (e.seq!=seq) return false;
+    if (e.phase!=Dropped && e.phase!=Dropping) return false;
+    e.phase=Restoring;
+    if (!base) return isolate(Mapping);
+    // Only the read-only GPUCC status and GMU registers are used here.
+    // A transient/invalid observational sample must not suppress re-vote.
+    e.gxWake=mmioRead32(base,kGxCfgGdsc);
+    if (!freshAckLine()) return isolate((e.intr & kAck) ? StaleAck : Health);
+    const uint64_t start=ticks();
+    if (hfiCoreWrite32(REG_GMU_HOST2GMU_INTR_SET,kSet)) return isolate(SetWrite);
+    e.sentSet=1;
+    // No allocation, IOKit, HFI exchange, or sleep while IRQs are masked.
+    // Secondary poll caps also bound failures of the timer itself.
+    for (unsigned i=0; i<4096; ++i) {
+        const auto at=ticks();
+        e.elapsed=static_cast<unsigned>(at-start);
+        if (at-start>=kBudget) break;
+        ++e.polls;
+        if (!hfiHealthy(e.intr)) return isolate(Health);
+        e.gxFinal=mmioRead32(base,kGxCfgGdsc);
+        if (e.intr & kAck) {
+            e.ack=1;
+            if (e.gxFinal!=UINT32_MAX && (e.gxFinal & GPB_GX_POWER_UP_COMPLETE) &&
+                !hfiCoreRead32(REG_GMU_AO_AHB_FENCE_CTRL,e.fence) && e.fence==0) {
+                if (hfiCoreWrite32(REG_GMU_GMU2HOST_INTR_CLR,kAck) ||
+                    !hfiHealthy(e.intr) || (e.intr & kAck)) return isolate(AckClear);
+                e.cleared=1;
+                if (!owned(seq,e.epoch)) return isolate(LostState);
+                e.phase=Restored;
+                __atomic_store_n(&gGpuOobBlock,0u,__ATOMIC_RELEASE);
+                record.store(e);
+                return true;
+            }
+        }
+        for (unsigned spin=0; spin<1024 && ticks()-at<192u; ++spin) {}
+    }
+    return isolate(!e.ack ? SetTimeout :
+                   e.gxFinal==UINT32_MAX || !(e.gxFinal & GPB_GX_POWER_UP_COMPLETE) ?
+                   NoGx : Fenced);
+}
+} // namespace TbA1
+
+extern "C" int tb710fu_a750_oob_prepare(unsigned seq)
+{
+    using namespace TbA1;
+    if (!seq || mapping || __atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)) return 0;
+    TbGpu::Bind b{};
+    if (!gGpuBind.read(b) || b.sequence!=seq || (seq==e.seq && b.epoch==e.epoch)) return 0;
+    e={};
+    e.seq=seq;
+    e.epoch=b.epoch;
+    // Stage 9 is reachable only after stageGxPowerUp acquired GPU_SET.
+    // The final frame and both rings are checked by the later seal.
+    if (gReachedStage!=9 || !gGraphicsLive || !owned(seq,b.epoch)) return refuse(WrongOwner);
+    mapping=mapMmio(kGpuCcBase,kGpuCcBytes);
+    if (!mapping || !(base=mapping->getVirtualAddress())) {
+        OSSafeReleaseNULL(mapping);
+        return refuse(Mapping);
+    }
+    e.phase=Prepared;
+    gGpuOobOps={drop,restore};
+    record.store(e);
+    return 1;
+}
+
+extern "C" int tb710fu_a750_oob_ready(unsigned seq)
+{
+    // A failed seal may have already attempted its own rollback before
+    // handing an active seal to the LPM owner. Surface a failed re-vote
+    // here, so LPM can prohibit fallback even in that case.
+    if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)==kGpuOobLost) return -1;
+    TbA1::Event r{};
+    return TbA1::record.read(r) && seq==r.seq && r.phase==TbA1::Dropped &&
+           !r.finished && r.sentClear && !r.error && TbA1::owned(seq,r.epoch) &&
+           __atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)==kGpuOobAway;
+}
+
+extern "C" int tb710fu_a750_oob_finish(unsigned seq)
+{
+    using namespace TbA1;
+    if (!seq || (mapping && seq!=e.seq)) return 0;
+    if (!mapping) return !__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE);
+    // Normal and failed-seal paths already restored under the masked
+    // owner. Also handle cancellation between seal and masked admission.
+    if (e.phase==Dropped || e.phase==Dropping)
+        (void)tb710fu_a750_exp_release(seq);
+    if (e.phase==Dropped || e.phase==Dropping || e.phase==Restoring)
+        (void)isolate(LostState);
+    if (e.phase==Prepared) e.phase=Cancelled;
+    gGpuOobOps={};
+    base=0;
+    OSSafeReleaseNULL(mapping);
+    e.finished=1;
+    record.store(e);
+    return e.phase!=Isolated;
+}
+
+extern "C" int tb710fu_a750_oob_status(char *dst, unsigned n)
+{
+    TbA1::Event r{};
+    if (!dst || !n || !TbA1::record.read(r)) return 0;
+    const int len=snprintf(dst,n,
+        "a_seq=%u a_epoch=%llu a_phase=%u a_err=%u a_undo=%u a_done=%u"
+        " a_clear=%u a_set=%u a_ack=%u a_ack_clear=%u a_stale=%u"
+        " a_polls=%u a_ticks=%u a_gx0=%u a_gx1=%u a_gx2=%u a_gx3=%u"
+        " a_intr=%u a_fence=%u",
+        r.seq,static_cast<unsigned long long>(r.epoch/kSleepStep),r.phase,r.error,r.undo,r.finished,
+        r.sentClear,r.sentSet,r.ack,r.cleared,r.stale,r.polls,r.elapsed,
+        r.gxBefore,r.gxAfter,r.gxWake,r.gxFinal,r.intr,r.fence);
+    return len>0 && static_cast<unsigned>(len)<n ? len : 0;
+}
+
 extern "C" void tb710fu_a750_sleep_prepare(void)
 {
+    if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)) return;
     const uint64_t epoch = __atomic_add_fetch(&gGpuSleepEpoch, kSleepStep, __ATOMIC_ACQ_REL);
     uint64_t ticket = epoch + kSleepPending;
     __atomic_store_n(&gGpuSleepAck, ticket, __ATOMIC_RELEASE);
@@ -2743,7 +2976,8 @@ extern "C" void tb710fu_a750_sleep_prepare(void)
 
 // The submit object already serializes writes. Reserve its writer interval
 // from entry (including validation) through all returns, including replay.
-// The only longer reservation is the optional experiment's *masked* phase.
+// The only longer reservation is the optional experiment's masked phase.
+// A failed GPU_SET recovery quarantines both submit and restart until boot.
 // A concurrent writer never waits or advances WPTR under that reservation.
 static constexpr uint64_t kGpuWriting = 1ull << 63, kGpuRejected = 1ull << 32;
 static uint64_t gGpuGate = 0, gGpuSealReleased = 0;
@@ -2839,6 +3073,10 @@ extern "C" int tb710fu_a750_exp_release(unsigned seq)
     // may legitimately receive frames after this release but before wake.
     const uint64_t owner=__atomic_load_n(&gGpuGate,__ATOMIC_ACQUIRE);
     if (owner!=seq && owner!=(kGpuRejected|seq)) return 0;
+    // Always try to reacquire GPU_SET, even when a refused writer has
+    // tainted the experiment. Never unseal after a failed reacquisition.
+    if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)==kGpuOobLost ||
+        (gGpuOobOps.restore && !gGpuOobOps.restore(seq))) return 0;
     TbGpu::Seal sealed{};
     TbGpu::Park p{};
     uint32_t fence=0;
@@ -2897,7 +3135,11 @@ extern "C" int tb710fu_a750_exp_seal(unsigned seq)
     unsigned cx=0,mx=0;
     if (gpuSealedSample(seq,sample) && tb710fu_a750_boot_rails(&cx,&mx)) {
         gGpuSeal.store(sample);
-        if (tb710fu_a750_exp_ready(seq,&cx,&mx)) return 1;
+        if (tb710fu_a750_exp_ready(seq,&cx,&mx)) {
+            if (!gGpuOobOps.drop) return 1;
+            if (gGpuOobOps.drop(seq,sample.epoch) &&
+                tb710fu_a750_exp_ready(seq,&cx,&mx)) return 1;
+        }
     }
     tb710fu_a750_exp_release(seq);
     return 0;
@@ -2905,6 +3147,7 @@ extern "C" int tb710fu_a750_exp_seal(unsigned seq)
 
 extern "C" void tb710fu_a750_sleep_resume(void)
 {
+    if (__atomic_load_n(&gGpuOobBlock,__ATOMIC_ACQUIRE)) return;
     // Cancel and powered-on callbacks may both run. Publish only the
     // release that owns the same hold; do not clear a newer Prepare.
     uint64_t hold = __atomic_load_n(&gGpuSleepAck, __ATOMIC_ACQUIRE);

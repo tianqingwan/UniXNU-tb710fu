@@ -82,6 +82,7 @@ extern "C" void tb710fu_audio_sleep_suspend(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_sleep_resume(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_init_boot(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_before_sleep(void) __attribute__((weak_import));
+extern "C" void tb710fu_lpm_devices_finish(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_enter_masked(void) __attribute__((weak_import));
 extern "C" void tb710fu_lpm_exit_masked(void) __attribute__((weak_import));
 extern "C" int tb710fu_lpm_pmic_should_wake(void) __attribute__((weak_import));
@@ -4650,6 +4651,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         torchResume();
         __atomic_add_fetch(&gPogoPadEpoch, 1u, __ATOMIC_RELEASE);
         tb710fu_pen_dock_suspend(0);
+        if (tb710fu_lpm_devices_finish) tb710fu_lpm_devices_finish();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const uint32_t touchTicket = gTouchResume.ticket();
         if (finishStandbyDisplay(restored)) resumeTouchAfterPanel(touchTicket);
@@ -4666,6 +4668,7 @@ IOReturn standbyNotice(void *, void *, natural_t message, ::IOService *, void *,
         kbd_set_sleeping(false);
         torchResume();
         tb710fu_pen_dock_suspend(0);
+        if (tb710fu_lpm_devices_finish) tb710fu_lpm_devices_finish();
         if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
         const uint32_t cycle = __atomic_load_n(&gStandbyWill, __ATOMIC_ACQUIRE);
         const uint32_t touchTicket = gTouchResume.ticket();
@@ -4850,6 +4853,7 @@ void keys_loop(void)
                 resumeTouchAfterPanel(resumeTicket);
             kbd_set_sleeping(false);
             tb710fu_pen_dock_suspend(0);
+            if (tb710fu_lpm_devices_finish) tb710fu_lpm_devices_finish();
             if (tb710fu_cdc_sleep_resume) tb710fu_cdc_sleep_resume();
             if (tb710fu_a750_sleep_resume) tb710fu_a750_sleep_resume();
             if (tb710fu_audio_sleep_resume) tb710fu_audio_sleep_resume();

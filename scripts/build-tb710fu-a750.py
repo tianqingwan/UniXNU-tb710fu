@@ -55,6 +55,10 @@ REQUIRED_SYMBOLS = (
     '_tb710fu_a750_exp_seal',
     '_tb710fu_a750_exp_ready',
     '_tb710fu_a750_exp_release',
+    '_tb710fu_a750_oob_prepare',
+    '_tb710fu_a750_oob_ready',
+    '_tb710fu_a750_oob_finish',
+    '_tb710fu_a750_oob_status',
     '_native_gop_handoff_call',
     '_native_gop_handoff_memory',
 )
