@@ -88,7 +88,15 @@ int readReg(void *,unsigned win,size_t off,uint32_t *v) {
 int writeReg(void *,unsigned win,size_t off,uint32_t v) {
     assert(win<5 && off<sheng_gmu_window_bytes[win] && !(off&3));
     reg[win][off/4]=v;
-    if(win==ShengGmuRscc || win==ShengGmuPdc) ++loads;
+    if(win==ShengGmuRscc || win==ShengGmuPdc) {
+        // Check actual boot and cold-replay writes in bytes, not word indexes.
+        static_assert(REG_RSCC_SEQ_MEM_0_DRV0*4u==0x0550u);
+        constexpr uint32_t seq[]={0xeaaae5a0,0xe1a1ebab,0xa2e0a581,0xecac82e2,0x0020edad};
+        if(loads==6)assert(win==ShengGmuRscc && off==0x0048 && v==0x80000021);
+        if(loads>=12 && loads<=16)
+            assert(win==ShengGmuRscc && off==0x0550+4*(loads-12) && v==seq[loads-12]);
+        ++loads;
+    }
     if(win==ShengGmuGpu && off==4u*REG_GBIF_HALT) {
         assert(!haltPending && v<=2);
         haltPending=true;
@@ -111,9 +119,10 @@ int writeReg(void *,unsigned win,size_t off,uint32_t v) {
     case 0x23b07:
         if(v==1) {
             assert(core(REG_GMU_CM3_SYSRESET)==1 && gGmuDevice.restart_armed);
-            reg[ShengGmuRscc][4]=fault==7?1u<<30:1u<<16;
+            reg[ShengGmuRscc][4]=fault==7?0x01000006u:fault==21?1u<<30:1u<<16;
             core(0x1f8d0)=3;core(0x1f8ec)=15;gx=0x8000;
         }
+        if(!v && (fault==20 || fault==21)){core(0x23b07)=1;return 1;}
         if(v==2 && fault!=8) core(0x23b08)=2;
         if(!v)core(0x23b08)=0;
         break;
@@ -286,9 +295,18 @@ static void fail(unsigned f)
         if(f!=3)assert(us-begin==10000 && (f==19?r.ack1==2:r.ack2==1));
         return;
     }
-    assert(core(0x23b10)==0 && core(0x1f8f1)==1 && !core(0x23b07));
+    assert(core(0x23b10)==0 && core(0x1f8f1)==1);
+    if(f==7 || f==20 || f==21) {
+        // Field timeout, failed clear, and both failures together.
+        assert(down==(f==7?-702:-703) && r.step==7 && r.committed);
+        assert(core(0x23b07)==(f!=7) && us-begin==(f==20?0u:10000u));
+        assert(r.rscc_st0==(f==7?0x01000006u:f==21?1u<<30:1u<<16));
+        assert(r.gx_cfg==0x8000 && r.sptprac==3 && r.rpmh_st==15);
+        return;
+    }
+    assert(!core(0x23b07));
     if(f==18){assert(down && r.step==4 && r.err);return;}
-    if(f<=7){assert(down && r.step==f && r.committed);return;}
+    if(f<=6){assert(down && r.step==f && r.committed);return;}
     assert(!down);
     if(f==14)reg[ShengGmuRscc][0x101]=1;
     if(f==15)reg[ShengGmuCxMisc][0x39]=0;
@@ -304,8 +322,7 @@ static void fail(unsigned f)
 }
 int main() {
     success(false,true,true); success(true,false,true); success(true,true,false);
-    for(unsigned f=1;f<=19;++f)fail(f);
-    for(unsigned f=22;f<=26;++f)fail(f);
+    for(unsigned f=1;f<=26;++f)fail(f);
 }
 """
 

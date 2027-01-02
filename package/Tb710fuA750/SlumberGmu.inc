@@ -198,7 +198,14 @@ static int slGmuDown(uintptr_t cc, SlGmu &r)
         ShengGmuPrepareWarmResume(&gGmuDevice, &gSavedGmuCfg) != ShengGmuSuccess) return -701;
     const bool asleep = !hfiCoreWrite32(req, 1u) &&
         slWaitReg(ShengGmuRscc, REG_GPU_RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16, 10u, r.rscc_st0);
-    if (hfiCoreWrite32(req, 0) || !asleep) return -702;
+    const int clear = hfiCoreWrite32(req, 0);
+    if (clear || !asleep) {
+        // Preserve the RSCC failure even if a diagnostic read also fails.
+        r.gx_cfg = mmioRead32(cc, kGxCfgGdsc);
+        if (slWindowRead(ShengGmuCore, spt, r.sptprac)) r.sptprac = UINT32_MAX;
+        if (slWindowRead(ShengGmuCore, rpmh, r.rpmh_st)) r.rpmh_st = UINT32_MAX;
+        return clear ? -703 : -702;
+    }
     r.step = 8;
     r.gx_cfg = mmioRead32(cc, kGxCfgGdsc);
     if (r.gx_cfg == UINT32_MAX || slWindowRead(ShengGmuCore, spt, r.sptprac) ||
