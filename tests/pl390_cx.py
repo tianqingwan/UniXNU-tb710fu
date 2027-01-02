@@ -31,7 +31,7 @@ constexpr unsigned kGlobalSmmuSpi=705,kGpuSmmuSpi=709,kGmuSmmuSpi=710;
 constexpr uintptr_t cc=0x1000000, gcc=0x2000000, smmu=0x3000000;
 uint32_t cm3, tcm, mm[0x40000/4], gp[kGpuCcBytes/4], gc[0x1000/4];
 uint32_t irq, irq_fail, ignored, stale, cxHeld, lockFail, onFail;
-bool ahbOn, ahbPending, needsDsb;
+bool ahbOn, ahbPending, needsDsb, hubZero, hubVote;
 uint32_t ahbStatus, pllDrop;
 volatile uint32_t gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault, native_adreno_global_fault[4];
 std::vector<uintptr_t> writes;
@@ -64,6 +64,10 @@ void mmioWrite32(uintptr_t a,unsigned off,uint32_t value) {
     assert(!ahbPending && !needsDsb);
     assert(b+off!=gcc+0x18 && b+off!=cc+0x905c);
     if (b+off==ignored) return;
+    if (b==cc && off==0x93e8 && hubZero) {
+        // PL390 A3 clk_sub=5: the vote is written, but bit 0 reads as zero.
+        needsDsb=true; hubVote=value&1u; value&=~1u;
+    }
     if (b==cc && off==0x911c) {
         // SM8650 boot receipt: ahb=00000000 hlos=00000001.
         assert((value&~1u)==(reg(b,off)&~1u));
@@ -149,6 +153,7 @@ void forgetBanks() {
 void reset() {
     irq=irq_fail=ignored=stale=cxHeld=lockFail=onFail=0;
     ahbOn=true; needsDsb=ahbPending=false; ahbStatus=pllDrop=0;
+    hubZero=hubVote=false;
     gSmmuGlobalFault=0; gSmmuGmuFault=0; gSmmuGpuFault=0;
     memset(gc,0,sizeof(gc));memset(gp,0,sizeof(gp));
     for (unsigned reg:{0x7000,0x93e8,0x913c,0x9144}) gp[reg/4]=1;
@@ -175,7 +180,8 @@ void restored(SlCx &s) {
     assert(ahbOn && !gp[0x911c/4] && gp[0x1018/4]==0xa5);
     assert((gp[0x1000/4]&0x80000005)==0x80000005);
     assert(gp[0x931c/4]==0x303 && gp[0x93f0/4]==0x505);
-    for (unsigned reg:{0x7000,0x93e8,0x913c,0x9144}) assert(gp[reg/4]==1);
+    assert(hubZero ? (hubVote && gp[0x93e8/4]==0) : gp[0x93e8/4]==1);
+    for (unsigned reg:{0x7000,0x913c,0x9144}) assert(gp[reg/4]==1);
     for (unsigned reg:{0x004,0x010,0x018,0x154}) assert(gc[reg/4]==1);
     assert(mm[0x20004/4]==0x32b && mm[0x21004/4]==0x32b);
     assert(mm[0xc00/4]==0 && mm[0xc04/4]==0 && mm[0xc14/4]==1);
@@ -235,7 +241,12 @@ void rollback() {
         assert(slumberCxDown(cw,s)==-2 && !s.cx_off && gp[0x1004/4]==1);
         stale=0; assert(!slumberCxUp(cw,s,true));restored(s);
     }
-    for (unsigned r:{0x7000,0x93e8,0x913c,0x9144,0x1000,0x1004,0x9108}) {
+    for (unsigned r:{0x7000,0x93e8,0x913c,0x9144}) {
+        reset(); s={}; gp[r/4]=UINT32_MAX;
+        assert(slumberCxDown(cw,s)==-3 && !s.cx_off);
+        gp[r/4]=1; assert(!slumberCxUp(cw,s,true)); restored(s);
+    }
+    for (unsigned r:{0x1000,0x1004,0x9108}) {
         reset(); s={}; ignored=cc+r;
         assert(slumberCxDown(cw,s)<0 && !s.cx_off);
         ignored=0; assert(!slumberCxUp(cw,s,true)); restored(s);
@@ -246,15 +257,29 @@ void rollback() {
         irq_fail=0; assert(!slumberCxUp(cw,s,true)); restored(s);
     }
 }
+void hubReadback() {
+    reset(); SlCx s{};
+    hubZero=hubVote=true; gp[0x93e8/4]=0;
+    assert(!slumberCxDown(cw,s) && !hubVote && s.cx_off);
+    forgetBanks(); writes.clear();
+    assert(!slumberCxUp(cw,s,true) && s.smmu_restored && !s.warm);
+    assert(at(cc+0x93e8)<at(cc+0x911c));
+    restored(s);
+    uint32_t raw=0;
+    gp[0x93e8/4]=0xa0000000; // NoC FSM ON, CLK_OFF still set.
+    assert(SlCxHw::branch(cc,0x93e8,true,raw) && raw==0xa0000000);
+    gp[0x93e8/4]=0x80000002; // HWCG exemption is MEMNOC only.
+    assert(!SlCxHw::branch(cc,0x93e8,true,raw) && raw==0x80000002);
+}
 void clockFailures() {
     // Drop one write or inject the indicated hardware state after collapse.
     const struct { unsigned sub, drop, raw; } cases[]={
-        {1,gcc+0x004,0x40}, {2,cc+0x9108,1}, {3,0,0x2800010a},
-        {4,0,3}, {4,cc+0x93f0,1}, {5,cc+0x93e8,0x40},
-        {6,0,0x80000000}, {6,0,UINT32_MAX}, {7,cc+0x7000,0x40},
+        {1,gcc+0x004,UINT32_MAX}, {2,cc+0x9108,1}, {3,0,0x2800010a},
+        {4,0,3}, {4,cc+0x93f0,1}, {5,cc+0x93e8,0x80000001},
+        {6,0,0x80000000}, {6,0,UINT32_MAX}, {7,cc+0x7000,0x80000000},
         {8,0,4}, {9,0,5}, {9,0,0x80000004},
-        {10,0,3}, {11,cc+0x9144,0x40}, {12,gcc+0x154,0x40},
-        {13,gcc+0x010,0x40}, {14,cc+0x913c,0x40}
+        {10,0,3}, {11,cc+0x9144,0x80000000}, {12,gcc+0x154,UINT32_MAX},
+        {13,gcc+0x010,0x80000000}, {14,cc+0x913c,0x80000000}
     };
     for (auto c:cases) {
         reset(); SlCx s{};
@@ -306,6 +331,7 @@ int main(int argc,char **argv) {
     case 'r':rollback();break;
     case 'b':bad();break;
     case 'c':clockFailures();break;
+    case 'h':hubReadback();break;
     default:assert(false);
     }
 }
@@ -342,6 +368,9 @@ class CxTests(unittest.TestCase):
 
     def test_clock_failure_substep_and_readback(self):
         subprocess.run([self.exe, 'clock'], check=True)
+
+    def test_hub_aon_zero_readback_cold_restore(self):
+        subprocess.run([self.exe, 'hub'], check=True)
 
 
 if __name__ == '__main__':

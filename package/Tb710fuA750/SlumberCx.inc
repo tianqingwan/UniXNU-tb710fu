@@ -61,7 +61,7 @@ bool ahb(uintptr_t cc, bool enable, uint32_t &raw)
 enum class Halt { Poll, Delay, Memnoc };
 bool branch(uintptr_t base, unsigned reg, bool enable, uint32_t &raw, Halt halt = Halt::Poll)
 {
-    if (!update(base, reg, GPB_CBCR_ENABLE, enable, raw)) return false;
+    if (!vote(base, reg, GPB_CBCR_ENABLE, enable, raw)) return false;
     // SM8650 gcc/gpucc: DDRSS skips HALT, AHB uses DELAY and MEMNOC can
     // idle via HWCG. Validate our vote even when CLK_OFF is not meaningful.
     // On disable, another voter can legitimately keep a clock running.
@@ -70,7 +70,7 @@ bool branch(uintptr_t base, unsigned reg, bool enable, uint32_t &raw, Halt halt 
         raw = mmioRead32(base, reg);
         if (raw == UINT32_MAX) return false;
         const bool on = !(raw & GPB_CBCR_CLK_OFF) || ((raw >> 28) & 7u) == 2u;
-        if ((raw & GPB_CBCR_ENABLE) && (on || (halt == Halt::Memnoc && (raw & 2u)))) return true;
+        if (on || (halt == Halt::Memnoc && (raw & 2u))) return true;
         IODelay(1);
     }
     return false;
