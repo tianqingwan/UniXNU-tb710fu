@@ -69,7 +69,7 @@ static_assert(sizeof(receipts)/sizeof(*receipts)==TbRpmhReceiptCount, "receipt n
 
 bool claim(unsigned &flag) {
     unsigned expect=0;
-    return __atomic_compare_exchange_n(&flag,&expect,1u,true,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
+    return __atomic_compare_exchange_n(&flag,&expect,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
 }
 
 struct Access {
@@ -261,7 +261,10 @@ extern "C" void tb710fu_rpmh_capture(unsigned seq, const TbRpmhPlan *plan, uint3
 
 extern "C" void tb710fu_rpmh_complete(unsigned seq, unsigned veto, unsigned undo) {
     Access writer;
-    if (writer.ok) { book.finish(seq,veto,undo); extra.finish(seq,veto,undo); }
+    if (writer.ok && !(book.seq==seq && extra.seq==seq && book.complete && extra.complete)) {
+        book.finish(seq,veto,undo);
+        extra.finish(seq,veto,undo);
+    }
 }
 
 #include "Tb710fuRpmhExperiment.h"

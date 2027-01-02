@@ -1594,6 +1594,7 @@ bool confirmed() {
     return gConfirmedSeq && gConfirmedSeq==gCycle.seq && qtimerTicks()-gConfirmedAt<kConsentTicks;
 }
 
+void reviewDelayed();
 int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *req) {
     unsigned epoch, prior, selected;
     uint64_t issued;
@@ -1621,6 +1622,7 @@ int expSysctl(struct sysctl_oid *oid, void *, int confirm, struct sysctl_req *re
         return 0;
     }
     const unsigned level=confirm ? 3u : unsigned(value);
+    if (level==3 && !selected && prior) reviewDelayed();
     if (selected || !experimentPolicy(prior,level)) return EBUSY;
     if (confirm) {
         // A separate, explicit write of the just reviewed sequence, not a
@@ -1673,6 +1675,8 @@ bool expCheck(Cycle &c,bool frozen) {
     if (c.experiment>=2 && (!c.mmHeld || !tb710fu_lpm_mm_idle())) return expFail(c,Multimedia);
     if (!frozen) return true;
     if (!gUfsState.parked || gUfsParkRc || !(c.ready&AdspRest)) return expFail(c,Hardware);
+    const unsigned current=subsAwakeMask();
+    if (!(c.known&2u) || (current&2u)) return expFail(c,Hardware);
     TbExp::Votes live{};
     if (!tb710fu_rpmh_exp_votes(c.seq,c.experiment,&live) || !(c.expVotes==live))
         return expFail(c,Provenance);
@@ -1973,6 +1977,30 @@ int read(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return SYSCTL_OUT(req,buf,size+size_t(r)+1);
 }
 } // namespace Journal
+
+// Revisit the previous lower grade before replacing its snapshots and
+// before accepting a grade-3 confirmation. Read-only sysctls have no
+// promotion side effects. An update in this gap can only revoke eligibility.
+void reviewDelayed() {
+    const unsigned level=gCycle.experiment;
+    if (level!=1 && level!=2) return;
+    const unsigned bit=1u<<level;
+    if (!(history.quiet&bit)) return;
+    const auto &edge=Journal::statsCycle.f;
+    const uint64_t now=qtimerTicks(), then=edge.value.clock;
+    if (!then || now<=then || now-then<TbSleep::Rpmh::Hz/2 ||
+        Journal::get(Journal::Seq)!=gCycle.seq || Journal::get(Journal::Stage)!=Journal::Finished) {
+        history.quiet&=~bit;
+        return;
+    }
+    TbSleep::StatsRaw::Edge late{};
+    Journal::capture(late,now);
+    for (unsigned i=0;i<3;++i) {
+        const char *v=TbSleep::StatsRaw::change(edge,late,i,now-then);
+        if (strcmp(v,"flat") && strcmp(v,"zero")) history.quiet&=~bit;
+        if (!strcmp(v,"growth") || !strcmp(v,"interval")) history.changed|=bit;
+    }
+}
 
 int sleepWakeIrqSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
     int val = __atomic_load_n(&gSleepWakeIrq, __ATOMIC_RELAXED);
@@ -2366,6 +2394,7 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     LpmExclusive prepare;
     if (!prepare.owns) return;
     auto &c=gCycle;
+    reviewDelayed();
     const unsigned seq=c.seq+1;
     c={};
     c.seq=seq; c.tier=gSleepRpmhMode; c.ufs=gSleepUfsMode;
@@ -2785,6 +2814,7 @@ static void complete(bool fromPM) {
     }
 }
 extern "C" void tb710fu_lpm_complete(void) {
+    ControlLock guard;
     complete(true);
 #ifdef TB710FU_RPMH_TRACE
     // The worker may have published Finished before the PM notification.
@@ -2799,4 +2829,4 @@ extern "C" void tb710fu_lpm_complete(void) {
         tb710fu_rpmh_complete(seq,veto,undo);
 #endif
 }
-extern "C" void tb710fu_lpm_after_wake(void) { complete(false); }
+extern "C" void tb710fu_lpm_after_wake(void) { ControlLock guard; complete(false); }

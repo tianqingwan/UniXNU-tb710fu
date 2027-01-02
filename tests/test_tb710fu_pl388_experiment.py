@@ -97,7 +97,7 @@ void good(unsigned grade){
    assert(rsc[(at+l.cmd_data)/4]==(base==5?val[i]:(i<3||i==4?kVoteNone:0)));
   }
  }
- end(true);
+ end(true);ticks+=hz;
  assert(history.passed&(1u<<grade));
 }
 void ledger(){
@@ -146,6 +146,8 @@ int main(){
  assert(!tb710fu_lpm_entry_ok()&&gCycle.expError==Provenance);end(false);compatible=true;
  arm(1);enter(1);detached=false;assert(!tb710fu_lpm_entry_ok());
  end(false);detached=true;
+ arm(1);enter(1);assert(tb710fu_lpm_entry_ok());dsp[4]=12;
+ assert(!tb710fu_lpm_entry_ok() && gCycle.expError==Hardware);dsp[4]=7;end(false);
  good(1);
  arm(2);cameraBusy=true;tb710fu_lpm_before_sleep();
  assert(!gCycle.depth && gCycle.expError==Multimedia);
@@ -153,6 +155,10 @@ int main(){
  arm(2);tb710fu_lpm_before_sleep();assert(mm);tb710fu_lpm_complete();assert(!mm);
  good(2);
  auto safe=history;
+ stats[19]=1;stats[20]=7;stats[22]=8;stats[24]=1;
+ assert(!control(300060)&&set(gCycle.seq,1)==EBUSY&&!control(0));
+ assert(!(history.quiet&4u)&&(history.changed&4u));history=safe;
+ stats[19]=stats[20]=stats[22]=stats[24]=0;
  history.changed|=2;assert(!history.allow(3,60));history=safe;
  history.quiet&=~4u;assert(!history.allow(3,60));history=safe;
  assert(!control(300060)&&!set(gCycle.seq,1));ticks+=16*hz;
