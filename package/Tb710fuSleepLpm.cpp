@@ -500,6 +500,7 @@ int spmiWrite8(volatile uint8_t *chn, uint8_t reg, uint8_t val) {
     return spmiWait(chn);
 }
 
+bool clockRead(uint32_t &now);
 void spmiArmSrc(PmicSrc &s) {
     if (s.apid < 0) { s.rc = -2; return; }
     if (s.owner != 0u) { s.rc = -13; return; }
@@ -507,11 +508,34 @@ void spmiArmSrc(PmicSrc &s) {
     if (!s.chn) s.chn = mapPageSlice(kSpmiChn + kSpmiChnStride * static_cast<uint32_t>(s.apid), 0x200u, true, &s.chnMap);
     if (!s.obs || !s.chn) { s.rc = -12; return; }
     uint8_t ctrl=0,trigger=0,latch=0,en=0;
-    // Never claim a running comparator or reconfigure an active child.
-    if (&s==&gPmicAlarm && (spmiRead8(s.obs,0x46u,&ctrl) || (ctrl&0x80u) ||
-        spmiRead8(s.obs,0x48u,&trigger) || (trigger&1u) ||
-        spmiRead8(s.obs,0x15u,&en) || en || spmiRead8(s.obs,0x18u,&latch) || latch ||
-        rd32(s.chn,kSpmiIrqStatus) || rd32(s.chn,kSpmiAccEnable))) {s.rc=-16;return;}
+    // Never claim a future foreign comparator, but clear an already-expired
+    // residual alarm (e.g. left latched across a panic reboot).
+    if (&s==&gPmicAlarm) {
+        if (spmiRead8(s.obs,0x46u,&ctrl) || spmiRead8(s.obs,0x48u,&trigger) ||
+            spmiRead8(s.obs,0x15u,&en) || spmiRead8(s.obs,0x18u,&latch)) { s.rc=-16; return; }
+        uint32_t st=rd32(s.chn,kSpmiIrqStatus), acc=rd32(s.chn,kSpmiAccEnable);
+        if ((ctrl&0x80u) || (trigger&1u) || en || latch || st || acc) {
+            uint32_t now=0, target=0;
+            bool okT=true;
+            for (unsigned i=0;i<4;++i) {
+                uint8_t b=0;
+                if (spmiRead8(s.obs,uint8_t(0x40+i),&b)) { okT=false; break; }
+                target |= uint32_t(b)<<(8*i);
+            }
+            const bool expired = !(ctrl&0x80u) || (okT && gPmicClock.obs && clockRead(now) && now && target<=now);
+            if (!expired) { s.rc=-16; return; }
+            if (ctrl&0x80u) (void)spmiWrite8(s.chn,0x46u,uint8_t(ctrl&~0x80u));
+            if (trigger&1u) (void)spmiWrite8(s.chn,0x48u,uint8_t(trigger&~1u));
+            if (en) (void)spmiWrite8(s.chn,0x16u,en);
+            (void)spmiWrite8(s.chn,0x14u,uint8_t(latch | s.bit));
+            wr32(s.chn,kSpmiIrqClear,st | s.bit);
+            wr32(s.chn,kSpmiAccEnable,0u);
+            if (spmiRead8(s.obs,0x46u,&ctrl) || (ctrl&0x80u) ||
+                spmiRead8(s.obs,0x48u,&trigger) || (trigger&1u) ||
+                spmiRead8(s.obs,0x15u,&en) || en || spmiRead8(s.obs,0x18u,&latch) || latch ||
+                rd32(s.chn,kSpmiIrqStatus) || rd32(s.chn,kSpmiAccEnable)) { s.rc=-16; return; }
+        }
+    }
     uint8_t ty = 0, hi = 0, lo = 0;
     int rc = spmiRead8(s.obs, 0x11u, &ty);
     if (!rc) rc = spmiRead8(s.obs, 0x12u, &hi);
