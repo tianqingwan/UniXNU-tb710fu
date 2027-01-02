@@ -7,6 +7,7 @@ struct SlCx {
     uint32_t cx_off = 0, cx_hw = UINT32_MAX, cx_gdscr = UINT32_MAX;
     uint32_t tcm_ret_after = UINT32_MAX, warm = 0, smmu_restored = 0;
     uint32_t masked = 0, touched = 0, sctlr1 = UINT32_MAX, sctlr0 = UINT32_MAX, stage = 0;
+    uint32_t clk_sub = 0, clk_val = 0;
 };
 
 namespace SlCxHw {
@@ -26,64 +27,95 @@ bool irqMask(SlCx &s)
     return true;
 }
 
-bool update(uintptr_t base, unsigned reg, uint32_t mask, bool set)
+bool update(uintptr_t base, unsigned reg, uint32_t mask, bool set, uint32_t &raw)
 {
-    const uint32_t v = mmioRead32(base, reg);
-    if (v == UINT32_MAX) return false;
-    const uint32_t next = set ? (v | mask) : (v & ~mask);
-    if (next != v) mmioWrite32(base, reg, next);
+    raw = mmioRead32(base, reg);
+    if (raw == UINT32_MAX) return false;
+    const uint32_t next = set ? (raw | mask) : (raw & ~mask);
+    if (next != raw) mmioWrite32(base, reg, next);
     __asm__ volatile("dsb sy" ::: "memory");
-    const uint32_t got = mmioRead32(base, reg);
-    return got != UINT32_MAX && ((got ^ next) & mask) == 0;
+    raw = mmioRead32(base, reg);
+    return raw != UINT32_MAX && ((raw ^ next) & mask) == 0;
+}
+
+// These votes need an unconditional write. Their status lives in other bits.
+bool vote(uintptr_t base, unsigned reg, uint32_t mask, bool set, uint32_t &raw)
+{
+    raw = mmioRead32(base, reg);
+    if (raw == UINT32_MAX) return false;
+    mmioWrite32(base, reg, set ? (raw | mask) : (raw & ~mask));
+    __asm__ volatile("dsb sy" ::: "memory");
+    return true;
+}
+
+bool ahb(uintptr_t cc, bool enable, uint32_t &raw)
+{
+    if (!vote(cc, GPB_CC_AHB_CLK, GPB_CBCR_ENABLE, enable, raw)) return false;
+    IODelay(10);
+    if (!enable) return true;
+    // Like stageSmmuClocks(), accept a running 0x911c even if bit 0 reads zero.
+    raw = mmioRead32(cc, GPB_CC_AHB_CLK);
+    return raw != UINT32_MAX && !(raw & GPB_CBCR_CLK_OFF);
 }
 
 enum class Halt { Poll, Delay, Memnoc };
-bool branch(uintptr_t base, unsigned reg, bool enable, Halt halt = Halt::Poll)
+bool branch(uintptr_t base, unsigned reg, bool enable, uint32_t &raw, Halt halt = Halt::Poll)
 {
-    if (!update(base, reg, GPB_CBCR_ENABLE, enable)) return false;
+    if (!update(base, reg, GPB_CBCR_ENABLE, enable, raw)) return false;
     // SM8650 gcc/gpucc: DDRSS skips HALT, AHB uses DELAY and MEMNOC can
     // idle via HWCG. Validate our vote even when CLK_OFF is not meaningful.
     // On disable, another voter can legitimately keep a clock running.
     if (!enable || halt == Halt::Delay) { IODelay(10); return true; }
     for (unsigned i = 0; i < 500; ++i) {
-        const uint32_t value = mmioRead32(base, reg);
-        if (value == UINT32_MAX) return false;
-        const bool on = !(value & GPB_CBCR_CLK_OFF) || ((value >> 28) & 7u) == 2u;
-        if ((value & GPB_CBCR_ENABLE) && (on || (halt == Halt::Memnoc && (value & 2u)))) return true;
+        raw = mmioRead32(base, reg);
+        if (raw == UINT32_MAX) return false;
+        const bool on = !(raw & GPB_CBCR_CLK_OFF) || ((raw >> 28) & 7u) == 2u;
+        if ((raw & GPB_CBCR_ENABLE) && (on || (halt == Halt::Memnoc && (raw & 2u)))) return true;
         IODelay(1);
     }
     return false;
 }
 
-bool rcg(ClockWindows &cw, unsigned offset, unsigned sel, unsigned div)
+bool rcg(ClockWindows &cw, unsigned offset, unsigned sel, unsigned div, uint32_t &raw)
 {
     const gpb_io io = makeClockIo(cw);
     gpb_result obs{};
     uint32_t cfg = 0;
     unsigned polls = 0;
-    return !gpb_rcg_set(&io, &obs, offset, sel, div, &cfg, &polls) &&
-           (cfg & GPB_RCG_CFG_CLEAR) == ((sel << 8) | div);
+    const int rc = gpb_rcg_set(&io, &obs, offset, sel, div, &cfg, &polls);
+    raw = obs.last_read;
+    return !rc && (cfg & GPB_RCG_CFG_CLEAR) == ((sel << 8) | div);
 }
 
-bool pllEnable(ClockWindows &cw)
+bool pllEnable(ClockWindows &cw, SlCx &s)
 {
+    s.clk_sub = 8;
+    auto &mode = s.clk_val;
     const gpb_io io = makeClockIo(cw);
     gpb_result obs{};
-    const uint32_t first = mmioRead32(cw.cc, kPll + GPB_PLL_MODE);
+    mode = mmioRead32(cw.cc, kPll + GPB_PLL_MODE);
+    if (mode == UINT32_MAX) return false;
     const uint32_t op = mmioRead32(cw.cc, kPll + GPB_PLL_OPMODE);
-    if (first == UINT32_MAX || op == UINT32_MAX) return false;
-    if (gpb_pll_running(first, op)) return (first & GPB_PLL_LOCK_DET) != 0;
-    if (gpb_pll_configure(&io, &obs, kPll, 0x1bu, 0x1555u)) return false;
-    mmioWrite32(cw.cc, kPll + GPB_PLL_OPMODE, GPB_PLL_RUN);
-    for (unsigned i = 0; i < 1500; ++i) {
-        const uint32_t mode = mmioRead32(cw.cc, kPll + GPB_PLL_MODE);
-        if (mode == UINT32_MAX) return false;
-        if (mode & GPB_PLL_LOCK_DET)
-            return update(cw.cc, kPll + GPB_PLL_USER_CTL, GPB_PLL_OUT_MASK, true) &&
-                   update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_OUTCTRL, true);
-        IODelay(1);
+    if (op == UINT32_MAX) { mode = op; return false; }
+    if (!gpb_pll_running(mode, op)) {
+        if (gpb_pll_configure(&io, &obs, kPll, 0x1bu, 0x1555u)) {
+            mode = obs.last_read;
+            return false;
+        }
+        mmioWrite32(cw.cc, kPll + GPB_PLL_OPMODE, GPB_PLL_RUN);
+        for (unsigned i = 0; i < 1500; ++i) {
+            mode = mmioRead32(cw.cc, kPll + GPB_PLL_MODE);
+            if (mode == UINT32_MAX) return false;
+            if (mode & GPB_PLL_LOCK_DET) break;
+            IODelay(1);
+        }
     }
-    return false;
+    if (!(mode & GPB_PLL_LOCK_DET)) return false;
+    s.clk_sub = 9;
+    constexpr uint32_t ready = GPB_PLL_LOCK_DET | GPB_PLL_OUTCTRL;
+    return vote(cw.cc, kPll + GPB_PLL_USER_CTL, GPB_PLL_OUT_MASK, true, mode) &&
+           update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_OUTCTRL, true, mode) &&
+           (mode & ready) == ready;
 }
 
 bool sample(ClockWindows &cw, SlCx &s)
@@ -97,34 +129,41 @@ bool sample(ClockWindows &cw, SlCx &s)
 
 bool clocksOn(ClockWindows &cw, SlCx &s)
 {
+    s.clk_sub = s.clk_val = 0;
     if (!s.touched) return true;
+    auto &raw = s.clk_val;
+    auto fail = [&](uint32_t sub) { s.clk_sub = sub; return false; };
     // Never turn off CFG_AHB or SNOC_DVM_GFX. The former is required to
     // reach GPUCC and the latter was already on before stageCxActivate().
-    if (!branch(cw.gcc, GPB_GCC_GPU_CFG_AHB, true, Halt::Delay)) return false;
+    if (!branch(cw.gcc, GPB_GCC_GPU_CFG_AHB, true, raw, Halt::Delay)) return fail(1);
     if (s.touched & Collapse) {
         // Final sample immediately before restoring power, including the
         // 500 ms awake dwell. An invalid sample cannot veto restoration.
         if (!sample(cw, s)) s.cx_off = 0;
-        if (!update(cw.cc, kCxGdscr, 1u, false)) return false;
+        if (!update(cw.cc, kCxGdscr, 1u, false, raw)) return fail(2);
         bool on = false;
         for (unsigned i = 0; i < 2000; ++i) {
-            const uint32_t hw = mmioRead32(cw.cc, kCxHwCtrl);
-            if (hw != UINT32_MAX && (hw & kOn)) { on = true; break; }
+            raw = mmioRead32(cw.cc, kCxHwCtrl);
+            if (raw != UINT32_MAX && (raw & kOn)) { on = true; break; }
             IODelay(1);
         }
-        if (!on) return false;
+        if (!on) return fail(3);
     }
-    if ((s.touched & HubPark) && !rcg(cw, kHubRcg, 5, 5)) return false;
-    if ((s.touched & Branches) &&
-        (!branch(cw.cc, kHubAon, true) || !branch(cw.cc, GPB_CC_AHB_CLK, true, Halt::Delay) ||
-         !branch(cw.cc, GPB_CC_SMMU_VOTE_CLK, true))) return false;
-    if ((s.touched & Pll) && !pllEnable(cw)) return false;
-    if ((s.touched & GmuPark) && !rcg(cw, kGmuRcg, 3, 3)) return false;
-    if ((s.touched & Branches) &&
-        (!branch(cw.cc, GPB_CC_CXO_CLK, true) || !branch(cw.gcc, GPB_GCC_DDRSS_GPU_AXI, true, Halt::Delay) ||
-         !branch(cw.gcc, GPB_GCC_GPU_MEMNOC_GFX, true, Halt::Memnoc) ||
-         !branch(cw.cc, GPB_CC_CX_GMU_CLK, true)))
-        return false;
+    if ((s.touched & HubPark) && !rcg(cw, kHubRcg, 5, 5, raw)) return fail(4);
+    if (s.touched & Branches) {
+        if (!branch(cw.cc, kHubAon, true, raw)) return fail(5);
+        if (!ahb(cw.cc, true, raw)) return fail(6);
+        if (!branch(cw.cc, GPB_CC_SMMU_VOTE_CLK, true, raw)) return fail(7);
+    }
+    if ((s.touched & Pll) && !pllEnable(cw, s)) return false;
+    if ((s.touched & GmuPark) && !rcg(cw, kGmuRcg, 3, 3, raw)) return fail(10);
+    if (s.touched & Branches) {
+        if (!branch(cw.cc, GPB_CC_CXO_CLK, true, raw)) return fail(11);
+        if (!branch(cw.gcc, GPB_GCC_DDRSS_GPU_AXI, true, raw, Halt::Delay)) return fail(12);
+        if (!branch(cw.gcc, GPB_GCC_GPU_MEMNOC_GFX, true, raw, Halt::Memnoc)) return fail(13);
+        if (!branch(cw.cc, GPB_CC_CX_GMU_CLK, true, raw)) return fail(14);
+    }
+    s.clk_sub = s.clk_val = 0;
     s.touched = 0;
     return true;
 }
@@ -225,25 +264,27 @@ int slumberCxDown(ClockWindows &cw, SlCx &s)
         ArmSmmu4KObserveStreams(&gSmmuIo, bank0->streamsHandle(), bank0->configHandle(), &validated))
         return -1;
     s.stage = 2;
+    uint32_t raw = 0;
     s.touched |= GmuPark;
-    if (!rcg(cw, kGmuRcg, 0, 1)) return -2;
+    if (!rcg(cw, kGmuRcg, 0, 1, raw)) return -2;
     s.touched |= HubPark;
-    if (!rcg(cw, kHubRcg, 0, 1)) return -2;
+    if (!rcg(cw, kHubRcg, 0, 1, raw)) return -2;
     s.stage = 3;
     s.touched |= Branches;
-    if (!branch(cw.cc, GPB_CC_CX_GMU_CLK, false) || !branch(cw.cc, GPB_CC_CXO_CLK, false) ||
-        !branch(cw.cc, GPB_CC_SMMU_VOTE_CLK, false) || !branch(cw.cc, GPB_CC_AHB_CLK, false) ||
-        !branch(cw.cc, kHubAon, false) || !branch(cw.gcc, GPB_GCC_GPU_MEMNOC_GFX, false) ||
-        !branch(cw.gcc, GPB_GCC_DDRSS_GPU_AXI, false)) return -3;
+    if (!branch(cw.cc, GPB_CC_CX_GMU_CLK, false, raw) || !branch(cw.cc, GPB_CC_CXO_CLK, false, raw) ||
+        !branch(cw.cc, GPB_CC_SMMU_VOTE_CLK, false, raw) || !ahb(cw.cc, false, raw) ||
+        !branch(cw.cc, kHubAon, false, raw) || !branch(cw.gcc, GPB_GCC_GPU_MEMNOC_GFX, false, raw) ||
+        !branch(cw.gcc, GPB_GCC_DDRSS_GPU_AXI, false, raw)) return -3;
     s.stage = 4;
     s.touched |= Pll;
-    if (!update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_OUTCTRL, false)) return -4;
+    if (!update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_OUTCTRL, false, raw) ||
+        !vote(cw.cc, kPll + GPB_PLL_USER_CTL, GPB_PLL_OUT_MASK, false, raw)) return -4;
     mmioWrite32(cw.cc, kPll + GPB_PLL_OPMODE, 0);
     if (mmioRead32(cw.cc, kPll + GPB_PLL_OPMODE) ||
-        !update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_RESET_N, false)) return -4;
+        !update(cw.cc, kPll + GPB_PLL_MODE, GPB_PLL_RESET_N, false, raw)) return -4;
     s.stage = 5;
     s.touched |= Collapse;
-    if (!update(cw.cc, kCxGdscr, 1u, true)) return -5;
+    if (!update(cw.cc, kCxGdscr, 1u, true, raw)) return -5;
     for (unsigned i = 0; i < 2000; ++i) {
         if (!sample(cw, s)) return -5;
         if (s.cx_off) break;

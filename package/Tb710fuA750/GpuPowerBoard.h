@@ -50,6 +50,7 @@ struct gpb_io {
 
 struct gpb_result {
     int io_error;
+    uint32_t last_read; /* Preserve the last RCG poll even when cfg_after is not returned. */
 };
 
 static inline int gpb_clock_on(uint32_t cbcr) { return (cbcr & GPB_CBCR_CLK_OFF) == 0; }
@@ -60,9 +61,11 @@ static inline int gpb_rd(const struct gpb_io *io, struct gpb_result *r, unsigned
     uint32_t v = 0;
     if (io->read32(io->cookie, window, offset, &v)) {
         r->io_error = 1;
+        r->last_read = UINT32_MAX;
         *out = 0;
         return -1;
     }
+    r->last_read = v;
     *out = v;
     return 0;
 }

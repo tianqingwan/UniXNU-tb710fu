@@ -31,9 +31,14 @@ constexpr unsigned kGlobalSmmuSpi=705,kGpuSmmuSpi=709,kGmuSmmuSpi=710;
 constexpr uintptr_t cc=0x1000000, gcc=0x2000000, smmu=0x3000000;
 uint32_t cm3, tcm, mm[0x40000/4], gp[kGpuCcBytes/4], gc[0x1000/4];
 uint32_t irq, irq_fail, ignored, stale, cxHeld, lockFail, onFail;
+bool ahbOn, ahbPending, needsDsb;
+uint32_t ahbStatus, pllDrop;
 volatile uint32_t gSmmuGlobalFault, gSmmuGmuFault, gSmmuGpuFault, native_adreno_global_fault[4];
 std::vector<uintptr_t> writes;
-void IODelay(unsigned) {}
+void IODelay(unsigned us) {
+    assert(!needsDsb);
+    if (ahbPending) { assert(us==10); ahbPending=false; }
+}
 int armcpu_spi_mask(unsigned spi,bool masked) {
     if (spi==irq_fail) return 1;
     if (masked) irq|=1u<<(spi-705); else irq&=~(1u<<(spi-705));
@@ -48,15 +53,30 @@ uint32_t &reg(uintptr_t b, unsigned off){
 uint32_t mmioRead32(uintptr_t a,unsigned off) {
     uintptr_t b=a&0xff000000u;
     off+=a-b;
-    if (b==smmu) assert((gp[0x9168/4]&0x80000000u) && (gp[0x911c/4]&1u) && (gp[0x7000/4]&1u));
+    assert(!ahbPending && !needsDsb);
+    if (b==smmu) assert((gp[0x9168/4]&0x80000000u) && ahbOn && (gp[0x7000/4]&1u));
     return reg(b,off);
 }
 void mmioWrite32(uintptr_t a,unsigned off,uint32_t value) {
     uintptr_t b=a&0xff000000u;
     off+=a-b;
     writes.push_back(b+off);
+    assert(!ahbPending && !needsDsb);
     assert(b+off!=gcc+0x18 && b+off!=cc+0x905c);
     if (b+off==ignored) return;
+    if (b==cc && off==0x911c) {
+        // SM8650 boot receipt: ahb=00000000 hlos=00000001.
+        assert((value&~1u)==(reg(b,off)&~1u));
+        needsDsb=ahbPending=true; ahbOn=value&1u;
+        value=ahbOn ? ahbStatus : 0;
+    }
+    if (b==cc && off==0x1018) {
+        needsDsb=true;
+        assert(value==0xa0 || value==0xa7);
+        if (value==0xa7) assert(gp[0x1000/4]&GPB_PLL_LOCK_DET);
+        value&=~2u; // One output bit reads as zero even when enabled.
+    }
+    if (b==cc && off==0x1000 && (value&1u)) value&=~pllDrop;
     if (b==smmu && (off==0x48 || off==0x20058 || off==0x21058)) value=reg(b,off)&~value;
     if (b==cc && (off==0x9318 || off==0x93ec) && b+off!=stale) value&=~1u;
     if (b==cc && off==0x1004) {
@@ -66,7 +86,7 @@ void mmioWrite32(uintptr_t a,unsigned off,uint32_t value) {
     if (b==cc && off==kCxGdscr) {
         if ((value&1u) && !cxHeld) value=1;
         if (!(value&1u) && !onFail) value=0x80000000u;
-        gp[0x9168/4]=value&0x80000000u;
+        gp[0x9168/4]=onFail ? 0x2800010a : value&0x80000000u;
     }
     reg(b,off)=value;
 }
@@ -128,11 +148,12 @@ void forgetBanks() {
 }
 void reset() {
     irq=irq_fail=ignored=stale=cxHeld=lockFail=onFail=0;
+    ahbOn=true; needsDsb=ahbPending=false; ahbStatus=pllDrop=0;
     gSmmuGlobalFault=0; gSmmuGmuFault=0; gSmmuGpuFault=0;
     memset(gc,0,sizeof(gc));memset(gp,0,sizeof(gp));
-    for (unsigned reg:{0x911c,0x7000,0x93e8,0x913c,0x9144}) gp[reg/4]=1;
+    for (unsigned reg:{0x7000,0x93e8,0x913c,0x9144}) gp[reg/4]=1;
     for (unsigned reg:{0x004,0x010,0x018,0x154}) gc[reg/4]=1;
-    gp[0x1000/4]=0x80000005; gp[0x1004/4]=1;
+    gp[0x1000/4]=0x80000005; gp[0x1004/4]=1; gp[0x1018/4]=0xa5;
     gp[0x931c/4]=0x303; gp[0x93f0/4]=0x505;
     gp[0x9108/4]=gp[0x9168/4]=0x80000000;
     forgetBanks();
@@ -150,10 +171,11 @@ size_t at(uintptr_t a) {
     return it-writes.begin();
 }
 void restored(SlCx &s) {
-    assert(cm3==1 && !s.touched);
+    assert(cm3==1 && !s.touched && !s.clk_sub && !s.clk_val);
+    assert(ahbOn && !gp[0x911c/4] && gp[0x1018/4]==0xa5);
     assert((gp[0x1000/4]&0x80000005)==0x80000005);
     assert(gp[0x931c/4]==0x303 && gp[0x93f0/4]==0x505);
-    for (unsigned reg:{0x911c,0x7000,0x93e8,0x913c,0x9144}) assert(gp[reg/4]==1);
+    for (unsigned reg:{0x7000,0x93e8,0x913c,0x9144}) assert(gp[reg/4]==1);
     for (unsigned reg:{0x004,0x010,0x018,0x154}) assert(gc[reg/4]==1);
     assert(mm[0x20004/4]==0x32b && mm[0x21004/4]==0x32b);
     assert(mm[0xc00/4]==0 && mm[0xc04/4]==0 && mm[0xc14/4]==1);
@@ -176,6 +198,7 @@ void awake() {
         cxHeld=0;
         writes.clear();
         assert(!slumberCxDown(cw,s) && s.masked==7 && s.cx_off);
+        assert(!ahbOn && gp[0x1018/4]==0xa0);
         assert(at(cc+0x931c)<at(cc+0x93f0) && at(cc+0x93f0)<at(cc+0x913c));
         assert(at(cc+0x913c)<at(cc+0x1000) && at(cc+0x1004)<at(cc+0x9108));
         assert(gp[0x931c/4]==1 && gp[0x93f0/4]==1 && gp[0x1004/4]==0);
@@ -212,7 +235,7 @@ void rollback() {
         assert(slumberCxDown(cw,s)==-2 && !s.cx_off && gp[0x1004/4]==1);
         stale=0; assert(!slumberCxUp(cw,s,true));restored(s);
     }
-    for (unsigned r:{0x911c,0x7000,0x93e8,0x913c,0x9144,0x1000,0x1004,0x9108}) {
+    for (unsigned r:{0x7000,0x93e8,0x913c,0x9144,0x1000,0x1004,0x9108}) {
         reset(); s={}; ignored=cc+r;
         assert(slumberCxDown(cw,s)<0 && !s.cx_off);
         ignored=0; assert(!slumberCxUp(cw,s,true)); restored(s);
@@ -221,6 +244,31 @@ void rollback() {
         reset(); s={}; irq_fail=r;
         assert(slumberCxDown(cw,s)==-1 && writes.empty());
         irq_fail=0; assert(!slumberCxUp(cw,s,true)); restored(s);
+    }
+}
+void clockFailures() {
+    // Drop one write or inject the indicated hardware state after collapse.
+    const struct { unsigned sub, drop, raw; } cases[]={
+        {1,gcc+0x004,0x40}, {2,cc+0x9108,1}, {3,0,0x2800010a},
+        {4,0,3}, {4,cc+0x93f0,1}, {5,cc+0x93e8,0x40},
+        {6,0,0x80000000}, {6,0,UINT32_MAX}, {7,cc+0x7000,0x40},
+        {8,0,4}, {9,0,5}, {9,0,0x80000004},
+        {10,0,3}, {11,cc+0x9144,0x40}, {12,gcc+0x154,0x40},
+        {13,gcc+0x010,0x40}, {14,cc+0x913c,0x40}
+    };
+    for (auto c:cases) {
+        reset(); SlCx s{};
+        assert(!slumberCxDown(cw,s) && s.cx_off);
+        forgetBanks(); ignored=c.drop;
+        if (ignored) reg(ignored&0xff000000u,ignored&0xffffffu)=c.raw;
+        if (c.sub==3) onFail=1;
+        if (c.sub==4 && !ignored) stale=cc+0x93ec;
+        if (c.sub==6) ahbStatus=c.raw;
+        if (c.sub==8) lockFail=1;
+        if (c.sub==9) pllDrop=0x80000005u^c.raw;
+        if (c.sub==10) stale=cc+0x9318;
+        assert(slumberCxUp(cw,s,true)==-6 && s.stage==6 && s.masked==7);
+        assert(s.clk_sub==c.sub && s.clk_val==c.raw && s.tcm_ret_after==UINT32_MAX);
     }
 }
 void bad() {
@@ -257,6 +305,7 @@ int main(int argc,char **argv) {
     case 'a':awake();break;
     case 'r':rollback();break;
     case 'b':bad();break;
+    case 'c':clockFailures();break;
     default:assert(false);
     }
 }
@@ -275,7 +324,8 @@ class CxTests(unittest.TestCase):
         clocks = DRIVER[DRIVER.index('struct ClockWindows'):DRIVER.index('// ---- Driver global lifetime state')]
         faults = DRIVER[DRIVER.index('void recordSmmuFault'):DRIVER.index('void handleSmmuFault')]
         src = MOCK + clocks + faults + (GPU / 'SlumberCx.inc').read_text(encoding='utf8') + REPLAY
-        (p / 'cx.cpp').write_text(src.replace('"dsb sy"', '""'), encoding='utf8')
+        src = src.replace('__asm__ volatile("dsb sy" ::: "memory")', 'needsDsb=false')
+        (p / 'cx.cpp').write_text(src, encoding='utf8')
         cls.exe = p / 'cx'
         subprocess.run([os.getenv('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
                         '-I', GPU, '-I', KIT, 'cx.cpp', *sorted(p.glob('*.o')), '-o', cls.exe],
@@ -289,6 +339,9 @@ class CxTests(unittest.TestCase):
 
     def test_invalid_clock_or_smmu_never_succeeds(self):
         subprocess.run([self.exe, 'bad'], check=True)
+
+    def test_clock_failure_substep_and_readback(self):
+        subprocess.run([self.exe, 'clock'], check=True)
 
 
 if __name__ == '__main__':

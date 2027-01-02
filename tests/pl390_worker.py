@@ -91,6 +91,7 @@ int slGmuDown(uintptr_t,SlGmu &g){
 int slumberCxDown(ClockWindows&,SlCx &x){x.cx_off=fault!=7;return fault==8?-4:0;}
 int slumberCxUp(ClockWindows&,SlCx &x,bool a){
     ++up;
+    if(fault==17){x.stage=6;x.clk_sub=14;x.clk_val=0x80000001u;return -6;}
     x.tcm_ret_after=x.warm=!a||fault==9;
     x.smmu_restored=!x.warm;
     return fault==10?-8:0;
@@ -138,8 +139,12 @@ SlResult receipt(){
     SlResult r;
     assert(gSlResult.read(r));
     char text[2048]={};
-    assert(tb710fu_a750_slumber_status(text,sizeof(text))>0);
+    const int len=tb710fu_a750_slumber_status(text,sizeof(text));
+    assert(len>0&&size_t(len)==strlen(text));
     if(r.g.ack1)assert(strstr(text," ack1=0x00000103 ack2=0x00000202 ack0=0x00000303"));
+    const char *tail=strstr(text," clk_sub=");
+    assert(tail&&!strcmp(tail,fault==17?" clk_sub=14 clk_val=0x80000001":" clk_sub=0 clk_val=0x00000000"));
+    if(fault==17)assert(r.step==10&&r.x.stage==6&&r.rc==-6&&r.recover==-6);
     assert(tb710fu_a750_slumber_status(nullptr,0)==0&&!tb710fu_a750_slumber_status(text,8));
     return r;
 }
@@ -251,7 +256,7 @@ class Owner(unittest.TestCase):
             subprocess.run(['c++','-x','c++','-std=c++17','-pthread','-Wall','-Wextra','-Werror','-O1',
                 '-fsanitize=address,undefined','-fno-sanitize-recover=all','-no-pie','-I',str(GPU),'-','-o',str(path)],
                 input=code,text=True,check=True,timeout=60)
-            for args in [[]]+[[str(n)] for n in range(1,17)]:
+            for args in [[]]+[[str(n)] for n in range(1,18)]:
                 with self.subTest(args=args):
                     subprocess.run([str(path)]+args,timeout=8,check=True)
 if __name__=="__main__":

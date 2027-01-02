@@ -67,13 +67,13 @@ extern "C" int tb710fu_a750_slumber_status(char *dst,unsigned n) {
         " fence_ok=%u faults=%u/%u/%u fence=%u/%u/%u jobs=%u bcl=%u busy=%u route=0x%08x"
         " gmu_step=%u cx_step=%u hfi=%u hdr=0x%08x err=%u tcs=%u rscc_ack=0x%08x"
         " hfi_phase=%u hfi_ack=0x%08x hfi_before=%u start_hdr=0x%08x start_err=%u busy1=0x%08x busy2=0x%08x"
-        " ack1=0x%08x ack2=0x%08x ack0=0x%08x",
+        " ack1=0x%08x ack2=0x%08x ack0=0x%08x clk_sub=%u clk_val=0x%08x",
         r.runs,r.pass,r.fail,r.mode,r.test,r.seq,(unsigned long long)r.epoch,SlControl::state(pending),
         SlControl::mode(pending),__atomic_load_n(&gSlCredits,__ATOMIC_ACQUIRE),r.step,r.rc,
         tb710fu_a750_slumber_poisoned(),r.restored,r.recover,r.gxOff,g.sptprac,g.gx_cfg,g.rpmh_st,g.rscc_st0,
         x.cx_off,x.cx_hw,x.cx_gdscr,x.tcm_ret_after,x.warm,x.smmu_restored,x.sctlr1,x.sctlr0,r.scm,r.fuse,
         r.downUs,r.upUs,r.fenceOk,r.faults[0],r.faults[1],r.faults[2],r.completed,r.issued,r.retired,
         r.jobs,r.bcl,r.busy,r.route,g.step,x.stage,g.hfi,g.hdr,g.err,g.tcs,g.wake_ack,g.phase,g.ackMask,
-        g.hfi_before,g.start_hdr,g.start_err,g.busy,g.busy2,g.ack1,g.ack2,g.ack0);
+        g.hfi_before,g.start_hdr,g.start_err,g.busy,g.busy2,g.ack1,g.ack2,g.ack0,x.clk_sub,x.clk_val);
     return len>0 && unsigned(len)<n ? len : 0;
 }
